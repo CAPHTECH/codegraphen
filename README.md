@@ -21,14 +21,48 @@ Cross-file call resolution is isolated by language family (e.g., `.tsx` resolves
 `.ts` and `.js`, while Go/Python/Rust/Kotlin/Swift/PHP do not cross-link into
 unrelated languages).
 
+## Performance
+
+Measured on [`CAPHTECH/higher-graphen`](https://github.com/CAPHTECH/higher-graphen)
+(`222` files, `4,754` defined symbols, `827` unresolved stubs, `20,772`
+incidences; `--release` build on Linux). Exact timings depend on hardware and
+repository size.
+
+### Indexing & Sync Latency
+
+| Operation | Time |
+| --- | ---: |
+| Cold full `index` (parallel parsing + atomic `SpacePatch` + SQLite commit) | ~625 ms |
+| Incremental no-op `sync` (SHA-256 fast-path) | ~6.2 ms |
+
+### Warm MCP Query Latency
+
+| Tool | Time |
+| --- | ---: |
+| `codegraph_outline` | ~0.3 ms |
+| `codegraph_brief` | ~3.2 ms |
+| `codegraph_search` | ~4.3 ms |
+| `codegraph_path` (bidirectional SQLite BFS) | ~6.6 ms |
+
+### AI Agent Token Efficiency
+
+Measured across 3 navigation tasks on `higher-graphen` (locating definitions,
+multi-hop callers, and call paths):
+
+| Approach | Tokens | Reduction |
+| --- | ---: | ---: |
+| Baseline (`rg` + reading source files) | ~11,863 | — |
+| `codegraphen` (`brief` / `context` / `path`) | ~531 | **95.5%** (~22x fewer) |
+| `codegraphen` with `--signatures` | ~384 | **96.8%** (~31x fewer) |
+
 ## Install
 
 ```sh
+# From crates.io
+cargo install codegraphen
+
 # From GitHub
 cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.1.0
-
-# From crates.io (once published)
-cargo install codegraphen
 ```
 
 ## Build
