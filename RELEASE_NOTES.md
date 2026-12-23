@@ -1,5 +1,19 @@
 # Release Notes
 
+## v0.1.1
+
+Global-mode safety fixes for machine-wide MCP and agent hook installations:
+
+- **Lazy global MCP startup**: when launched without `--repo` / `--db` outside
+  any git repository, `codegraphen mcp` no longer creates a stray
+  `.codegraphen/index.db` in the current working directory. Omitting `repo` in a
+  tool call returns a clear error instead, while passing `repo` works normally.
+  When launched inside a git repository/worktree, that workspace is
+  auto-detected as the default.
+- **Git-only hook guard**: `codegraphen hook` now skips syncing (still printing
+  `{}`) when the target file is outside any git repository, preventing stray
+  `.codegraphen/` directories under `~` or config folders.
+
 ## v0.1.0
 
 Initial open-source release of CodeGraphen — an incremental multi-language code

@@ -40,7 +40,7 @@ pub fn run_stdio_server_with_config(
     lenient: bool,
 ) -> Result<()> {
     let mut queries = BTreeMap::new();
-    if default_repo.is_none() {
+    if explicit_db {
         queries.insert(db_path.to_path_buf(), CodeGraphQuery::open(db_path)?);
     }
     let mut state = ServerState {
@@ -176,7 +176,7 @@ fn handle_tool_call(state: &mut ServerState, req_id: Value, params: &Value) -> V
     }
 }
 
-fn resolve_target(state: &ServerState, args: &Value) -> (Option<PathBuf>, PathBuf) {
+fn resolve_target(state: &ServerState, args: &Value) -> Result<(Option<PathBuf>, PathBuf)> {
     if let Some(raw_repo) = opt_str(args, "repo") {
         let repo_root = worktree::resolve_repo_root(Path::new(raw_repo));
         let use_default_db = (state.explicit_db && state.default_repo.is_none())
@@ -189,9 +189,14 @@ fn resolve_target(state: &ServerState, args: &Value) -> (Option<PathBuf>, PathBu
         } else {
             repo_root.join(".codegraphen").join("index.db")
         };
-        return (Some(repo_root), db_path);
+        return Ok((Some(repo_root), db_path));
     }
-    (state.default_repo.clone(), state.default_db_path.clone())
+    if state.default_repo.is_some() || state.explicit_db {
+        return Ok((state.default_repo.clone(), state.default_db_path.clone()));
+    }
+    Err(CodeGraphenError::InvalidInput(
+        "missing `repo` argument (pass the repository or git worktree path)".to_owned(),
+    ))
 }
 
 fn maybe_auto_sync(
@@ -238,7 +243,7 @@ fn query_for<'a>(state: &'a mut ServerState, target_db: &Path) -> Result<&'a Cod
 }
 
 fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<String> {
-    let (target_repo, target_db) = resolve_target(state, args);
+    let (target_repo, target_db) = resolve_target(state, args)?;
 
     if name == "codegraph_sync" {
         let repo = target_repo.ok_or_else(|| {

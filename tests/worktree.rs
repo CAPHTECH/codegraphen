@@ -250,3 +250,87 @@ fn cli_auto_discovers_worktree_root_and_hook_syncs_edited_worktree() {
 
     let _ = fs::remove_dir_all(base);
 }
+
+#[test]
+fn global_mcp_and_hook_stay_lazy_and_safe_outside_git_repos() {
+    let base = temp_dir("nongit_global");
+    let outside = base.join("outside");
+    let repo = base.join("repo");
+    fs::create_dir_all(&outside).expect("create outside");
+    fs::create_dir_all(&repo).expect("create repo");
+    write(&repo, "src/lib.rs", "pub fn hello_global() {}\n");
+    let outside_file = outside.join("notes.md");
+    fs::write(&outside_file, "hello\n").expect("write outside file");
+
+    let bin = env!("CARGO_BIN_EXE_codegraphen");
+
+    // 1. Hook on a file outside any git repo is a silent no-op and creates no .codegraphen/.
+    let hook_payload = json!({
+        "hookEventName": "PostToolUse",
+        "cwd": outside,
+        "toolCall": { "id": "t1", "name": "write_file", "args": { "Path": outside_file } }
+    });
+    let mut hook_child = Command::new(bin)
+        .current_dir(&outside)
+        .args(["hook", "--lenient"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn hook");
+    writeln!(hook_child.stdin.take().unwrap(), "{hook_payload}").expect("write hook stdin");
+    let hook_out = hook_child.wait_with_output().expect("wait hook");
+    assert!(hook_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&hook_out.stdout).trim(), "{}");
+    assert!(!outside.join(".codegraphen").exists());
+
+    // 2. Global MCP launched outside any git repo does not create .codegraphen/ on startup,
+    //    asks for `repo` when omitted, and succeeds when `repo` is provided.
+    let mut mcp_child = Command::new(bin)
+        .current_dir(&outside)
+        .args(["mcp", "--auto-sync", "--lenient"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn global mcp");
+    let mut stdin = mcp_child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(mcp_child.stdout.take().unwrap());
+
+    let mut call = |id: i64, name: &str, args: Value| -> Value {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        });
+        writeln!(stdin, "{req}").expect("write mcp");
+        stdin.flush().expect("flush mcp");
+        let mut line = String::new();
+        stdout.read_line(&mut line).expect("read mcp");
+        serde_json::from_str(&line).expect("parse mcp")
+    };
+
+    let missing_repo = call(1, "codegraph_stats", json!({}));
+    assert_eq!(missing_repo["result"]["isError"], true);
+    assert!(missing_repo["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("missing `repo`"));
+    assert!(!outside.join(".codegraphen").exists());
+
+    let with_repo = call(
+        2,
+        "codegraph_search",
+        json!({ "repo": repo, "pattern": "hello_global" }),
+    );
+    assert_eq!(with_repo["result"]["isError"], false);
+    assert!(with_repo["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("hello_global"));
+    assert!(!outside.join(".codegraphen").exists());
+
+    drop(stdin);
+    let _ = mcp_child.wait();
+    let _ = fs::remove_dir_all(base);
+}

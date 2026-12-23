@@ -403,7 +403,15 @@ fn run() -> Result<()> {
             }
         }
         Command::Mcp { auto_sync, lenient } => {
-            let default_repo = cli.repo.as_deref().map(worktree::resolve_repo_root);
+            let default_repo = if let Some(repo) = cli.repo.as_deref() {
+                Some(worktree::resolve_repo_root(repo))
+            } else if cli.db.is_none() {
+                std::env::current_dir()
+                    .ok()
+                    .and_then(|cwd| worktree::find_repo_root(&cwd))
+            } else {
+                None
+            };
             let db_path = resolve_db_path(cli.db.as_deref(), default_repo.as_deref());
             mcp::run_stdio_server_with_config(
                 &db_path,
@@ -433,14 +441,23 @@ fn run_hook(
         .or_else(|| std::env::current_dir().ok());
 
     if let Some(path) = target_path {
-        let repo_root = worktree::resolve_repo_root(&path);
-        let db_path = explicit_db
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| repo_root.join(".codegraphen").join("index.db"));
-        if let Err(err) =
-            sync_repository_with_options(&repo_root, &db_path, registry, SyncOptions { lenient })
-        {
-            eprintln!("codegraphen hook warning: {err}");
+        let maybe_repo_root = if fallback_repo.is_some() || explicit_db.is_some() {
+            Some(worktree::resolve_repo_root(&path))
+        } else {
+            worktree::find_repo_root(&path)
+        };
+        if let Some(repo_root) = maybe_repo_root {
+            let db_path = explicit_db
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| repo_root.join(".codegraphen").join("index.db"));
+            if let Err(err) = sync_repository_with_options(
+                &repo_root,
+                &db_path,
+                registry,
+                SyncOptions { lenient },
+            ) {
+                eprintln!("codegraphen hook warning: {err}");
+            }
         }
     }
     println!("{{}}");

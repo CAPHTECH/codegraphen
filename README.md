@@ -62,7 +62,7 @@ multi-hop callers, and call paths):
 cargo install codegraphen
 
 # From GitHub
-cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.1.0
+cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.1.1
 ```
 
 ## Build
