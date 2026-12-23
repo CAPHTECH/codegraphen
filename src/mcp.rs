@@ -1,0 +1,570 @@
+//! Zero-dependency JSON-RPC 2.0 stdio MCP server keeping warm SQLite connections
+//! per repository / git worktree.
+
+use crate::analyzer::AnalyzerRegistry;
+use crate::error::{CodeGraphenError, Result};
+use crate::format;
+use crate::query::CodeGraphQuery;
+use crate::sync::{sync_repository_with_options, SyncOptions};
+use crate::worktree;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+
+/// Runs a blocking MCP stdio server over newline-delimited JSON-RPC 2.0 messages.
+pub fn run_stdio_server(
+    db_path: &Path,
+    default_repo: Option<&Path>,
+    auto_sync: bool,
+) -> Result<()> {
+    run_stdio_server_with_options(db_path, default_repo, auto_sync, false)
+}
+
+/// Runs a blocking MCP stdio server with configurable default lenient parse mode.
+pub fn run_stdio_server_with_options(
+    db_path: &Path,
+    default_repo: Option<&Path>,
+    auto_sync: bool,
+    lenient: bool,
+) -> Result<()> {
+    run_stdio_server_with_config(db_path, false, default_repo, auto_sync, lenient)
+}
+
+/// Runs a blocking MCP stdio server with explicit DB override and multi-worktree routing.
+pub fn run_stdio_server_with_config(
+    db_path: &Path,
+    explicit_db: bool,
+    default_repo: Option<&Path>,
+    auto_sync: bool,
+    lenient: bool,
+) -> Result<()> {
+    let mut queries = BTreeMap::new();
+    if default_repo.is_none() {
+        queries.insert(db_path.to_path_buf(), CodeGraphQuery::open(db_path)?);
+    }
+    let mut state = ServerState {
+        default_db_path: db_path.to_path_buf(),
+        explicit_db,
+        default_repo: default_repo.map(worktree::resolve_repo_root),
+        auto_sync,
+        lenient,
+        registry: AnalyzerRegistry::with_defaults(),
+        queries,
+    };
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut writer = io::BufWriter::new(stdout.lock());
+
+    for line in stdin.lock().lines() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let msg: Value = match serde_json::from_str(trimmed) {
+            Ok(val) => val,
+            Err(err) => {
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": { "code": -32700, "message": format!("parse error: {err}") }
+                    }),
+                )?;
+                continue;
+            }
+        };
+
+        let id = msg.get("id").cloned();
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+
+        // Notifications have no `id` and expect no response.
+        let Some(req_id) = id else {
+            continue;
+        };
+
+        let response = match method {
+            "initialize" => {
+                let requested = params
+                    .get("protocolVersion")
+                    .and_then(Value::as_str)
+                    .unwrap_or("2024-11-05");
+                let protocol = if matches!(requested, "2024-11-05" | "2025-03-26" | "2025-06-18") {
+                    requested
+                } else {
+                    "2024-11-05"
+                };
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": protocol,
+                        "capabilities": { "tools": {} },
+                        "serverInfo": {
+                            "name": "codegraphen",
+                            "version": env!("CARGO_PKG_VERSION")
+                        }
+                    }
+                })
+            }
+            "ping" => json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }),
+            "tools/list" => json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": { "tools": tool_definitions() }
+            }),
+            "tools/call" => handle_tool_call(&mut state, req_id, &params),
+            other => json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": { "code": -32601, "message": format!("method not found: {other}") }
+            }),
+        };
+
+        write_json_line(&mut writer, &response)?;
+    }
+
+    Ok(())
+}
+
+struct ServerState {
+    default_db_path: PathBuf,
+    explicit_db: bool,
+    default_repo: Option<PathBuf>,
+    auto_sync: bool,
+    lenient: bool,
+    registry: AnalyzerRegistry,
+    queries: BTreeMap<PathBuf, CodeGraphQuery>,
+}
+
+fn write_json_line(writer: &mut impl Write, value: &Value) -> Result<()> {
+    serde_json::to_writer(&mut *writer, value)?;
+    writer.write_all(b"\n")?;
+    writer.flush()?;
+    Ok(())
+}
+
+fn handle_tool_call(state: &mut ServerState, req_id: Value, params: &Value) -> Value {
+    let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    let result = dispatch_tool(state, name, &args);
+    match result {
+        Ok(text) => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "content": [{ "type": "text", "text": text }],
+                "isError": false
+            }
+        }),
+        Err(err) => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "content": [{ "type": "text", "text": err.to_string() }],
+                "isError": true
+            }
+        }),
+    }
+}
+
+fn resolve_target(state: &ServerState, args: &Value) -> (Option<PathBuf>, PathBuf) {
+    if let Some(raw_repo) = opt_str(args, "repo") {
+        let repo_root = worktree::resolve_repo_root(Path::new(raw_repo));
+        let use_default_db = (state.explicit_db && state.default_repo.is_none())
+            || state
+                .default_repo
+                .as_ref()
+                .is_some_and(|def| worktree::same_path(def, &repo_root));
+        let db_path = if use_default_db {
+            state.default_db_path.clone()
+        } else {
+            repo_root.join(".codegraphen").join("index.db")
+        };
+        return (Some(repo_root), db_path);
+    }
+    (state.default_repo.clone(), state.default_db_path.clone())
+}
+
+fn maybe_auto_sync(
+    state: &mut ServerState,
+    target_repo: Option<&Path>,
+    target_db: &Path,
+) -> Result<()> {
+    if !state.auto_sync {
+        return Ok(());
+    }
+    let Some(repo) = target_repo else {
+        return Ok(());
+    };
+    let report = sync_repository_with_options(
+        repo,
+        target_db,
+        &state.registry,
+        SyncOptions {
+            lenient: state.lenient,
+        },
+    )?;
+    if report.seeded_from_main
+        || report.files_added > 0
+        || report.files_modified > 0
+        || report.files_deleted > 0
+        || !state.queries.contains_key(target_db)
+    {
+        state
+            .queries
+            .insert(target_db.to_path_buf(), CodeGraphQuery::open(target_db)?);
+    }
+    Ok(())
+}
+
+fn query_for<'a>(state: &'a mut ServerState, target_db: &Path) -> Result<&'a CodeGraphQuery> {
+    if !state.queries.contains_key(target_db) {
+        let opened = CodeGraphQuery::open(target_db)?;
+        state.queries.insert(target_db.to_path_buf(), opened);
+    }
+    state
+        .queries
+        .get(target_db)
+        .ok_or_else(|| CodeGraphenError::InvalidInput("failed to open query cache".to_owned()))
+}
+
+fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<String> {
+    let (target_repo, target_db) = resolve_target(state, args);
+
+    if name == "codegraph_sync" {
+        let repo = target_repo.ok_or_else(|| {
+            CodeGraphenError::InvalidInput(
+                "missing `repo` argument and no default --repo configured".to_owned(),
+            )
+        })?;
+        let lenient = opt_bool(args, "lenient", state.lenient);
+        let report = sync_repository_with_options(
+            &repo,
+            &target_db,
+            &state.registry,
+            SyncOptions { lenient },
+        )?;
+        state
+            .queries
+            .insert(target_db.clone(), CodeGraphQuery::open(&target_db)?);
+        let mut msg = format!(
+            "files: +{} ~{} -{} (={} unchanged) | cells: +{} ~{} -{} | incidences: +{} ~{} -{} | unresolved: {}",
+            report.files_added,
+            report.files_modified,
+            report.files_deleted,
+            report.files_unchanged,
+            report.cells_added,
+            report.cells_updated,
+            report.cells_removed,
+            report.incidences_added,
+            report.incidences_updated,
+            report.incidences_removed,
+            report.unresolved_cells
+        );
+        if report.seeded_from_main {
+            msg.push_str(" | seeded");
+        }
+        if report.files_skipped > 0 {
+            msg.push_str(&format!(" | skipped: {}", report.files_skipped));
+            for warn in &report.parse_warnings {
+                msg.push_str(&format!("\n  warn {}: {}", warn.rel_path, warn.reason));
+            }
+        }
+        return Ok(msg);
+    }
+
+    maybe_auto_sync(state, target_repo.as_deref(), &target_db)?;
+    let query = query_for(state, &target_db)?;
+
+    match name {
+        "codegraph_search" => {
+            let pattern = req_str(args, "pattern")?;
+            let kind = opt_str(args, "kind");
+            let path = opt_str(args, "path");
+            let include_unresolved = opt_bool(args, "include_unresolved", false);
+            let limit = opt_usize(args, "limit", 30);
+            let hits = query.search(pattern, kind, path, include_unresolved, limit)?;
+            Ok(format::format_search(&hits, false))
+        }
+        "codegraph_context" => {
+            let targets = extract_targets(args)?;
+            let signatures_only = opt_bool(args, "signatures_only", false);
+            let include_unresolved = opt_bool(args, "include_unresolved", false);
+            let include_tests = opt_bool(args, "include_tests", false);
+            let contexts = query.context_many(&targets, include_unresolved, include_tests)?;
+            let rendered: Vec<String> = contexts
+                .iter()
+                .map(|ctx| format::format_context(ctx, signatures_only))
+                .collect();
+            Ok(rendered.join("\n---\n"))
+        }
+        "codegraph_brief" => {
+            let target = req_str(args, "target")?;
+            let depth = opt_usize(args, "depth", 2);
+            let signatures_only = opt_bool(args, "signatures_only", false);
+            let include_tests = opt_bool(args, "include_tests", false);
+            let brief = query.brief(target, depth, include_tests)?;
+            Ok(format::format_brief(&brief, signatures_only))
+        }
+        "codegraph_callers" => {
+            let target = req_str(args, "target")?;
+            let depth = opt_usize(args, "depth", 3);
+            let relation = opt_str(args, "relation").unwrap_or("calls");
+            let include_tests = opt_bool(args, "include_tests", false);
+            let nodes = query.callers(target, relation, depth, include_tests)?;
+            Ok(format::format_hops_grouped(&nodes))
+        }
+        "codegraph_callees" => {
+            let target = req_str(args, "target")?;
+            let depth = opt_usize(args, "depth", 3);
+            let relation = opt_str(args, "relation").unwrap_or("calls");
+            let include_unresolved = opt_bool(args, "include_unresolved", false);
+            let nodes = query.callees(target, relation, depth, include_unresolved)?;
+            Ok(format::format_hops_grouped(&nodes))
+        }
+        "codegraph_path" => {
+            let from = req_str(args, "from")?;
+            let to = req_str(args, "to")?;
+            let relation = opt_str(args, "relation").unwrap_or("calls");
+            let max_depth = opt_usize(args, "max_depth", 12);
+            let result = query.path(from, to, relation, max_depth)?;
+            Ok(format::format_path(&result))
+        }
+        "codegraph_cycles" => {
+            let relation = opt_str(args, "relation").unwrap_or("calls");
+            let max_cycles = opt_usize(args, "max_cycles", 20);
+            let cycles = query.cycles(relation, max_cycles)?;
+            if cycles.is_empty() {
+                return Ok("no cycles found".to_owned());
+            }
+            let lines: Vec<String> = cycles
+                .into_iter()
+                .map(|c| c.vertex_cell_ids.join(" -> "))
+                .collect();
+            Ok(lines.join("\n"))
+        }
+        "codegraph_outline" => {
+            let path = req_str(args, "path")?;
+            let signatures_only = opt_bool(args, "signatures_only", false);
+            let (resolved, items) = query.outline(path)?;
+            Ok(format::format_outline(&resolved, &items, signatures_only))
+        }
+        "codegraph_stats" => {
+            let stats = query.stats()?;
+            Ok(format!(
+                "files: {} | defined_cells: {} | unresolved_cells: {} | incidences: {} | payloads: {}",
+                stats.files,
+                stats.defined_cells,
+                stats.unresolved_cells,
+                stats.incidences,
+                stats.payloads
+            ))
+        }
+        other => Err(CodeGraphenError::InvalidInput(format!(
+            "unknown tool: {other}"
+        ))),
+    }
+}
+
+fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| CodeGraphenError::InvalidInput(format!("missing required string `{key}`")))
+}
+
+fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn opt_bool(args: &Value, key: &str, default: bool) -> bool {
+    args.get(key).and_then(Value::as_bool).unwrap_or(default)
+}
+
+fn opt_usize(args: &Value, key: &str, default: usize) -> usize {
+    args.get(key)
+        .and_then(Value::as_u64)
+        .map_or(default, |v| v as usize)
+}
+
+fn extract_targets(args: &Value) -> Result<Vec<String>> {
+    if let Some(val) = args.get("targets") {
+        if let Some(single) = val.as_str() {
+            return Ok(vec![single.to_owned()]);
+        }
+        if let Some(arr) = val.as_array() {
+            let targets: Vec<String> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            if !targets.is_empty() {
+                return Ok(targets);
+            }
+        }
+    }
+    if let Some(single) = opt_str(args, "target") {
+        return Ok(vec![single.to_owned()]);
+    }
+    Err(CodeGraphenError::InvalidInput(
+        "missing `targets` (string or array of strings)".to_owned(),
+    ))
+}
+
+fn repo_prop() -> Value {
+    json!({
+        "type": "string",
+        "description": "Optional repository or git worktree root path (or any path inside it) to target instead of the server default."
+    })
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "codegraph_sync",
+            "description": "Incrementally index or synchronize repository changes into the code graph.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": repo_prop(),
+                    "lenient": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "codegraph_search",
+            "description": "Ranked substring search for symbols with optional kind and path filters.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": repo_prop(),
+                    "pattern": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "path": { "type": "string" },
+                    "include_unresolved": { "type": "boolean" },
+                    "limit": { "type": "integer" }
+                },
+                "required": ["pattern"]
+            }
+        },
+        {
+            "name": "codegraph_context",
+            "description": "Fetch verbatim snippet (or signature only) and grouped relations for one or more symbols.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": repo_prop(),
+                    "targets": { "type": "array", "items": { "type": "string" } },
+                    "signatures_only": { "type": "boolean" },
+                    "include_unresolved": { "type": "boolean" },
+                    "include_tests": { "type": "boolean" }
+                },
+                "required": ["targets"]
+            }
+        },
+        {
+            "name": "codegraph_brief",
+            "description": "Combined snippet, immediate relations, and multi-hop reverse callers in one call.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": repo_prop(),
+                    "target": { "type": "string" },
+                    "depth": { "type": "integer" },
+                    "signatures_only": { "type": "boolean" },
+                    "include_tests": { "type": "boolean" }
+                },
+                "required": ["target"]
+            }
+        },
+        {
+            "name": "codegraph_callers",
+            "description": "Expand N-hop reverse callers grouped by file path (tests excluded by default).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": repo_prop(),
+                    "target": { "type": "string" },
+                    "depth": { "type": "integer" },
+                    "relation": { "type": "string" },
+                    "include_tests": { "type": "boolean" }
+                },
+                "required": ["target"]
+            }
+        },
+        {
+            "name": "codegraph_callees",
+            "description": "Expand N-hop forward callees grouped by file path.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": repo_prop(),
+                    "target": { "type": "string" },
+                    "depth": { "type": "integer" },
+                    "relation": { "type": "string" },
+                    "include_unresolved": { "type": "boolean" }
+                },
+                "required": ["target"]
+            }
+        },
+        {
+            "name": "codegraph_path",
+            "description": "Find shortest directed path between two symbols using bidirectional BFS.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": repo_prop(),
+                    "from": { "type": "string" },
+                    "to": { "type": "string" },
+                    "relation": { "type": "string" },
+                    "max_depth": { "type": "integer" }
+                },
+                "required": ["from", "to"]
+            }
+        },
+        {
+            "name": "codegraph_cycles",
+            "description": "Detect simple directed cycles over a relation type using HigherGraphen.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": repo_prop(),
+                    "relation": { "type": "string" },
+                    "max_cycles": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "codegraph_outline",
+            "description": "List all symbols defined in a source file ordered by line number.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": repo_prop(),
+                    "path": { "type": "string" },
+                    "signatures_only": { "type": "boolean" }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "codegraph_stats",
+            "description": "Show counts of indexed files, defined cells, unresolved cells, incidences, and payloads.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "repo": repo_prop() }
+            }
+        }
+    ])
+}

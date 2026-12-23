@@ -1,0 +1,155 @@
+# codegraphen
+
+Incremental multi-language code graph indexer, query CLI, and stdio MCP server
+built on [HigherGraphen](https://github.com/CAPHTECH/higher-graphen).
+
+## Supported Languages
+
+| Language | Extensions |
+| --- | --- |
+| Rust | `.rs` |
+| TypeScript | `.ts`, `.mts`, `.cts` |
+| TSX | `.tsx` |
+| JavaScript / JSX | `.js`, `.jsx`, `.mjs`, `.cjs` |
+| Python | `.py` |
+| Go | `.go` |
+| Kotlin | `.kt`, `.kts` |
+| Swift | `.swift` |
+| PHP | `.php` |
+
+Cross-file call resolution is isolated by language family (e.g., `.tsx` resolves
+`.ts` and `.js`, while Go/Python/Rust/Kotlin/Swift/PHP do not cross-link into
+unrelated languages).
+
+## Install
+
+```sh
+# From GitHub
+cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.1.0
+
+# From crates.io (once published)
+cargo install codegraphen
+```
+
+## Build
+
+```sh
+cargo build --release
+```
+
+## Storage Layout
+
+By default, `codegraphen` stores its SQLite index at `<repo>/.codegraphen/index.db`
+and automatically writes `.codegraphen/.gitignore` containing `*` so local index
+artifacts stay untracked even if a repository forgets to add `.codegraphen/` to
+its root `.gitignore`. Override the location anytime with `--db <path>`.
+
+## CLI Usage
+
+```sh
+# Index or incrementally sync a repository (writes <repo>/.codegraphen/index.db)
+codegraphen index /path/to/repo
+codegraphen sync /path/to/repo
+
+# Strict parse-error handling is the default (fails without advancing watermarks).
+# Pass --lenient to skip files with syntax/UTF-8 errors and report warnings:
+codegraphen sync --lenient /path/to/repo
+
+# Query commands (pass --repo <path> or --db <path> outside the repo root)
+codegraphen --repo /path/to/repo search apply_patch
+codegraphen --repo /path/to/repo outline store/patch.rs --signatures
+codegraphen --repo /path/to/repo context InMemorySpaceStore::apply_patch
+codegraphen --repo /path/to/repo context apply_patch insert_cell --signatures
+codegraphen --repo /path/to/repo brief validate_cell_references --depth 3
+codegraphen --repo /path/to/repo callers validate_cell_references --depth 3
+codegraphen --repo /path/to/repo callees run_architecture_input_lift --depth 3
+codegraphen --repo /path/to/repo path run_architecture_input_lift InMemorySpaceStore::insert_cell
+codegraphen --repo /path/to/repo cycles --relation calls --max-cycles 10
+codegraphen --repo /path/to/repo stats
+```
+
+Add `--json` to any command for structured JSON output.
+
+## MCP Server (stdio)
+
+```json
+{
+  "mcpServers": {
+    "codegraphen": {
+      "command": "/path/to/codegraphen/target/release/codegraphen",
+      "args": ["mcp", "--repo", "/path/to/repo", "--auto-sync"]
+    }
+  }
+}
+```
+
+With `--auto-sync`, read tools run a fast SHA-256 incremental check (~5 ms on
+no-op) before querying so results reflect working-tree edits automatically.
+Add `--lenient` to skip files with syntax or UTF-8 errors during `--auto-sync`
+and as the default for `codegraph_sync` (which also accepts a per-call
+`lenient: true|false` argument).
+
+## Git Worktrees & Agent Hooks
+
+Each git worktree maintains its own isolated `<worktree>/.codegraphen/index.db`:
+
+- **Automatic seeding**: On the first sync of a newly created linked git worktree,
+  `codegraphen` safely snapshots the main worktree's `.codegraphen/index.db` via
+  SQLite `VACUUM INTO` (WAL-safe) and only re-parses files that differ from `main`.
+- **CLI auto-discovery**: When `--repo` and `--db` are omitted, CLI commands walk
+  up from the current directory to the enclosing `.git` directory or worktree `.git` file.
+- **MCP dynamic routing**: Every MCP tool accepts an optional `repo` argument
+  (root or any subdirectory of a worktree), keeping a separate warm SQLite connection
+  per worktree so `main`'s index is never polluted.
+- **Built-in lifecycle hook**: `codegraphen hook --lenient` reads Antigravity /
+  Claude Code hook JSON from `stdin`, resolves the edited file's worktree root,
+  syncs that worktree's index, and always outputs `{}` (fail-open).
+
+```json
+{
+  "codegraphen-sync": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "codegraphen hook --lenient",
+        "timeout": 30
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "codegraphen hook --lenient",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+## Agent Instructions (AGENTS.md / CLAUDE.md)
+
+Add the following snippet to your repository's `AGENTS.md` or `CLAUDE.md` so AI
+coding agents prefer `codegraphen` over broad `rg` scans and full-file reads:
+
+````markdown
+## Code Navigation (`codegraphen`)
+
+Prefer `codegraphen` (MCP tools or CLI) over `rg` + reading entire files when
+locating definitions, tracing impact, or exploring architecture:
+
+- **Locate**: use `codegraph_search` / `codegraph_outline` (with `signatures_only: true` / `--signatures`) before opening files.
+- **Inspect**: use `codegraph_brief` or `codegraph_context` (use `signatures_only: true` for broad surveys) to read exact snippets alongside immediate callers and callees.
+- **Impact & paths**: use `codegraph_callers`, `codegraph_callees`, `codegraph_path`, and `codegraph_cycles` before refactoring or changing public APIs.
+- **Git worktrees**: when working inside a linked git worktree, pass `repo: "<worktree_path>"` to MCP tools (or run the CLI inside the worktree) so queries hit that worktree's isolated `.codegraphen/index.db`.
+- **Fallback**: read files directly only for non-code files or exact surrounding edit context.
+````
+
+## License
+
+Licensed under the Apache License 2.0. See [LICENSE](LICENSE) and
+[NOTICE](NOTICE).

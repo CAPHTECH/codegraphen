@@ -1,0 +1,759 @@
+//! Integration tests covering TypeScript/TSX/JavaScript, Python, Go, Kotlin, Swift, PHP,
+//! polyglot language-family isolation, and strict vs `--lenient` parse error handling.
+
+use codegraphen::{
+    sync_repository, sync_repository_with_options, AnalyzerRegistry, CodeGraphDb, CodeGraphQuery,
+    CodeGraphenError, SyncOptions,
+};
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("codegraphen_ml_{tag}_{nanos}"));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn write(root: &Path, rel: &str, content: &str) {
+    let full = root.join(rel);
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent).expect("create parent");
+    }
+    fs::write(full, content).expect("write file");
+}
+
+#[test]
+fn typescript_tsx_and_javascript_cross_file_graph() {
+    let dir = temp_dir("ts");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        "src/contracts.ts",
+        r#"
+export interface Store {
+    save(id: string): void;
+}
+export class BaseStore {
+    protected audit(msg: string): void {}
+}
+"#,
+    );
+    write(
+        &repo,
+        "src/service.ts",
+        r#"
+import { BaseStore, Store } from "./contracts";
+
+export class UserStore extends BaseStore implements Store {
+    save(id: string): void {
+        this.audit(id);
+    }
+}
+
+export const runUser = (store: UserStore) => {
+    store.save("u1");
+    formatName("alice");
+};
+"#,
+    );
+    write(
+        &repo,
+        "src/util.js",
+        r#"
+export function formatName(name) {
+    return name.trim();
+}
+"#,
+    );
+    write(
+        &repo,
+        "src/App.tsx",
+        r#"
+import { runUser, UserStore } from "./service";
+
+export function AppView() {
+    const store = new UserStore();
+    return runUser(store);
+}
+"#,
+    );
+    write(
+        &repo,
+        "src/service.test.ts",
+        r#"
+import { formatName } from "./util";
+export function testFormat() {
+    return formatName("bob");
+}
+"#,
+    );
+
+    let report = sync_repository(&repo, &db, &registry).expect("sync ts/tsx/js");
+    assert_eq!(report.files_added, 5);
+    assert_eq!(report.files_skipped, 0);
+
+    let q = CodeGraphQuery::open(&db).expect("open query");
+
+    // Cross-file path .tsx -> .ts -> .js works within js_ts language family.
+    let path = q.path("AppView", "formatName", "calls", 8).expect("path");
+    assert!(path.reachable, "expected AppView -> runUser -> formatName");
+    assert_eq!(
+        path.cell_ids,
+        vec![
+            "sym:src/App.tsx:function:AppView",
+            "sym:src/service.ts:function:runUser",
+            "sym:src/util.js:function:formatName",
+        ]
+    );
+
+    // Typed parameter + `this.audit()` resolution.
+    let save_path = q
+        .path("runUser", "BaseStore::audit", "calls", 8)
+        .expect("audit path");
+    assert!(save_path.reachable);
+
+    // Class extends / implements relations resolve to class / interface.
+    let ctx = q
+        .context("UserStore", false, false)
+        .expect("UserStore context");
+    assert!(ctx
+        .outgoing
+        .iter()
+        .any(|e| e.relation_type == "extends" && e.peer_label == "BaseStore"));
+    assert!(ctx
+        .outgoing
+        .iter()
+        .any(|e| e.relation_type == "implements" && e.peer_label == "Store"));
+
+    // *.test.ts callers are excluded by default and included when requested.
+    let callers_prod = q
+        .callers("formatName", "calls", 2, false)
+        .expect("prod callers");
+    assert!(callers_prod.iter().all(|n| n.label != "testFormat"));
+    let callers_all = q
+        .callers("formatName", "calls", 2, true)
+        .expect("all callers");
+    assert!(callers_all.iter().any(|n| n.label == "testFormat"));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn python_classes_self_calls_and_test_filtering() {
+    let dir = temp_dir("py");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        "pkg/base.py",
+        r#"
+class BaseRepo:
+    def log_op(self, msg: str):
+        pass
+"#,
+    );
+    write(
+        &repo,
+        "pkg/repo.py",
+        r#"
+from pkg.base import BaseRepo
+
+class UserRepo(BaseRepo):
+    def fetch(self, uid: str):
+        self.log_op(uid)
+
+def run_job(repo: UserRepo):
+    repo.fetch("1")
+"#,
+    );
+    write(
+        &repo,
+        "tests/test_repo.py",
+        r#"
+from pkg.repo import run_job, UserRepo
+
+def test_run_job():
+    repo = UserRepo()
+    run_job(repo)
+"#,
+    );
+
+    let report = sync_repository(&repo, &db, &registry).expect("sync py");
+    assert_eq!(report.files_added, 3);
+
+    let q = CodeGraphQuery::open(&db).expect("open query");
+    let path = q
+        .path("run_job", "BaseRepo::log_op", "calls", 8)
+        .expect("py path");
+    assert!(path.reachable);
+
+    let ctx = q
+        .context("UserRepo", false, false)
+        .expect("UserRepo context");
+    assert!(ctx
+        .outgoing
+        .iter()
+        .any(|e| e.relation_type == "extends" && e.peer_label == "BaseRepo"));
+
+    let callers_prod = q.callers("run_job", "calls", 2, false).expect("prod");
+    assert!(callers_prod.is_empty());
+    let callers_all = q.callers("run_job", "calls", 2, true).expect("all");
+    assert!(callers_all.iter().any(|n| n.label == "test_run_job"));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn go_structs_interfaces_receiver_methods_and_tests() {
+    let dir = temp_dir("go");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        "internal/store/store.go",
+        r#"
+package store
+
+type Reader interface {
+    Get(id string) string
+}
+
+type Store struct{}
+
+func NewStore() *Store {
+    return &Store{}
+}
+
+func (s *Store) validate(id string) bool {
+    return id != ""
+}
+
+func (s *Store) Insert(id string) {
+    s.validate(id)
+}
+"#,
+    );
+    write(
+        &repo,
+        "cmd/app/main.go",
+        r#"
+package main
+
+import "example.com/internal/store"
+
+func main() {
+    s := store.NewStore()
+    s.Insert("42")
+}
+"#,
+    );
+    write(
+        &repo,
+        "internal/store/store_test.go",
+        r#"
+package store
+
+import "testing"
+
+func TestInsert(t *testing.T) {
+    s := NewStore()
+    s.Insert("t1")
+}
+"#,
+    );
+
+    let report = sync_repository(&repo, &db, &registry).expect("sync go");
+    assert_eq!(report.files_added, 3);
+
+    let q = CodeGraphQuery::open(&db).expect("open query");
+    let path = q
+        .path("main", "Store::validate", "calls", 8)
+        .expect("go path");
+    assert!(
+        path.reachable,
+        "expected main -> Store::Insert -> Store::validate"
+    );
+
+    let callers_prod = q.callers("Store::Insert", "calls", 2, false).expect("prod");
+    assert!(callers_prod.iter().any(|n| n.label == "main"));
+    assert!(callers_prod.iter().all(|n| n.label != "TestInsert"));
+
+    let callers_all = q.callers("Store::Insert", "calls", 2, true).expect("all");
+    assert!(callers_all.iter().any(|n| n.label == "TestInsert"));
+
+    let (_, outline) = q.outline("internal/store/store.go").expect("go outline");
+    assert!(outline
+        .iter()
+        .any(|s| s.kind == "interface" && s.name == "Reader"));
+    assert!(outline
+        .iter()
+        .any(|s| s.kind == "struct" && s.name == "Store"));
+    assert!(outline
+        .iter()
+        .any(|s| s.kind == "method" && s.qualified_name == "Store::Insert"));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn kotlin_classes_interfaces_companion_and_tests() {
+    let dir = temp_dir("kt");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        "src/main/kotlin/Contracts.kt",
+        r#"
+interface Repository {
+    fun load(id: String): String
+}
+
+open class BaseRepository {
+    fun trace(msg: String) {}
+}
+"#,
+    );
+    write(
+        &repo,
+        "src/main/kotlin/Service.kt",
+        r#"
+class UserRepository : BaseRepository(), Repository {
+    override fun load(id: String): String {
+        this.trace(id)
+        return id
+    }
+
+    companion object {
+        fun create(): UserRepository = UserRepository()
+    }
+}
+
+fun handleRequest(repo: UserRepository): String {
+    return repo.load("k1")
+}
+"#,
+    );
+    write(
+        &repo,
+        "src/test/kotlin/ServiceTest.kt",
+        r#"
+class ServiceTest {
+    @Test
+    fun loadsUser() {
+        val repo = UserRepository()
+        handleRequest(repo)
+    }
+}
+"#,
+    );
+
+    let report = sync_repository(&repo, &db, &registry).expect("sync kt");
+    assert_eq!(report.files_added, 3);
+
+    let q = CodeGraphQuery::open(&db).expect("open query");
+    let path = q
+        .path("handleRequest", "BaseRepository::trace", "calls", 8)
+        .expect("kt path");
+    assert!(path.reachable);
+
+    let ctx = q
+        .context("UserRepository", false, false)
+        .expect("kt context");
+    assert!(ctx
+        .outgoing
+        .iter()
+        .any(|e| e.relation_type == "extends" && e.peer_label == "BaseRepository"));
+    assert!(ctx
+        .outgoing
+        .iter()
+        .any(|e| e.relation_type == "implements" && e.peer_label == "Repository"));
+
+    let callers_prod = q.callers("handleRequest", "calls", 2, false).expect("prod");
+    assert!(callers_prod.is_empty());
+    let callers_all = q.callers("handleRequest", "calls", 2, true).expect("all");
+    assert!(callers_all.iter().any(|n| n.label.ends_with("loadsUser")));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn swift_protocols_extensions_and_xctest() {
+    let dir = temp_dir("swift");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        "Sources/Store.swift",
+        r#"
+protocol Storable {
+    func save(id: String)
+}
+
+class BaseService {
+    func audit(msg: String) {}
+}
+
+class UserService: BaseService, Storable {
+    func save(id: String) {
+        self.audit(msg: id)
+    }
+}
+
+extension UserService {
+    func run(id: String) {
+        self.save(id: id)
+    }
+}
+
+func entrypoint(svc: UserService) {
+    svc.run(id: "s1")
+}
+"#,
+    );
+    write(
+        &repo,
+        "Tests/StoreTests.swift",
+        r#"
+class StoreTests: XCTestCase {
+    func testEntrypoint() {
+        let svc = UserService()
+        entrypoint(svc: svc)
+    }
+}
+"#,
+    );
+
+    let report = sync_repository(&repo, &db, &registry).expect("sync swift");
+    assert_eq!(report.files_added, 2);
+
+    let q = CodeGraphQuery::open(&db).expect("open query");
+    let path = q
+        .path("entrypoint", "BaseService::audit", "calls", 8)
+        .expect("swift path");
+    assert!(path.reachable);
+
+    let ctx = q
+        .context("UserService", false, false)
+        .expect("swift context");
+    assert!(ctx
+        .outgoing
+        .iter()
+        .any(|e| e.relation_type == "extends" && e.peer_label == "BaseService"));
+    assert!(ctx
+        .outgoing
+        .iter()
+        .any(|e| e.relation_type == "extends" && e.peer_label == "Storable"));
+
+    let callers_prod = q.callers("entrypoint", "calls", 2, false).expect("prod");
+    assert!(callers_prod.is_empty());
+    let callers_all = q.callers("entrypoint", "calls", 2, true).expect("all");
+    assert!(callers_all
+        .iter()
+        .any(|n| n.label.ends_with("testEntrypoint")));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn php_namespaces_traits_interfaces_and_phpunit() {
+    let dir = temp_dir("php");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        "src/Contracts.php",
+        r#"<?php
+namespace App;
+
+interface RepositoryInterface {
+    public function persist(string $id): void;
+}
+
+class BaseRepository {
+    protected function record(string $msg): void {}
+}
+"#,
+    );
+    write(
+        &repo,
+        "src/UserRepository.php",
+        r#"<?php
+namespace App;
+
+use App\RepositoryInterface;
+
+trait AuditableTrait {
+    public function touch(): void {}
+}
+
+class UserRepository extends BaseRepository implements RepositoryInterface {
+    public function persist(string $id): void {
+        $this->record($id);
+    }
+}
+
+function handleUser(UserRepository $repo): void {
+    $repo->persist("p1");
+}
+"#,
+    );
+    write(
+        &repo,
+        "tests/UserRepositoryTest.php",
+        r#"<?php
+class UserRepositoryTest extends TestCase {
+    public function testHandle(): void {
+        $repo = new UserRepository();
+        handleUser($repo);
+    }
+}
+"#,
+    );
+
+    let report = sync_repository(&repo, &db, &registry).expect("sync php");
+    assert_eq!(report.files_added, 3);
+
+    let q = CodeGraphQuery::open(&db).expect("open query");
+    let path = q
+        .path("handleUser", "BaseRepository::record", "calls", 8)
+        .expect("php path");
+    assert!(path.reachable);
+
+    let ctx = q
+        .context("UserRepository", false, false)
+        .expect("php context");
+    assert!(ctx
+        .outgoing
+        .iter()
+        .any(|e| e.relation_type == "extends" && e.peer_label == "BaseRepository"));
+    assert!(ctx
+        .outgoing
+        .iter()
+        .any(|e| e.relation_type == "implements" && e.peer_label == "RepositoryInterface"));
+
+    let callers_prod = q.callers("handleUser", "calls", 2, false).expect("prod");
+    assert!(callers_prod.is_empty());
+    let callers_all = q.callers("handleUser", "calls", 2, true).expect("all");
+    assert!(callers_all.iter().any(|n| n.label.ends_with("testHandle")));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn polyglot_repo_isolates_calls_by_language_family() {
+    let dir = temp_dir("polyglot");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        "web/entry.ts",
+        "export function runWeb() { process(); }\n",
+    );
+    write(&repo, "web/worker.ts", "export function process() {}\n");
+    write(
+        &repo,
+        "api/main.go",
+        "package main\nfunc runGo() { process() }\nfunc process() {}\n",
+    );
+    write(
+        &repo,
+        "ml/job.py",
+        "def run_py():\n    process()\n\ndef process():\n    pass\n",
+    );
+
+    let report = sync_repository(&repo, &db, &registry).expect("sync polyglot");
+    assert_eq!(report.files_added, 4);
+
+    let q = CodeGraphQuery::open(&db).expect("open query");
+    let ts_callees = q.callees("runWeb", "calls", 2, false).expect("ts callees");
+    assert_eq!(ts_callees.len(), 1);
+    assert_eq!(ts_callees[0].rel_path.as_deref(), Some("web/worker.ts"));
+
+    let go_callees = q.callees("runGo", "calls", 2, false).expect("go callees");
+    assert_eq!(go_callees.len(), 1);
+    assert_eq!(go_callees[0].rel_path.as_deref(), Some("api/main.go"));
+
+    let py_callees = q.callees("run_py", "calls", 2, false).expect("py callees");
+    assert_eq!(py_callees.len(), 1);
+    assert_eq!(py_callees[0].rel_path.as_deref(), Some("ml/job.py"));
+
+    // Incremental sync touches only the modified language file.
+    write(
+        &repo,
+        "web/worker.ts",
+        "export function process() {}\nexport function extra() {}\n",
+    );
+    let inc = sync_repository(&repo, &db, &registry).expect("inc polyglot");
+    assert_eq!(inc.files_added, 0);
+    assert_eq!(inc.files_modified, 1);
+    assert_eq!(inc.files_unchanged, 3);
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn strict_rejects_parse_errors_while_lenient_skips_and_preserves_watermarks() {
+    let dir = temp_dir("lenient");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(&repo, "good.ts", "export function goodFn() {}\n");
+    write(&repo, "broken.ts", "export function ( { broken\n");
+
+    // 1. Strict mode fails without creating any indexed_files entries.
+    let err = sync_repository(&repo, &db, &registry).expect_err("strict must fail");
+    assert!(matches!(err, CodeGraphenError::Parse { .. }));
+    let raw_db = CodeGraphDb::open(&db).expect("open db");
+    assert!(raw_db.load_indexed_files().expect("files").is_empty());
+    drop(raw_db);
+
+    // 2. Lenient mode indexes good.ts, skips broken.ts, and records warning.
+    let first = sync_repository_with_options(&repo, &db, &registry, SyncOptions { lenient: true })
+        .expect("lenient initial sync");
+    assert_eq!(first.files_added, 1);
+    assert_eq!(first.files_skipped, 1);
+    assert_eq!(first.parse_warnings.len(), 1);
+    assert_eq!(first.parse_warnings[0].rel_path, "broken.ts");
+
+    let raw_db = CodeGraphDb::open(&db).expect("open db");
+    let files = raw_db.load_indexed_files().expect("files");
+    assert!(files.contains_key("good.ts"));
+    assert!(!files.contains_key("broken.ts"));
+    let good_sha_v1 = files["good.ts"].sha256.clone();
+    drop(raw_db);
+
+    // 3. Break already-indexed good.ts and add healthy second.ts under lenient mode:
+    //    good.ts keeps its old watermark and old symbol, while second.ts is indexed.
+    write(&repo, "good.ts", "export function {{{ invalid\n");
+    write(&repo, "second.ts", "export function secondFn() {}\n");
+    let second = sync_repository_with_options(&repo, &db, &registry, SyncOptions { lenient: true })
+        .expect("lenient incremental sync");
+    assert_eq!(second.files_added, 1);
+    assert_eq!(second.files_modified, 0);
+    assert_eq!(second.files_skipped, 2);
+
+    let raw_db = CodeGraphDb::open(&db).expect("open db");
+    let files = raw_db.load_indexed_files().expect("files");
+    assert_eq!(files["good.ts"].sha256, good_sha_v1);
+    assert!(files.contains_key("second.ts"));
+    drop(raw_db);
+
+    let q = CodeGraphQuery::open(&db).expect("open query");
+    assert!(q.context("goodFn", false, false).is_ok());
+    assert!(q.context("secondFn", false, false).is_ok());
+
+    // 4. Fix both files and run strict sync: everything converges cleanly.
+    write(&repo, "good.ts", "export function goodFnV2() {}\n");
+    write(&repo, "broken.ts", "export function fixedFn() {}\n");
+    let final_sync = sync_repository(&repo, &db, &registry).expect("strict recovery sync");
+    assert_eq!(final_sync.files_added, 1);
+    assert_eq!(final_sync.files_modified, 1);
+    assert_eq!(final_sync.files_unchanged, 1);
+    assert_eq!(final_sync.files_skipped, 0);
+
+    let q = CodeGraphQuery::open(&db).expect("open query");
+    assert!(q.context("goodFnV2", false, false).is_ok());
+    assert!(q.context("fixedFn", false, false).is_ok());
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cli_and_mcp_support_lenient_flag() {
+    let bin = env!("CARGO_BIN_EXE_codegraphen");
+    let dir = temp_dir("cli_mcp_lenient");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+
+    write(&repo, "ok.py", "def healthy():\n    return 1\n");
+    write(&repo, "bad.py", "def broken(:\n");
+
+    // CLI strict fails.
+    let strict = Command::new(bin)
+        .args([
+            "--db",
+            db.to_str().unwrap(),
+            "index",
+            repo.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run strict cli");
+    assert!(!strict.status.success());
+
+    // CLI --lenient succeeds with skipped warning.
+    let lenient = Command::new(bin)
+        .args([
+            "--db",
+            db.to_str().unwrap(),
+            "--json",
+            "index",
+            "--lenient",
+            repo.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run lenient cli");
+    assert!(
+        lenient.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&lenient.stderr)
+    );
+    let report: Value = serde_json::from_slice(&lenient.stdout).expect("json report");
+    assert_eq!(report["files_added"], 1);
+    assert_eq!(report["files_skipped"], 1);
+
+    // MCP codegraph_sync with lenient: true succeeds and reports warning.
+    let mut child = Command::new(bin)
+        .args(["--db", db.to_str().unwrap(), "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "codegraph_sync",
+            "arguments": { "repo": repo.to_str().unwrap(), "lenient": true }
+        }
+    });
+    writeln!(stdin, "{req}").expect("write mcp");
+    stdin.flush().expect("flush mcp");
+    let mut line = String::new();
+    stdout.read_line(&mut line).expect("read mcp");
+    let resp: Value = serde_json::from_str(&line).expect("parse mcp");
+    assert_eq!(resp["result"]["isError"], false);
+    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("skipped: 1"), "unexpected text: {text}");
+    assert!(text.contains("bad.py"), "unexpected text: {text}");
+
+    drop(stdin);
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(dir);
+}

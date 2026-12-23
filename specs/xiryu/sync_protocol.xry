@@ -1,0 +1,69 @@
+# Formal model of codegraphen incremental sync + SQLite atomicity + cross-file reference integrity.
+# Two representative files:
+# - file_a: may define symbol `foo` (and may have a parse error)
+# - file_b: may call symbol `foo`
+# Indexed SQLite state tracks sync watermarks, defined cell, unresolved stub cell,
+# 1:1 payload row, and cross-file edge with target-kind flag.
+
+mode induction
+steps 1
+
+var fs_a_has_foo
+var fs_a_parse_ok
+var fs_b_calls_foo
+var db_a_synced
+var db_b_synced
+var cell_foo
+var stub_foo
+var payload_foo
+var edge_b_calls_foo
+var edge_target_is_stub
+
+init not fs_a_has_foo and fs_a_parse_ok and not fs_b_calls_foo
+init db_a_synced and db_b_synced
+init not cell_foo and not stub_foo and not payload_foo
+init not edge_b_calls_foo and not edge_target_is_stub
+
+# Working-tree mutations invalidate the corresponding file sync watermark.
+action edit_file_a_add_foo: true => next.fs_a_has_foo and next.fs_a_parse_ok and not next.db_a_synced
+action edit_file_a_remove_foo: true => not next.fs_a_has_foo and next.fs_a_parse_ok and not next.db_a_synced
+action edit_file_a_syntax_err: true => not next.fs_a_parse_ok and not next.db_a_synced
+action edit_file_b_add_call: not fs_b_calls_foo => next.fs_b_calls_foo and not next.db_b_synced
+action edit_file_b_remove_call: fs_b_calls_foo => not next.fs_b_calls_foo and not next.db_b_synced
+
+# Parse failure aborts before touching SQLite or advancing watermarks.
+action sync_a_parse_fail: not db_a_synced and not fs_a_parse_ok => true
+
+# Lenient batch sync skips broken file_a (preserving its watermark and graph state)
+# while still committing healthy file_b edits with intact cross-file edges and stubs.
+action sync_lenient_skip_a_sync_b_add_call: not db_a_synced and not fs_a_parse_ok and not db_b_synced and fs_b_calls_foo => next.edge_b_calls_foo and (cell_foo -> (not next.stub_foo and not next.edge_target_is_stub)) and (not cell_foo -> (next.stub_foo and next.edge_target_is_stub)) and next.db_b_synced
+action sync_lenient_skip_a_sync_b_remove_call: not db_a_synced and not fs_a_parse_ok and not db_b_synced and not fs_b_calls_foo => not next.edge_b_calls_foo and not next.stub_foo and not next.edge_target_is_stub and next.db_b_synced
+
+# Sync file_a when foo is defined: upsert cell+payload, clear stub, rebind incoming edge.
+action sync_a_add_foo: not db_a_synced and fs_a_parse_ok and fs_a_has_foo => next.cell_foo and next.payload_foo and not next.stub_foo and not next.edge_target_is_stub and next.db_a_synced
+
+# Sync file_a when foo is removed: remove cell+payload; stub iff edge_b_calls_foo exists.
+action sync_a_remove_foo: not db_a_synced and fs_a_parse_ok and not fs_a_has_foo => not next.cell_foo and not next.payload_foo and (edge_b_calls_foo -> (next.stub_foo and next.edge_target_is_stub)) and (not edge_b_calls_foo -> (not next.stub_foo and not next.edge_target_is_stub)) and next.db_a_synced
+
+# Sync file_b: update call edge, create/GC unresolved stub as needed.
+action sync_b_add_call: not db_b_synced and fs_b_calls_foo => next.edge_b_calls_foo and (cell_foo -> (not next.stub_foo and not next.edge_target_is_stub)) and (not cell_foo -> (next.stub_foo and next.edge_target_is_stub)) and next.db_b_synced
+action sync_b_remove_call: not db_b_synced and not fs_b_calls_foo => not next.edge_b_calls_foo and not next.stub_foo and not next.edge_target_is_stub and next.db_b_synced
+
+# No-op when all files are already synced.
+action sync_noop: db_a_synced and db_b_synced => true
+
+# Invariant 1: 1:1 graph-to-payload coherence for defined symbols.
+invariant cell_foo <-> payload_foo
+
+# Invariant 2: A symbol is never simultaneously defined and an unresolved stub.
+invariant not (cell_foo and stub_foo)
+
+# Invariant 3: Every cross-file edge has a live endpoint and accurate stub flag.
+invariant edge_b_calls_foo -> ((cell_foo and not edge_target_is_stub) or (stub_foo and edge_target_is_stub))
+
+# Invariant 4: No orphan unresolved stubs and stub flag cleared when edge absent.
+invariant stub_foo -> edge_b_calls_foo
+invariant not edge_b_calls_foo -> not edge_target_is_stub
+
+# Invariant 5: Parse failure never advances file_a watermark.
+invariant not fs_a_parse_ok -> not db_a_synced

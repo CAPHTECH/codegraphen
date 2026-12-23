@@ -1,0 +1,37 @@
+# Static decision-table model of codegraphen Rust `calls` resolution precedence.
+# Verifies that the prioritized lookup order never binds a call to a module,
+# always prefers own-type methods for `self.foo()`, and prefers same-file
+# helpers over ambiguous or cross-crate fallbacks.
+
+mode bmc
+steps 0
+
+var is_self_call
+var has_self_method
+var has_recv_method
+var has_same_file_fn
+var has_same_crate_fn
+var has_other_crate_fn
+var has_module_match
+
+enum chosen = self_method | recv_method | same_file_fn | same_crate_fn | other_crate_fn | module_sym | unresolved
+
+# Deterministic precedence rules (mirrored in src/sync.rs::SymbolIndex::resolve_call).
+init (is_self_call and has_self_method) -> chosen == self_method
+init (not (is_self_call and has_self_method) and has_recv_method) -> chosen == recv_method
+init (not (is_self_call and has_self_method) and not has_recv_method and has_same_file_fn) -> chosen == same_file_fn
+init (not (is_self_call and has_self_method) and not has_recv_method and not has_same_file_fn and has_same_crate_fn) -> chosen == same_crate_fn
+init (not (is_self_call and has_self_method) and not has_recv_method and not has_same_file_fn and not has_same_crate_fn and has_other_crate_fn) -> chosen == other_crate_fn
+init (not (is_self_call and has_self_method) and not has_recv_method and not has_same_file_fn and not has_same_crate_fn and not has_other_crate_fn) -> chosen == unresolved
+
+# Property 1: a `calls` edge never binds to a module cell.
+invariant chosen != module_sym
+
+# Property 2: `self.foo()` never mis-binds to another crate's function when the type's own method exists.
+invariant (is_self_call and has_self_method) -> chosen == self_method
+
+# Property 3: a same-file helper never falls through to another crate or unresolved.
+invariant (not (is_self_call and has_self_method) and not has_recv_method and has_same_file_fn) -> chosen == same_file_fn
+
+# Property 4: a receiver-typed method never falls through to a free function.
+invariant (not (is_self_call and has_self_method) and has_recv_method) -> chosen == recv_method
