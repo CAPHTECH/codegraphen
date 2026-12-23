@@ -23,26 +23,32 @@ unrelated languages).
 
 ## Performance
 
-Measured on [`CAPHTECH/higher-graphen`](https://github.com/CAPHTECH/higher-graphen)
-(`222` files, `4,754` defined symbols, `827` unresolved stubs, `20,772`
-incidences; `--release` build on Linux). Exact timings depend on hardware and
-repository size.
+Measured with `v0.2.1` (`--release` on Linux) on
+[`CAPHTECH/higher-graphen`](https://github.com/CAPHTECH/higher-graphen)
+(`306` files including `.rs`, `.md`, and `.xry`; `5,790` defined symbols,
+`747` unresolved stubs, `27,424` incidences). Exact timings depend on hardware
+and repository size.
 
 ### Indexing & Sync Latency
 
 | Operation | Time |
 | --- | ---: |
-| Cold full `index` (parallel parsing + atomic `SpacePatch` + SQLite commit) | ~625 ms |
-| Incremental no-op `sync` (SHA-256 fast-path) | ~6.2 ms |
+| Cold full `index` (parallel parsing + atomic `SpacePatch` + SQLite commit) | ~725 ms |
+| Incremental no-op `sync` (SHA-256 fast-path, median of 3 runs) | ~6.5 ms |
 
 ### Warm MCP Query Latency
 
+Median of 3 runs over a single warm stdio MCP session:
+
 | Tool | Time |
 | --- | ---: |
-| `codegraph_outline` | ~0.3 ms |
-| `codegraph_brief` | ~3.2 ms |
-| `codegraph_search` | ~4.3 ms |
-| `codegraph_path` (bidirectional SQLite BFS) | ~6.6 ms |
+| `codegraph_outline` | ~0.1 ms |
+| `codegraph_impact` (`depth: 2`) | ~3.4 ms |
+| `codegraph_brief` (`depth: 2`) | ~3.6 ms |
+| `codegraph_search` | ~4.4 ms |
+| `codegraph_path` (bidirectional SQLite BFS) | ~6.8 ms |
+| `codegraph_audit` (`IncidenceConsistencyEngine`) | ~24 ms |
+| `codegraph_verify` (`ModelChecker`) | ~116 ms |
 
 ### AI Agent Token Efficiency
 
@@ -62,8 +68,35 @@ multi-hop callers, and call paths):
 cargo install codegraphen
 
 # From GitHub
-cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.2.0
+cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.2.1
 ```
+
+## Upgrading
+
+1. **Upgrade the binary**
+
+   ```sh
+   cargo install codegraphen --locked --force
+   ```
+
+2. **Restart MCP sessions**
+   Existing MCP and hook configurations that point to `codegraphen` (for
+   example `~/.cargo/bin/codegraphen`) do not need changes. Start a new agent
+   session or restart the MCP server so newly added tools become visible.
+
+3. **Automatic index rebuild**
+   `codegraphen` stores an `extractor_version` in `.codegraphen/index.db`.
+   Whenever a release changes AST extraction, symbol IDs, edge semantics, or
+   context mapping, the next `sync`, `mcp --auto-sync`, or `hook` call
+   automatically performs a transactional full rebuild — no manual
+   `rm -rf .codegraphen` is required. Strict parse failures preserve the prior
+   index and version until the broken file is fixed. (Git worktrees skip
+   seeding from a stale main-worktree DB and rebuild cleanly.)
+
+4. **Update agent instructions (when new tools are added)**
+   Refresh the `codegraphen` section in `CLAUDE.md`, `AGENTS.md`, or your
+   editor rules so agents know to use newer tools such as `codegraph_impact`,
+   `codegraph_verify`, and `codegraph_audit`.
 
 ## Build
 

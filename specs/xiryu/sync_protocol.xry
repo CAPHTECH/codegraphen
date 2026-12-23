@@ -18,9 +18,10 @@ var stub_foo
 var payload_foo
 var edge_b_calls_foo
 var edge_target_is_stub
+var extractor_current
 
 init not fs_a_has_foo and fs_a_parse_ok and not fs_b_calls_foo
-init db_a_synced and db_b_synced
+init db_a_synced and db_b_synced and extractor_current
 init not cell_foo and not stub_foo and not payload_foo
 init not edge_b_calls_foo and not edge_target_is_stub
 
@@ -49,8 +50,13 @@ action sync_a_remove_foo: not db_a_synced and fs_a_parse_ok and not fs_a_has_foo
 action sync_b_add_call: not db_b_synced and fs_b_calls_foo => next.edge_b_calls_foo and (cell_foo -> (not next.stub_foo and not next.edge_target_is_stub)) and (not cell_foo -> (next.stub_foo and next.edge_target_is_stub)) and next.db_b_synced
 action sync_b_remove_call: not db_b_synced and not fs_b_calls_foo => not next.edge_b_calls_foo and not next.stub_foo and not next.edge_target_is_stub and next.db_b_synced
 
-# No-op when all files are already synced.
-action sync_noop: db_a_synced and db_b_synced => true
+# Extractor version upgrade triggers a transactional full rebuild.
+action upgrade_extractor: extractor_current => not next.extractor_current
+action sync_rebuild_parse_fail: not extractor_current and not fs_a_parse_ok => true
+action sync_rebuild_ok: not extractor_current and fs_a_parse_ok => next.extractor_current and next.db_a_synced and next.db_b_synced and (fs_a_has_foo -> (next.cell_foo and next.payload_foo)) and (not fs_a_has_foo -> (not next.cell_foo and not next.payload_foo)) and (fs_b_calls_foo -> (next.edge_b_calls_foo and (fs_a_has_foo -> (not next.stub_foo and not next.edge_target_is_stub)) and (not fs_a_has_foo -> (next.stub_foo and next.edge_target_is_stub)))) and (not fs_b_calls_foo -> (not next.edge_b_calls_foo and not next.stub_foo and not next.edge_target_is_stub))
+
+# No-op when extractor is current and all files are already synced.
+action sync_noop: extractor_current and db_a_synced and db_b_synced => true
 
 # Invariant 1: 1:1 graph-to-payload coherence for defined symbols.
 invariant cell_foo <-> payload_foo

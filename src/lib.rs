@@ -25,6 +25,6 @@ pub use model::{
 pub use query::CodeGraphQuery;
 pub use storage::CodeGraphDb;
 pub use sync::{
-    sync_repository, sync_repository_with_options, SyncOptions, CODE_SPACE_ID,
+    sync_repository, sync_repository_with_options, SyncOptions, CODE_SPACE_ID, EXTRACTOR_VERSION,
     UNRESOLVED_SOURCE_URI,
 };

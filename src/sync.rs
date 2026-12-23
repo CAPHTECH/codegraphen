@@ -23,6 +23,10 @@ use walkdir::{DirEntry, WalkDir};
 pub const CODE_SPACE_ID: &str = "space:codegraphen";
 /// Synthetic `SourceRef.uri` assigned to unresolved placeholder symbol cells.
 pub const UNRESOLVED_SOURCE_URI: &str = "codegraphen://unresolved";
+/// Monotonic index/extractor format version persisted in SQLite `meta`.
+/// Bump whenever AST extraction, symbol IDs, edge semantics, or context mapping
+/// change so existing `.codegraphen/index.db` files rebuild cleanly on the next sync.
+pub const EXTRACTOR_VERSION: &str = "2";
 
 struct DiskFile {
     rel_path: String,
@@ -77,12 +81,25 @@ pub fn sync_repository_with_options(
 
     let seeded_from_main = crate::worktree::seed_worktree_db_if_needed(repo_root, db_path);
     let mut db = CodeGraphDb::open(db_path)?;
-    let existing_files = db.load_indexed_files()?;
+    let had_snapshot = db.has_snapshot()?;
+    let stored_version = db.load_extractor_version()?;
+    let version_mismatch = stored_version.as_deref() != Some(EXTRACTOR_VERSION);
+    let needs_full_reindex = version_mismatch && had_snapshot;
+    let existing_files = if needs_full_reindex {
+        BTreeMap::new()
+    } else {
+        db.load_indexed_files()?
+    };
     let (scanned, unindexed_extensions) = scan_files(repo_root, effective_registry)?;
     let (added, modified, deleted, unchanged) = classify_changes(&existing_files, &scanned);
 
     // Fast path: skip loading the graph completely on no-op sync.
-    if added.is_empty() && modified.is_empty() && deleted.is_empty() && db.has_snapshot()? {
+    if !version_mismatch
+        && added.is_empty()
+        && modified.is_empty()
+        && deleted.is_empty()
+        && had_snapshot
+    {
         db.save_sync_metadata(&unindexed_extensions, &[])?;
         let (_, unresolved_cells) = db.count_cells()?;
         return Ok(SyncReport {
@@ -106,7 +123,12 @@ pub fn sync_repository_with_options(
     let files_skipped = parse_warnings.len();
 
     // If only skipped files changed (lenient mode), leave SQLite graph untouched.
-    if parsed_files.is_empty() && deleted.is_empty() && db.has_snapshot()? {
+    // On an extractor upgrade with zero healthy files, keep the old index and version intact.
+    if parsed_files.is_empty()
+        && deleted.is_empty()
+        && had_snapshot
+        && (!needs_full_reindex || !scanned.is_empty())
+    {
         db.save_sync_metadata(&unindexed_extensions, &skipped_files)?;
         let (_, unresolved_cells) = db.count_cells()?;
         return Ok(SyncReport {
@@ -131,14 +153,22 @@ pub fn sync_repository_with_options(
     let files_modified = succeeded_files.len() - files_added;
 
     let space_id = Id::new(CODE_SPACE_ID)?;
-    let mut store = db.load_store(&space_id)?;
+    let mut store = if needs_full_reindex {
+        InMemorySpaceStore::new()
+    } else {
+        db.load_store(&space_id)?
+    };
     if store.space(&space_id).is_none() {
         store.insert_space(Space::new(space_id.clone(), "CodeGraph"))?;
     }
 
     let deleted_set: BTreeSet<&str> = deleted.iter().map(String::as_str).collect();
     let replaced_uris: BTreeSet<&str> = parsed_files.iter().map(|f| f.rel_path.as_str()).collect();
-    let existing_test_ids = db.load_test_cell_ids()?;
+    let existing_test_ids = if needs_full_reindex {
+        BTreeSet::new()
+    } else {
+        db.load_test_cell_ids()?
+    };
     let symbol_index = build_symbol_index(
         &store,
         &space_id,
@@ -298,6 +328,8 @@ pub fn sync_repository_with_options(
         unresolved_uri: UNRESOLVED_SOURCE_URI,
         unindexed_extensions: &unindexed_extensions,
         skipped_files: &skipped_files,
+        reset_all: needs_full_reindex,
+        extractor_version: EXTRACTOR_VERSION,
     })?;
 
     let (_, unresolved_cells) = db.count_cells()?;
@@ -309,6 +341,7 @@ pub fn sync_repository_with_options(
         files_unchanged: unchanged,
         files_skipped,
         seeded_from_main,
+        reindexed: needs_full_reindex,
         parse_warnings,
         cells_added: receipt.added_cell_ids.len(),
         cells_updated: receipt.updated_cell_ids.len(),

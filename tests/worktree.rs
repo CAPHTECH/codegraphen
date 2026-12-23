@@ -1,7 +1,9 @@
 //! Integration tests for git worktree isolation, WAL-safe DB seeding,
 //! MCP dynamic worktree routing, CLI root auto-discovery, and `codegraphen hook`.
 
-use codegraphen::{sync_repository, AnalyzerRegistry, CodeGraphDb, CodeGraphQuery};
+use codegraphen::{
+    sync_repository, AnalyzerRegistry, CodeGraphDb, CodeGraphQuery, EXTRACTOR_VERSION,
+};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -332,5 +334,67 @@ fn global_mcp_and_hook_stay_lazy_and_safe_outside_git_repos() {
 
     drop(stdin);
     let _ = mcp_child.wait();
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn worktree_skips_seeding_when_main_db_extractor_version_is_stale_or_missing() {
+    let (base, main, wt) = setup_repo_with_worktree("stale_seed");
+    let main_db = main.join(".codegraphen/index.db");
+    let wt_db = wt.join(".codegraphen/index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    sync_repository(&main, &main_db, &registry).expect("index main");
+
+    // Stale extractor_version on main DB -> skip seeding.
+    {
+        let conn = rusqlite::Connection::open(&main_db).expect("open main db raw");
+        conn.execute(
+            "UPDATE meta SET value = '1' WHERE key = 'extractor_version'",
+            [],
+        )
+        .expect("set stale version");
+    }
+
+    let report = sync_repository(&wt, &wt_db, &registry).expect("sync worktree");
+    assert!(
+        !report.seeded_from_main,
+        "stale main DB should not be seeded into worktree"
+    );
+    assert_eq!(report.files_added, 3);
+    assert_eq!(
+        CodeGraphDb::open(&wt_db)
+            .expect("open wt db")
+            .load_extractor_version()
+            .expect("load wt version"),
+        Some(EXTRACTOR_VERSION.to_owned())
+    );
+
+    // Missing extractor_version on main DB -> skip seeding too.
+    let wt2 = base.join("wt2");
+    git(
+        &main,
+        &["worktree", "add", "-b", "feat2", wt2.to_str().unwrap()],
+    );
+    {
+        let conn = rusqlite::Connection::open(&main_db).expect("open main db raw");
+        conn.execute("DELETE FROM meta WHERE key = 'extractor_version'", [])
+            .expect("delete version");
+    }
+    let wt2_db = wt2.join(".codegraphen/index.db");
+    let report2 = sync_repository(&wt2, &wt2_db, &registry).expect("sync worktree 2");
+    assert!(
+        !report2.seeded_from_main,
+        "main DB without extractor_version should not be seeded into worktree"
+    );
+    assert_eq!(report2.files_added, 3);
+    assert_eq!(
+        CodeGraphDb::open(&wt2_db)
+            .expect("open wt2 db")
+            .load_extractor_version()
+            .expect("load wt2 version"),
+        Some(EXTRACTOR_VERSION.to_owned())
+    );
+
     let _ = fs::remove_dir_all(base);
 }

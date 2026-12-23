@@ -1,7 +1,7 @@
 //! Git worktree discovery and WAL-safe SQLite index seeding helpers.
 
 use crate::storage::ensure_self_gitignore;
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -150,17 +150,27 @@ pub fn seed_worktree_db_if_needed(repo_root: &Path, target_db_path: &Path) -> bo
         return false;
     };
 
-    let result = (|| -> rusqlite::Result<()> {
+    let result = (|| -> rusqlite::Result<bool> {
         let conn = Connection::open_with_flags(
             &main_db,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        let stored_version: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'extractor_version'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if stored_version.as_deref() != Some(crate::sync::EXTRACTOR_VERSION) {
+            return Ok(false);
+        }
         conn.execute("VACUUM INTO ?1", params![tmp_str])?;
-        Ok(())
+        Ok(true)
     })();
 
-    if result.is_err() || !tmp_path.is_file() {
+    if !matches!(result, Ok(true)) || !tmp_path.is_file() {
         let _ = fs::remove_file(&tmp_path);
         return false;
     }

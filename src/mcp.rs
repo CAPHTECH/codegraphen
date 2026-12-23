@@ -292,6 +292,9 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
         if report.seeded_from_main {
             msg.push_str(" | seeded");
         }
+        if report.reindexed {
+            msg.push_str(" | reindexed");
+        }
         if report.files_skipped > 0 {
             msg.push_str(&format!(" | skipped: {}", report.files_skipped));
             for warn in &report.parse_warnings {

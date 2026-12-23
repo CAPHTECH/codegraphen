@@ -1,6 +1,8 @@
 //! Integration tests for incremental sync, prioritized symbol resolution, and graph queries.
 
-use codegraphen::{sync_repository, AnalyzerRegistry, CodeGraphDb, CodeGraphQuery};
+use codegraphen::{
+    sync_repository, AnalyzerRegistry, CodeGraphDb, CodeGraphQuery, EXTRACTOR_VERSION,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -608,6 +610,139 @@ fn parallel_parse_path_handles_many_files_and_aborts_cleanly_on_error() {
         .search("f6_new", None, None, false, 5)
         .expect("search")
         .is_empty());
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn auto_reindexes_when_extractor_version_missing_or_stale() {
+    let dir = temp_dir("extractor_ver");
+    let repo = dir.join("repo");
+    let db = dir.join("code.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(&repo, "src/a.rs", "pub fn alpha() { beta(); }\n");
+    write(&repo, "src/b.rs", "pub fn beta() {}\n");
+
+    let first = sync_repository(&repo, &db, &registry).expect("initial sync");
+    assert!(!first.reindexed);
+    assert_eq!(first.files_added, 2);
+    assert_eq!(
+        CodeGraphDb::open(&db)
+            .expect("open db")
+            .load_extractor_version()
+            .expect("load version"),
+        Some(EXTRACTOR_VERSION.to_owned())
+    );
+
+    // Case 1: missing extractor_version (simulates v0.1.x / v0.2.0 DB) + stale dummy row.
+    {
+        let conn = rusqlite::Connection::open(&db).expect("open raw sqlite");
+        conn.execute("DELETE FROM meta WHERE key = 'extractor_version'", [])
+            .expect("delete version");
+        conn.execute(
+            "INSERT INTO graph_cells (cell_id, cell_type, label, source_uri, source_local_id, is_unresolved, is_test, context_id)
+             VALUES ('sym:stale.rs:function:ghost', 'code.function', 'ghost', 'stale.rs', '', 0, 0, 'context:code')",
+            [],
+        )
+        .expect("insert stale cell");
+    }
+
+    let rebuilt = sync_repository(&repo, &db, &registry).expect("reindex missing version");
+    assert!(rebuilt.reindexed);
+    assert_eq!(rebuilt.files_added, 2);
+    assert_eq!(rebuilt.files_unchanged, 0);
+    assert_eq!(
+        CodeGraphDb::open(&db)
+            .expect("open db")
+            .load_extractor_version()
+            .expect("load version"),
+        Some(EXTRACTOR_VERSION.to_owned())
+    );
+    let q = CodeGraphQuery::open(&db).expect("query");
+    assert!(q
+        .search("ghost", None, None, false, 5)
+        .expect("search ghost")
+        .is_empty());
+    assert!(q.context("alpha", false, false).is_ok());
+
+    // Subsequent sync is a fast no-op.
+    let noop = sync_repository(&repo, &db, &registry).expect("noop after rebuild");
+    assert!(!noop.reindexed);
+    assert_eq!(noop.files_added, 0);
+    assert_eq!(noop.files_modified, 0);
+    assert_eq!(noop.files_unchanged, 2);
+
+    // Case 2: stale extractor_version value ("1") triggers rebuild too.
+    {
+        let conn = rusqlite::Connection::open(&db).expect("open raw sqlite");
+        conn.execute(
+            "UPDATE meta SET value = '1' WHERE key = 'extractor_version'",
+            [],
+        )
+        .expect("set stale version");
+    }
+    let rebuilt2 = sync_repository(&repo, &db, &registry).expect("reindex stale version");
+    assert!(rebuilt2.reindexed);
+    assert_eq!(rebuilt2.files_added, 2);
+    assert_eq!(rebuilt2.files_unchanged, 0);
+    assert_eq!(
+        CodeGraphDb::open(&db)
+            .expect("open db")
+            .load_extractor_version()
+            .expect("load version"),
+        Some(EXTRACTOR_VERSION.to_owned())
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn strict_parse_error_preserves_old_index_on_extractor_upgrade() {
+    let dir = temp_dir("extractor_parse_fail");
+    let repo = dir.join("repo");
+    let db = dir.join("code.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(&repo, "src/a.rs", "pub fn alpha() {}\n");
+    write(&repo, "src/b.rs", "pub fn beta() {}\n");
+    sync_repository(&repo, &db, &registry).expect("initial sync");
+
+    {
+        let conn = rusqlite::Connection::open(&db).expect("open raw sqlite");
+        conn.execute(
+            "UPDATE meta SET value = '1' WHERE key = 'extractor_version'",
+            [],
+        )
+        .expect("set stale version");
+    }
+    write(&repo, "src/b.rs", "pub fn beta( { BROKEN");
+
+    assert!(sync_repository(&repo, &db, &registry).is_err());
+    assert_eq!(
+        CodeGraphDb::open(&db)
+            .expect("open db")
+            .load_extractor_version()
+            .expect("load version"),
+        Some("1".to_owned())
+    );
+    let q = CodeGraphQuery::open(&db).expect("query");
+    assert!(q.context("alpha", false, false).is_ok());
+    assert!(q.context("beta", false, false).is_ok());
+
+    // Fix syntax error and sync again -> rebuilds cleanly and updates version.
+    write(&repo, "src/b.rs", "pub fn beta_fixed() {}\n");
+    let ok = sync_repository(&repo, &db, &registry).expect("rebuild after fix");
+    assert!(ok.reindexed);
+    assert_eq!(
+        CodeGraphDb::open(&db)
+            .expect("open db")
+            .load_extractor_version()
+            .expect("load version"),
+        Some(EXTRACTOR_VERSION.to_owned())
+    );
+    assert!(q.context("beta_fixed", false, false).is_ok());
+    assert!(q.context("beta", false, false).is_err());
 
     let _ = fs::remove_dir_all(dir);
 }

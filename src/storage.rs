@@ -57,6 +57,11 @@ pub struct SyncCommit<'a> {
     pub unindexed_extensions: &'a BTreeMap<String, usize>,
     /// Files skipped due to parse/UTF-8 errors in lenient mode.
     pub skipped_files: &'a [String],
+    /// When true, clears all graph, payload, and file-watermark tables inside the commit
+    /// transaction before applying the rebuilt snapshot.
+    pub reset_all: bool,
+    /// Extractor format version persisted in `meta.extractor_version`.
+    pub extractor_version: &'a str,
 }
 
 /// Local SQLite database backing `codegraphen`.
@@ -181,6 +186,19 @@ impl CodeGraphDb {
             .conn
             .query_row("SELECT COUNT(*) FROM graph_cells", [], |row| row.get(0))?;
         Ok(count > 0)
+    }
+
+    /// Returns the stored extractor format version, if present in `meta`.
+    pub fn load_extractor_version(&self) -> Result<Option<String>> {
+        let value = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'extractor_version'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value)
     }
 
     /// Loads all indexed file watermarks keyed by repository-relative path.
@@ -979,6 +997,13 @@ impl CodeGraphDb {
     pub fn commit_sync(&mut self, commit: SyncCommit<'_>) -> Result<()> {
         let tx = self.conn.transaction()?;
 
+        if commit.reset_all {
+            tx.execute("DELETE FROM graph_incidences", [])?;
+            tx.execute("DELETE FROM graph_cells", [])?;
+            tx.execute("DELETE FROM symbol_payloads", [])?;
+            tx.execute("DELETE FROM indexed_files", [])?;
+        }
+
         for rel_path in commit.deleted_files {
             tx.execute(
                 "DELETE FROM symbol_payloads WHERE rel_path = ?1",
@@ -1161,6 +1186,12 @@ impl CodeGraphDb {
             "INSERT INTO meta (key, value) VALUES ('skipped_files', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![skipped_json],
+        )?;
+
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('extractor_version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![commit.extractor_version],
         )?;
 
         tx.execute(

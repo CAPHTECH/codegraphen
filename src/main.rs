@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Parser)]
 #[command(
     name = "codegraphen",
+    version,
     about = "Incremental code graph CLI & MCP server built on HigherGraphen"
 )]
 struct Cli {
@@ -280,13 +281,14 @@ fn run() -> Result<()> {
                 } else {
                     ""
                 };
+                let reindexed_part = if report.reindexed { " | reindexed" } else { "" };
                 let skipped_part = if report.files_skipped > 0 {
                     format!(" | skipped: {}", report.files_skipped)
                 } else {
                     String::new()
                 };
                 println!(
-                    "files: +{} ~{} -{} (={} unchanged) | cells: +{} ~{} -{} | incidences: +{} ~{} -{} | unresolved: {}{}{}",
+                    "files: +{} ~{} -{} (={} unchanged) | cells: +{} ~{} -{} | incidences: +{} ~{} -{} | unresolved: {}{}{}{}",
                     report.files_added,
                     report.files_modified,
                     report.files_deleted,
@@ -299,6 +301,7 @@ fn run() -> Result<()> {
                     report.incidences_removed,
                     report.unresolved_cells,
                     seeded_part,
+                    reindexed_part,
                     skipped_part
                 );
                 for warn in &report.parse_warnings {

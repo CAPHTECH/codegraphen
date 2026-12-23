@@ -226,6 +226,9 @@ pub struct SyncReport {
     /// Whether this sync initialized the DB by seeding from the main git worktree.
     #[serde(default)]
     pub seeded_from_main: bool,
+    /// Whether this sync performed a full rebuild due to an extractor version upgrade.
+    #[serde(default)]
+    pub reindexed: bool,
     /// Non-fatal parse warnings collected in lenient mode.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parse_warnings: Vec<ParseWarning>,
