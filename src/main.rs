@@ -37,6 +37,9 @@ enum Command {
         /// Skip files with syntax or UTF-8 errors instead of failing the sync.
         #[arg(long)]
         lenient: bool,
+        /// Additional spec/DSL file extensions (without dot) to index in `context:spec`.
+        #[arg(long = "spec-ext", value_delimiter = ',')]
+        spec_ext: Vec<String>,
     },
     /// Incrementally synchronize changes in a repository directory.
     Sync {
@@ -45,17 +48,23 @@ enum Command {
         /// Skip files with syntax or UTF-8 errors instead of failing the sync.
         #[arg(long)]
         lenient: bool,
+        /// Additional spec/DSL file extensions (without dot) to index in `context:spec`.
+        #[arg(long = "spec-ext", value_delimiter = ',')]
+        spec_ext: Vec<String>,
     },
     /// Search symbols by ranked substring match.
     Search {
         /// Search pattern.
         pattern: String,
-        /// Optional symbol kind filter (e.g. function, method, struct, trait).
+        /// Optional symbol kind filter (e.g. function, method, struct, trait, spec_section).
         #[arg(long)]
         kind: Option<String>,
         /// Optional substring filter against repository-relative file path.
         #[arg(long)]
         path: Option<String>,
+        /// Optional HigherGraphen context filter (`code`, `test`, `spec`).
+        #[arg(long)]
+        context: Option<String>,
         /// Include unresolved placeholder cells in search results.
         #[arg(long)]
         include_unresolved: bool,
@@ -155,6 +164,38 @@ enum Command {
     },
     /// Show summary statistics for the indexed graph.
     Stats,
+    /// Compute a guaranteed HigherGraphen impact report (prod/test callers, candidates, specs, obstructions).
+    Impact {
+        /// Full cell identifier or short symbol name.
+        target: String,
+        /// Maximum reverse caller hop depth.
+        #[arg(long, default_value_t = 3)]
+        depth: usize,
+    },
+    /// Verify reachability (`forbidden`) or ordering (`always_before`) with HigherGraphen ModelChecker.
+    Verify {
+        /// Entry symbol cell ID or short name.
+        #[arg(long)]
+        from: String,
+        /// Optional required guard symbol that must precede `--target` on all paths.
+        #[arg(long)]
+        before: Option<String>,
+        /// Forbidden sink (without `--before`) or guarded target (with `--before`).
+        #[arg(long)]
+        target: String,
+        /// Maximum path depth explored.
+        #[arg(long, default_value_t = 12)]
+        max_depth: usize,
+        /// Include ambiguous `possible_calls` edges during verification.
+        #[arg(long)]
+        include_possible: bool,
+    },
+    /// Run a HigherGraphen `IncidenceConsistencyEngine` audit across the repository.
+    Audit {
+        /// Emit `UncoveredRegion` obstructions for production callables without test callers.
+        #[arg(long)]
+        check_test_coverage: bool,
+    },
     /// Run a warm JSON-RPC 2.0 MCP server over stdio.
     Mcp {
         /// Automatically run fast incremental sync before read tools when `--repo` is set.
@@ -210,14 +251,26 @@ fn run() -> Result<()> {
     let registry = AnalyzerRegistry::with_defaults();
 
     match cli.command {
-        Command::Index { repo, lenient } | Command::Sync { repo, lenient } => {
+        Command::Index {
+            repo,
+            lenient,
+            spec_ext,
+        }
+        | Command::Sync {
+            repo,
+            lenient,
+            spec_ext,
+        } => {
             let repo_root = resolve_sync_repo(repo.or(cli.repo));
             let db_path = resolve_db_path(cli.db.as_deref(), Some(&repo_root));
             let report = sync_repository_with_options(
                 &repo_root,
                 &db_path,
                 &registry,
-                SyncOptions { lenient },
+                SyncOptions {
+                    lenient,
+                    spec_extensions: spec_ext,
+                },
             )?;
             if cli.json {
                 print_json(&report)?;
@@ -257,16 +310,18 @@ fn run() -> Result<()> {
             pattern,
             kind,
             path,
+            context,
             include_unresolved,
             show_ids,
             limit,
         } => {
             let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
             let query = CodeGraphQuery::open(&db_path)?;
-            let hits = query.search(
+            let hits = query.search_in_context(
                 &pattern,
                 kind.as_deref(),
                 path.as_deref(),
+                context.as_deref(),
                 include_unresolved,
                 limit,
             )?;
@@ -332,11 +387,15 @@ fn run() -> Result<()> {
         } => {
             let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
             let query = CodeGraphQuery::open(&db_path)?;
-            let nodes = query.callers(&target, &relation, depth, include_tests)?;
+            let (nodes, omitted_tests) =
+                query.callers_with_omitted(&target, &relation, depth, include_tests)?;
             if cli.json {
                 print_json(&nodes)?;
             } else {
-                println!("{}", format::format_hops_grouped(&nodes));
+                println!(
+                    "{}",
+                    format::format_hops_grouped_with_note(&nodes, omitted_tests)
+                );
             }
         }
         Command::Callees {
@@ -402,6 +461,50 @@ fn run() -> Result<()> {
                 );
             }
         }
+        Command::Impact { target, depth } => {
+            let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
+            let query = CodeGraphQuery::open(&db_path)?;
+            let report = query.impact(&target, depth)?;
+            if cli.json {
+                print_json(&report)?;
+            } else {
+                println!("{}", format::format_impact(&report));
+            }
+        }
+        Command::Verify {
+            from,
+            before,
+            target,
+            max_depth,
+            include_possible,
+        } => {
+            let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
+            let query = CodeGraphQuery::open(&db_path)?;
+            let report = query.verify(
+                &from,
+                before.as_deref(),
+                &target,
+                max_depth,
+                include_possible,
+            )?;
+            if cli.json {
+                print_json(&report)?;
+            } else {
+                println!("{}", format::format_verify(&report));
+            }
+        }
+        Command::Audit {
+            check_test_coverage,
+        } => {
+            let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
+            let query = CodeGraphQuery::open(&db_path)?;
+            let report = query.audit(check_test_coverage)?;
+            if cli.json {
+                print_json(&report)?;
+            } else {
+                println!("{}", format::format_audit(&report));
+            }
+        }
         Command::Mcp { auto_sync, lenient } => {
             let default_repo = if let Some(repo) = cli.repo.as_deref() {
                 Some(worktree::resolve_repo_root(repo))
@@ -454,7 +557,10 @@ fn run_hook(
                 &repo_root,
                 &db_path,
                 registry,
-                SyncOptions { lenient },
+                SyncOptions {
+                    lenient,
+                    spec_extensions: Vec::new(),
+                },
             ) {
                 eprintln!("codegraphen hook warning: {err}");
             }

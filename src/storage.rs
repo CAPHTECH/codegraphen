@@ -53,6 +53,10 @@ pub struct SyncCommit<'a> {
     pub receipt: &'a SpacePatchReceipt,
     /// Synthetic URI identifying unresolved placeholder cells.
     pub unresolved_uri: &'a str,
+    /// Counts of files with unrecognized extensions seen during scan.
+    pub unindexed_extensions: &'a BTreeMap<String, usize>,
+    /// Files skipped due to parse/UTF-8 errors in lenient mode.
+    pub skipped_files: &'a [String],
 }
 
 /// Local SQLite database backing `codegraphen`.
@@ -144,6 +148,18 @@ impl CodeGraphDb {
             "graph_incidences",
             "source_local_id",
             "TEXT NOT NULL DEFAULT ''",
+        )?;
+        ensure_column(
+            &conn,
+            "graph_cells",
+            "context_id",
+            "TEXT NOT NULL DEFAULT 'context:code'",
+        )?;
+        ensure_column(
+            &conn,
+            "graph_incidences",
+            "confidence",
+            "REAL NOT NULL DEFAULT 1.0",
         )?;
         Ok(Self { conn })
     }
@@ -257,38 +273,64 @@ impl CodeGraphDb {
         Ok(store)
     }
 
-    /// Loads a focused [`InMemorySpaceStore`] containing only edges of `relation_type`
-    /// and their endpoint cells, for HigherGraphen cycle detection.
+    /// Loads a focused [`InMemorySpaceStore`] containing only edges matching `relation_types`
+    /// and their endpoint cells, for HigherGraphen cycle detection and model checking.
     pub fn load_relation_store(
         &self,
         space_id: &Id,
         relation_type: &str,
     ) -> Result<InMemorySpaceStore> {
+        self.load_relation_store_multi(space_id, &[relation_type])
+    }
+
+    /// Loads a focused [`InMemorySpaceStore`] containing edges for all `relation_types`
+    /// and their endpoint cells.
+    pub fn load_relation_store_multi(
+        &self,
+        space_id: &Id,
+        relation_types: &[&str],
+    ) -> Result<InMemorySpaceStore> {
         let mut store = InMemorySpaceStore::new();
         store.insert_space(Space::new(space_id.clone(), "CodeGraph"))?;
+        if relation_types.is_empty() {
+            return Ok(store);
+        }
 
-        let mut stmt = self.conn.prepare(
-            "SELECT inc_id, from_cell_id, to_cell_id, source_uri
+        let placeholders = relation_types
+            .iter()
+            .enumerate()
+            .map(|(i, _)| format!("?{}", i + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT inc_id, from_cell_id, to_cell_id, relation_type, source_uri, confidence
              FROM graph_incidences
-             WHERE relation_type = ?1
-             ORDER BY inc_id",
-        )?;
-        let rows = stmt.query_map(params![relation_type], |row| {
+             WHERE relation_type IN ({placeholders})
+             ORDER BY inc_id"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let params_refs: Vec<&dyn rusqlite::ToSql> = relation_types
+            .iter()
+            .map(|s| s as &dyn rusqlite::ToSql)
+            .collect();
+        let rows = stmt.query_map(params_refs.as_slice(), |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, f64>(5)?,
             ))
         })?;
 
         let mut edges = Vec::new();
         let mut needed_cells = BTreeSet::new();
         for row in rows {
-            let (inc_id, from_id, to_id, source_uri) = row?;
+            let (inc_id, from_id, to_id, rel, source_uri, conf) = row?;
             needed_cells.insert(from_id.clone());
             needed_cells.insert(to_id.clone());
-            edges.push((inc_id, from_id, to_id, source_uri));
+            edges.push((inc_id, from_id, to_id, rel, source_uri, conf));
         }
 
         let mut cell_stmt = self
@@ -318,19 +360,20 @@ impl CodeGraphDb {
             store.insert_cell(cell)?;
         }
 
-        for (inc_id, from_id, to_id, source_uri) in edges {
+        for (inc_id, from_id, to_id, rel, source_uri, conf) in edges {
             let mut inc = Incidence::new(
                 Id::new(inc_id)?,
                 space_id.clone(),
                 Id::new(from_id)?,
                 Id::new(to_id)?,
-                relation_type,
+                rel,
                 IncidenceOrientation::Directed,
             );
             if !source_uri.is_empty() {
+                let c = conf.clamp(0.0, 1.0);
                 inc = inc.with_provenance(Provenance::new(
                     SourceRef::new(SourceKind::Code).with_uri(source_uri)?,
-                    Confidence::new(1.0)?,
+                    Confidence::new(c)?,
                 ));
             }
             store.insert_incidence(inc)?;
@@ -605,30 +648,63 @@ impl CodeGraphDb {
         include_unresolved: bool,
         limit: usize,
     ) -> Result<Vec<SearchHit>> {
+        self.search_cells_in_context(
+            pattern,
+            kind_filter,
+            path_filter,
+            None,
+            include_unresolved,
+            limit,
+        )
+    }
+
+    /// Performs a ranked substring search optionally filtered by HigherGraphen `context_id`.
+    pub fn search_cells_in_context(
+        &self,
+        pattern: &str,
+        kind_filter: Option<&str>,
+        path_filter: Option<&str>,
+        context_filter: Option<&str>,
+        include_unresolved: bool,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
         let needle = pattern.to_lowercase();
         let like_arg = format!("%{needle}%");
+        let ctx_normalized = context_filter.map(|c| {
+            let trimmed = c.trim();
+            if trimmed.starts_with("context:") {
+                trimmed.to_owned()
+            } else {
+                format!("context:{trimmed}")
+            }
+        });
         let mut stmt = self.conn.prepare(
-            "SELECT c.cell_id, c.cell_type, c.label, c.is_unresolved, c.is_test,
+            "SELECT c.cell_id, c.cell_type, c.label, c.is_unresolved, c.is_test, c.context_id,
                     p.kind, p.rel_path, p.start_line, p.end_line, p.name
              FROM graph_cells c
              LEFT JOIN symbol_payloads p ON p.cell_id = c.cell_id
              WHERE (?1 = 1 OR c.is_unresolved = 0)
+               AND (?3 IS NULL OR c.context_id = ?3)
                AND (LOWER(c.cell_id) LIKE ?2 OR LOWER(c.label) LIKE ?2 OR LOWER(COALESCE(p.kind, c.cell_type)) LIKE ?2)",
         )?;
-        let rows = stmt.query_map(params![i64::from(include_unresolved), like_arg], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)? != 0,
-                row.get::<_, i64>(4)? != 0,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, Option<i64>>(7)?,
-                row.get::<_, Option<i64>>(8)?,
-                row.get::<_, Option<String>>(9)?,
-            ))
-        })?;
+        let rows = stmt.query_map(
+            params![i64::from(include_unresolved), like_arg, ctx_normalized],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)? != 0,
+                    row.get::<_, i64>(4)? != 0,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<i64>>(8)?,
+                    row.get::<_, Option<i64>>(9)?,
+                    row.get::<_, Option<String>>(10)?,
+                ))
+            },
+        )?;
 
         let kind_lc = kind_filter.map(str::to_lowercase);
         let path_lc = path_filter.map(str::to_lowercase);
@@ -640,6 +716,7 @@ impl CodeGraphDb {
                 label,
                 is_unresolved,
                 is_test,
+                _context_id,
                 p_kind,
                 rel_path,
                 start,
@@ -968,16 +1045,18 @@ impl CodeGraphDb {
         }
         {
             let mut upsert_cell = tx.prepare(
-                "INSERT INTO graph_cells (cell_id, cell_type, label, source_uri, source_local_id, is_unresolved, is_test)
+                "INSERT INTO graph_cells (cell_id, cell_type, label, source_uri, source_local_id, is_unresolved, is_test, context_id)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6,
-                         COALESCE((SELECT is_test FROM symbol_payloads WHERE cell_id = ?1), ?7))
+                         COALESCE((SELECT is_test FROM symbol_payloads WHERE cell_id = ?1), ?7),
+                         ?8)
                  ON CONFLICT(cell_id) DO UPDATE SET
                      cell_type = excluded.cell_type,
                      label = excluded.label,
                      source_uri = excluded.source_uri,
                      source_local_id = excluded.source_local_id,
                      is_unresolved = excluded.is_unresolved,
-                     is_test = excluded.is_test",
+                     is_test = excluded.is_test,
+                     context_id = excluded.context_id",
             )?;
             for cell_id in commit
                 .receipt
@@ -992,6 +1071,15 @@ impl CodeGraphDb {
                 let (uri, local_id) = prov_pair(cell.provenance.as_ref());
                 let is_unresolved = i64::from(uri == commit.unresolved_uri);
                 let fallback_test = i64::from(is_test_rel_path(uri));
+                let context_id = cell.context_ids.first().map(Id::as_str).unwrap_or_else(|| {
+                    if cell.cell_type.starts_with("code.spec_") {
+                        "context:spec"
+                    } else if fallback_test != 0 {
+                        "context:test"
+                    } else {
+                        "context:code"
+                    }
+                });
                 upsert_cell.execute(params![
                     cell.id.as_str(),
                     cell.cell_type,
@@ -999,20 +1087,22 @@ impl CodeGraphDb {
                     uri,
                     local_id,
                     is_unresolved,
-                    fallback_test
+                    fallback_test,
+                    context_id
                 ])?;
             }
         }
         {
             let mut upsert_inc = tx.prepare(
-                "INSERT INTO graph_incidences (inc_id, from_cell_id, to_cell_id, relation_type, source_uri, source_local_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "INSERT INTO graph_incidences (inc_id, from_cell_id, to_cell_id, relation_type, source_uri, source_local_id, confidence)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(inc_id) DO UPDATE SET
                      from_cell_id = excluded.from_cell_id,
                      to_cell_id = excluded.to_cell_id,
                      relation_type = excluded.relation_type,
                      source_uri = excluded.source_uri,
-                     source_local_id = excluded.source_local_id",
+                     source_local_id = excluded.source_local_id,
+                     confidence = excluded.confidence",
             )?;
             for inc_id in commit
                 .receipt
@@ -1024,13 +1114,19 @@ impl CodeGraphDb {
                     continue;
                 };
                 let (uri, local_id) = prov_pair(inc.provenance.as_ref());
+                let confidence = inc
+                    .provenance
+                    .as_ref()
+                    .map(|p| p.confidence.value())
+                    .unwrap_or(1.0);
                 upsert_inc.execute(params![
                     inc.id.as_str(),
                     inc.from_cell_id.as_str(),
                     inc.to_cell_id.as_str(),
                     inc.relation_type,
                     uri,
-                    local_id
+                    local_id,
+                    confidence
                 ])?;
             }
         }
@@ -1041,13 +1137,31 @@ impl CodeGraphDb {
                  SET is_test = COALESCE(
                      (SELECT is_test FROM symbol_payloads WHERE symbol_payloads.cell_id = graph_cells.cell_id),
                      is_test
-                 )
+                 ),
+                 context_id = CASE
+                     WHEN cell_type IN ('code.spec_section', 'code.spec_item') OR context_id = 'context:spec' THEN 'context:spec'
+                     WHEN COALESCE((SELECT is_test FROM symbol_payloads WHERE symbol_payloads.cell_id = graph_cells.cell_id), is_test) != 0 THEN 'context:test'
+                     ELSE 'context:code'
+                 END
                  WHERE source_uri = ?1",
             )?;
             for rel_path in commit.replace_payload_files {
                 sync_test.execute(params![rel_path])?;
             }
         }
+
+        let unindexed_json = serde_json::to_string(commit.unindexed_extensions)?;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('unindexed_extensions', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![unindexed_json],
+        )?;
+        let skipped_json = serde_json::to_string(commit.skipped_files)?;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('skipped_files', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![skipped_json],
+        )?;
 
         tx.execute(
             "INSERT INTO meta (key, value) VALUES ('initialized', '1')
@@ -1056,6 +1170,205 @@ impl CodeGraphDb {
         )?;
 
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Loads counts of unrecognized file extensions recorded on the last sync.
+    pub fn load_unindexed_extensions(&self) -> Result<BTreeMap<String, usize>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'unindexed_extensions'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
+            None => Ok(BTreeMap::new()),
+        }
+    }
+
+    /// Loads the list of files skipped due to parse errors on the last lenient sync.
+    pub fn load_skipped_files(&self) -> Result<Vec<String>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'skipped_files'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Counts direct incoming test callers for `cell_id`.
+    pub fn count_direct_test_callers(&self, cell_id: &str, relation_type: &str) -> Result<usize> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*)
+             FROM graph_incidences i
+             JOIN graph_cells c ON c.cell_id = i.from_cell_id
+             WHERE i.to_cell_id = ?1 AND i.relation_type = ?2 AND c.is_test = 1 AND c.is_unresolved = 0",
+            params![cell_id, relation_type],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
+    /// Loads incoming edges of specific `relation_types` with payload metadata and confidence.
+    #[allow(clippy::type_complexity)]
+    pub fn load_typed_incoming(
+        &self,
+        cell_id: &str,
+        relation_types: &[&str],
+    ) -> Result<
+        Vec<(
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<usize>,
+            f64,
+            bool,
+            String,
+        )>,
+    > {
+        if relation_types.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = relation_types
+            .iter()
+            .enumerate()
+            .map(|(i, _)| format!("?{}", i + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT c.cell_id, COALESCE(p.kind, c.cell_type), c.label, i.relation_type,
+                    p.rel_path, p.start_line, i.confidence, c.is_test, c.context_id
+             FROM graph_incidences i
+             JOIN graph_cells c ON c.cell_id = i.from_cell_id
+             LEFT JOIN symbol_payloads p ON p.cell_id = c.cell_id
+             WHERE i.to_cell_id = ?1 AND i.relation_type IN ({placeholders})
+               AND c.is_unresolved = 0
+             ORDER BY i.relation_type, c.label, c.cell_id"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut args: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(relation_types.len() + 1);
+        args.push(&cell_id);
+        for rt in relation_types {
+            args.push(rt);
+        }
+        let rows = stmt.query_map(args.as_slice(), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<i64>>(5)?.map(|v| v.max(0) as usize),
+                row.get::<_, f64>(6)?,
+                row.get::<_, i64>(7)? != 0,
+                row.get::<_, String>(8)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Loads outgoing edges of specific `relation_types` (used for trait dispatch).
+    pub fn load_typed_outgoing_ids(
+        &self,
+        cell_id: &str,
+        relation_type: &str,
+    ) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT to_cell_id FROM graph_incidences
+             WHERE from_cell_id = ?1 AND relation_type = ?2
+             ORDER BY to_cell_id",
+        )?;
+        let rows = stmt.query_map(params![cell_id, relation_type], |row| row.get(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Loads defined cells and `calls` / `possible_calls` edges for repository-wide audit.
+    #[allow(clippy::type_complexity)]
+    pub fn load_audit_snapshot(
+        &self,
+    ) -> Result<(
+        Vec<(String, String, String, bool, bool)>,
+        Vec<(String, String, String, String, f64)>,
+    )> {
+        let mut cell_stmt = self.conn.prepare(
+            "SELECT cell_id, cell_type, context_id, is_unresolved, is_test
+             FROM graph_cells
+             WHERE is_unresolved = 0
+             ORDER BY cell_id",
+        )?;
+        let cell_rows = cell_stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)? != 0,
+                row.get::<_, i64>(4)? != 0,
+            ))
+        })?;
+        let mut cells = Vec::new();
+        for row in cell_rows {
+            cells.push(row?);
+        }
+
+        let mut inc_stmt = self.conn.prepare(
+            "SELECT inc_id, from_cell_id, to_cell_id, relation_type, confidence
+             FROM graph_incidences
+             WHERE relation_type IN ('calls', 'possible_calls')
+             ORDER BY inc_id",
+        )?;
+        let inc_rows = inc_stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, f64>(4)?,
+            ))
+        })?;
+        let mut incs = Vec::new();
+        for row in inc_rows {
+            incs.push(row?);
+        }
+        Ok((cells, incs))
+    }
+
+    /// Saves repository metadata (unindexed extensions + skipped files) outside commit_sync.
+    pub fn save_sync_metadata(
+        &mut self,
+        unindexed_extensions: &BTreeMap<String, usize>,
+        skipped_files: &[String],
+    ) -> Result<()> {
+        let unindexed_json = serde_json::to_string(unindexed_extensions)?;
+        let skipped_json = serde_json::to_string(skipped_files)?;
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('unindexed_extensions', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![unindexed_json],
+        )?;
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('skipped_files', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![skipped_json],
+        )?;
         Ok(())
     }
 }

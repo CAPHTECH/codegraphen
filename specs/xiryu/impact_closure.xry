@@ -1,0 +1,45 @@
+# Formal model of codegraphen `codegraph_impact` closure guarantee.
+# Models the relationship between underlying repository uncertainty sources
+# (ambiguous call resolution, skipped parse-error files, unindexed extensions,
+# and uncovered tests), emitted HigherGraphen obstructions, and the reported
+# `impact_closed` status.
+
+mode induction
+steps 1
+
+var has_ambiguous_caller
+var has_skipped_files
+var has_unindexed_exts
+var has_uncovered_test
+var evaluated
+var obstruction_ambiguous
+var obstruction_skipped
+var obstruction_unindexed
+var obstruction_untested
+var impact_closed
+
+init not has_ambiguous_caller and not has_skipped_files and not has_unindexed_exts and not has_uncovered_test
+init not evaluated
+init not obstruction_ambiguous and not obstruction_skipped and not obstruction_unindexed and not obstruction_untested
+init not impact_closed
+
+# Any repository mutation invalidates the previous evaluation snapshot.
+action repo_toggle_ambiguous: true => (next.has_ambiguous_caller <-> not has_ambiguous_caller) and not next.evaluated and not next.impact_closed
+action repo_toggle_skipped: true => (next.has_skipped_files <-> not has_skipped_files) and not next.evaluated and not next.impact_closed
+action repo_toggle_unindexed: true => (next.has_unindexed_exts <-> not has_unindexed_exts) and not next.evaluated and not next.impact_closed
+action repo_toggle_untested: true => (next.has_uncovered_test <-> not has_uncovered_test) and not next.evaluated and not next.impact_closed
+
+# Evaluating `codegraph_impact` derives every obstruction directly from the
+# underlying state and declares `impact_closed` iff no blocking obstruction exists.
+action compute_impact: true => next.evaluated and (next.obstruction_ambiguous <-> has_ambiguous_caller) and (next.obstruction_skipped <-> has_skipped_files) and (next.obstruction_unindexed <-> has_unindexed_exts) and (next.obstruction_untested <-> has_uncovered_test) and (next.impact_closed <-> (not has_ambiguous_caller and not has_skipped_files and not has_unindexed_exts))
+
+# Closure soundness: never claim closed while any blocking obstruction is active.
+invariant impact_closed -> evaluated
+invariant impact_closed -> (not obstruction_ambiguous and not obstruction_skipped and not obstruction_unindexed)
+
+# Exact obstruction fidelity whenever an evaluation is current.
+invariant evaluated -> (obstruction_ambiguous <-> has_ambiguous_caller)
+invariant evaluated -> (obstruction_skipped <-> has_skipped_files)
+invariant evaluated -> (obstruction_unindexed <-> has_unindexed_exts)
+invariant evaluated -> (obstruction_untested <-> has_uncovered_test)
+invariant evaluated -> (impact_closed <-> (not has_ambiguous_caller and not has_skipped_files and not has_unindexed_exts))

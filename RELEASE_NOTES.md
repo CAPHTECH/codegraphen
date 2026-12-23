@@ -1,5 +1,51 @@
 # Release Notes
 
+## v0.2.0
+
+HigherGraphen-powered reasoning, recall hardening, and multi-context spec/doc
+integration:
+
+- **Recall hardening (Pillar A)**:
+  - Rust `macro_invocation` token-tree scanning captures calls inside
+    `assert_eq!`, `assert!`, `matches!`, `dbg!`, and nested macros (major fix
+    for test-caller recall).
+  - Higher-order function references (e.g. `.map(transform)`) recorded as soft
+    `references` edges without creating unresolved stub noise.
+  - File-local `use` alias extraction (`import_aliases`) resolves aliased
+    imports with module-path matching.
+  - Ambiguous calls (2–5 candidates) are preserved as `possible_calls` edges
+    with `1/N` confidence instead of silently disappearing into `unresolved`
+    stubs (while suppressing fanout for ultra-generic untyped trait/stdlib
+    method names).
+  - Trait-to-impl `implements_method` links allow `impact` to surface dynamic
+    dispatch candidates.
+  - `pick_best` / `pick_outcome` avoid falsely binding production calls to
+    test helpers in other files.
+  - `callers` now reports the count of hidden direct test callers when
+    `include_tests` is `false`.
+- **HigherGraphen reasoning tools (Pillar B)**:
+  - `impact` / `codegraph_impact`: guaranteed impact report separating definite
+    prod callers, definite test callers, non-definite candidates, spec/doc
+    links (deduplicated), HigherGraphen `Obstruction`s, and
+    `CompletionCandidate`s with `closed | open_with_obstructions` status.
+  - `verify` / `codegraph_verify`: reachability (`forbidden`) and ordering
+    (`always_before`) verification via HigherGraphen `ModelChecker` with
+    concrete witness paths.
+  - `audit` / `codegraph_audit`: repository-wide structural check via
+    HigherGraphen `IncidenceConsistencyEngine` (`context:code -> context:test`
+    mismatches, ambiguous calls, skipped files, unindexed extensions, optional
+    test-coverage gaps).
+- **Multi-context specs & docs (Pillar C)**:
+  - Assigns HigherGraphen `Context` IDs (`context:code`, `context:test`,
+    `context:spec`) to every cell.
+  - Built-in Markdown (`.md`) and generic spec/DSL (`.xry`) analyzers link
+    headings and declarations to code symbols via soft `corresponds_to` edges
+    without polluting the `calls` graph.
+  - Configurable extra extensions (e.g. `.fsl`, `.proto`, `.sql`) via
+    `.codegraphen.toml` (`[spec] extensions = [...]`) or `--spec-ext`.
+  - Formal model `specs/xiryu/impact_closure.xry` verified with `xiryu`
+    (k-induction).
+
 ## v0.1.1
 
 Global-mode safety fixes for machine-wide MCP and agent hook installations:

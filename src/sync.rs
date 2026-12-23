@@ -2,6 +2,7 @@
 //! a single atomic HigherGraphen `SpacePatch`, and row-level SQLite diffs.
 
 use crate::analyzer::AnalyzerRegistry;
+use crate::config::RepoConfig;
 use crate::error::{CodeGraphenError, Result};
 use crate::model::{
     ExtractedFile, ExtractedRelation, ParseWarning, RelationTarget, SymbolKind, SymbolPayload,
@@ -31,11 +32,13 @@ struct DiskFile {
 }
 
 /// Options controlling incremental repository synchronization.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SyncOptions {
     /// Skip files with syntax/UTF-8 errors (preserving their existing indexed state
     /// and watermark) and report them in `SyncReport::parse_warnings`.
     pub lenient: bool,
+    /// Additional specification/DSL extensions (without leading dot) to index in `context:spec`.
+    pub spec_extensions: Vec<String>,
 }
 
 /// Incrementally indexes or synchronizes `repo_root` into the SQLite database at `db_path`
@@ -63,14 +66,24 @@ pub fn sync_repository_with_options(
         )));
     }
 
+    let repo_config = RepoConfig::load(repo_root, &options.spec_extensions);
+    let owned_registry;
+    let effective_registry = if has_missing_spec_ext(registry, &repo_config.spec_extensions) {
+        owned_registry = AnalyzerRegistry::with_spec_extensions(&repo_config.spec_extensions);
+        &owned_registry
+    } else {
+        registry
+    };
+
     let seeded_from_main = crate::worktree::seed_worktree_db_if_needed(repo_root, db_path);
     let mut db = CodeGraphDb::open(db_path)?;
     let existing_files = db.load_indexed_files()?;
-    let scanned = scan_files(repo_root, registry)?;
+    let (scanned, unindexed_extensions) = scan_files(repo_root, effective_registry)?;
     let (added, modified, deleted, unchanged) = classify_changes(&existing_files, &scanned);
 
     // Fast path: skip loading the graph completely on no-op sync.
     if added.is_empty() && modified.is_empty() && deleted.is_empty() && db.has_snapshot()? {
+        db.save_sync_metadata(&unindexed_extensions, &[])?;
         let (_, unresolved_cells) = db.count_cells()?;
         return Ok(SyncReport {
             files_unchanged: unchanged,
@@ -84,15 +97,17 @@ pub fn sync_repository_with_options(
     let to_parse: Vec<&DiskFile> = added.iter().chain(modified.iter()).copied().collect();
     // Parse all added/modified files in parallel BEFORE mutating the graph or SQLite.
     let (parsed_files, mut parse_warnings) =
-        parse_files_parallel(&to_parse, registry, options.lenient)?;
+        parse_files_parallel(&to_parse, effective_registry, options.lenient)?;
     parse_warnings.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
     let skipped_paths: BTreeSet<&str> =
         parse_warnings.iter().map(|w| w.rel_path.as_str()).collect();
+    let skipped_files: Vec<String> = parse_warnings.iter().map(|w| w.rel_path.clone()).collect();
     let files_skipped = parse_warnings.len();
 
-    // If only skipped files changed (lenient mode), leave SQLite untouched.
+    // If only skipped files changed (lenient mode), leave SQLite graph untouched.
     if parsed_files.is_empty() && deleted.is_empty() && db.has_snapshot()? {
+        db.save_sync_metadata(&unindexed_extensions, &skipped_files)?;
         let (_, unresolved_cells) = db.count_cells()?;
         return Ok(SyncReport {
             files_unchanged: unchanged,
@@ -147,13 +162,22 @@ pub fn sync_repository_with_options(
     let mut new_defined_cells = Vec::new();
     let mut new_payloads = Vec::new();
     for extracted in &parsed_files {
+        let file_is_spec = matches!(extracted.language.as_str(), "markdown" | "spec");
         for sym in &extracted.symbols {
             let cell_id = Id::new(sym.id.clone())?;
             keep_cell_ids.insert(cell_id.clone());
             let prov = code_provenance(&extracted.rel_path, &sym.qualified_name)?;
+            let context_name = if file_is_spec || sym.kind.is_spec() {
+                "context:spec"
+            } else if sym.is_test {
+                "context:test"
+            } else {
+                "context:code"
+            };
             new_defined_cells.push(
                 Cell::new(cell_id, space_id.clone(), 0, sym.kind.cell_type())
                     .with_label(sym.qualified_name.clone())
+                    .with_context(Id::new(context_name)?)
                     .with_provenance(prov),
             );
             new_payloads.push(SymbolPayload {
@@ -184,9 +208,11 @@ pub fn sync_repository_with_options(
     let mut new_incidences: BTreeMap<Id, Incidence> = BTreeMap::new();
     for extracted in &parsed_files {
         for rel in &extracted.relations {
-            let inc =
+            let incs =
                 resolve_relation(&space_id, extracted, rel, &symbol_index, &mut needed_stubs)?;
-            new_incidences.insert(inc.id.clone(), inc);
+            for inc in incs {
+                new_incidences.insert(inc.id.clone(), inc);
+            }
         }
     }
 
@@ -201,7 +227,7 @@ pub fn sync_repository_with_options(
             inc,
             &doomed_cell_ids,
             &existing_files,
-            registry,
+            effective_registry,
             &symbol_index,
             &mut needed_stubs,
         )? {
@@ -270,6 +296,8 @@ pub fn sync_repository_with_options(
         store: &store,
         receipt: &receipt,
         unresolved_uri: UNRESOLVED_SOURCE_URI,
+        unindexed_extensions: &unindexed_extensions,
+        skipped_files: &skipped_files,
     })?;
 
     let (_, unresolved_cells) = db.count_cells()?;
@@ -409,8 +437,82 @@ fn should_descend(entry: &DirEntry) -> bool {
     true
 }
 
-fn scan_files(repo_root: &Path, registry: &AnalyzerRegistry) -> Result<BTreeMap<String, DiskFile>> {
+fn has_missing_spec_ext(registry: &AnalyzerRegistry, spec_exts: &[String]) -> bool {
+    spec_exts.iter().any(|ext| {
+        registry
+            .analyzer_for_path(Path::new(&format!("probe.{ext}")))
+            .is_none()
+    })
+}
+
+fn is_ignored_non_code_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "lock"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "svg"
+            | "ico"
+            | "pdf"
+            | "zip"
+            | "gz"
+            | "tar"
+            | "xz"
+            | "wasm"
+            | "db"
+            | "sqlite"
+            | "sqlite3"
+            | "json"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "ini"
+            | "cfg"
+            | "txt"
+            | "csv"
+            | "tsv"
+            | "html"
+            | "css"
+            | "scss"
+            | "map"
+            | "o"
+            | "so"
+            | "dylib"
+            | "a"
+            | "exe"
+            | "dll"
+            | "bin"
+            | "ttf"
+            | "otf"
+            | "woff"
+            | "woff2"
+            | "mp3"
+            | "mp4"
+            | "wav"
+            | "mov"
+            | "xml"
+            | "gitignore"
+            | "gitattributes"
+            | "editorconfig"
+            | "env"
+            | "example"
+            | "bak"
+            | "tmp"
+            | "log"
+            | "sum"
+    )
+}
+
+#[allow(clippy::type_complexity)]
+fn scan_files(
+    repo_root: &Path,
+    registry: &AnalyzerRegistry,
+) -> Result<(BTreeMap<String, DiskFile>, BTreeMap<String, usize>)> {
     let mut files = BTreeMap::new();
+    let mut unindexed: BTreeMap<String, usize> = BTreeMap::new();
     for entry in WalkDir::new(repo_root)
         .sort_by_file_name()
         .into_iter()
@@ -421,6 +523,12 @@ fn scan_files(repo_root: &Path, registry: &AnalyzerRegistry) -> Result<BTreeMap<
             continue;
         }
         let Some(analyzer) = registry.analyzer_for_path(entry.path()) else {
+            if let Some(ext) = entry.path().extension().and_then(|e| e.to_str()) {
+                let norm = ext.to_ascii_lowercase();
+                if !norm.is_empty() && !is_ignored_non_code_ext(&norm) {
+                    *unindexed.entry(norm).or_insert(0) += 1;
+                }
+            }
             continue;
         };
         let rel = entry
@@ -440,7 +548,7 @@ fn scan_files(repo_root: &Path, registry: &AnalyzerRegistry) -> Result<BTreeMap<
             },
         );
     }
-    Ok(files)
+    Ok((files, unindexed))
 }
 
 fn classify_changes<'a>(
@@ -476,8 +584,15 @@ fn language_family(lang: &str) -> &'static str {
         "kotlin" => "kotlin",
         "swift" => "swift",
         "php" => "php",
+        "markdown" | "spec" => "spec",
         _ => "other",
     }
+}
+
+enum ResolveOutcome {
+    Unique(Id),
+    Ambiguous(Vec<Id>),
+    Unresolved,
 }
 
 #[derive(Clone)]
@@ -535,12 +650,54 @@ impl SymbolIndex {
         relation_type: &str,
         caller_rel_path: &str,
         caller_lang_family: &str,
+        caller_is_test: bool,
         target: &SymbolRefTarget,
-    ) -> Option<Id> {
-        let caller_is_test = is_test_rel_path(caller_rel_path);
+        import_aliases: &BTreeMap<String, String>,
+    ) -> ResolveOutcome {
         match relation_type {
-            "calls" => {
-                self.resolve_call(caller_rel_path, caller_lang_family, caller_is_test, target)
+            "calls" => self.resolve_call(
+                caller_rel_path,
+                caller_lang_family,
+                caller_is_test,
+                target,
+                import_aliases,
+            ),
+            "references" => self.resolve_call(
+                caller_rel_path,
+                caller_lang_family,
+                caller_is_test,
+                target,
+                import_aliases,
+            ),
+            "implements_method" => {
+                let cands = self.candidates_for_name(&target.name, |e| {
+                    e.language_family == caller_lang_family && e.cell_type == "code.method"
+                });
+                pick_outcome(&cands, caller_rel_path, caller_is_test)
+            }
+            "corresponds_to" => {
+                // Spec/doc links match defined non-file, non-spec code symbols across languages.
+                let exact = self.candidates_for_name(&target.name, |e| {
+                    e.language_family != "spec"
+                        && !matches!(
+                            e.cell_type.as_str(),
+                            "code.file" | "code.spec_section" | "code.spec_item"
+                        )
+                });
+                if exact.len() == 1 {
+                    return ResolveOutcome::Unique(exact[0].id.clone());
+                }
+                let prod_only: Vec<&SymbolEntry> =
+                    exact.iter().copied().filter(|e| !e.is_test).collect();
+                if prod_only.len() == 1 {
+                    return ResolveOutcome::Unique(prod_only[0].id.clone());
+                }
+                if (2..=4).contains(&prod_only.len()) {
+                    return ResolveOutcome::Ambiguous(
+                        prod_only.into_iter().map(|e| e.id.clone()).collect(),
+                    );
+                }
+                ResolveOutcome::Unresolved
             }
             "implements" => {
                 let cands = self.candidates_for_name(&target.name, |e| {
@@ -548,6 +705,7 @@ impl SymbolIndex {
                         && matches!(e.cell_type.as_str(), "code.trait" | "code.interface")
                 });
                 pick_best(&cands, caller_rel_path, caller_is_test)
+                    .map_or(ResolveOutcome::Unresolved, ResolveOutcome::Unique)
             }
             "extends" => {
                 let cands = self.candidates_for_name(&target.name, |e| {
@@ -558,12 +716,14 @@ impl SymbolIndex {
                         )
                 });
                 pick_best(&cands, caller_rel_path, caller_is_test)
+                    .map_or(ResolveOutcome::Unresolved, ResolveOutcome::Unique)
             }
             _ => {
                 let cands = self.candidates_for_name(&target.name, |e| {
                     e.language_family == caller_lang_family && e.cell_type != "code.file"
                 });
                 pick_best(&cands, caller_rel_path, caller_is_test)
+                    .map_or(ResolveOutcome::Unresolved, ResolveOutcome::Unique)
             }
         }
     }
@@ -574,7 +734,48 @@ impl SymbolIndex {
         caller_lang_family: &str,
         caller_is_test: bool,
         target: &SymbolRefTarget,
-    ) -> Option<Id> {
+        import_aliases: &BTreeMap<String, String>,
+    ) -> ResolveOutcome {
+        // 1. Honor file-local `use` / import aliases first (e.g. `use crate::alpha::compute as run_compute;`).
+        if !target.is_method_call && !target.name.contains("::") {
+            if let Some(aliased) = import_aliases.get(&target.name) {
+                let alias_short = aliased.rsplit("::").next().unwrap_or(aliased);
+                let mut alias_cands = self.candidates_for_name(aliased, |e| {
+                    e.language_family == caller_lang_family && is_callable(&e.cell_type)
+                });
+                if alias_cands.len() > 1 {
+                    if let Some((prefix, _)) = aliased.rsplit_once("::") {
+                        let mod_suffix = format!("{}.rs", prefix.replace("::", "/"));
+                        let mod_dir_suffix = format!("{}/mod.rs", prefix.replace("::", "/"));
+                        let by_mod: Vec<&SymbolEntry> = alias_cands
+                            .iter()
+                            .copied()
+                            .filter(|e| {
+                                e.rel_path == mod_suffix
+                                    || e.rel_path.ends_with(&format!("/{mod_suffix}"))
+                                    || e.rel_path == mod_dir_suffix
+                                    || e.rel_path.ends_with(&format!("/{mod_dir_suffix}"))
+                                    || e.rel_path
+                                        .contains(&format!("/{}/", prefix.replace("::", "/")))
+                            })
+                            .collect();
+                        if !by_mod.is_empty() {
+                            alias_cands = by_mod;
+                        }
+                    }
+                }
+                if alias_cands.is_empty() && alias_short != target.name {
+                    alias_cands = self.candidates_for_name(alias_short, |e| {
+                        e.language_family == caller_lang_family && is_callable(&e.cell_type)
+                    });
+                }
+                match pick_outcome(&alias_cands, caller_rel_path, caller_is_test) {
+                    ResolveOutcome::Unresolved => {}
+                    other => return other,
+                }
+            }
+        }
+
         let short = target.name.rsplit("::").next().unwrap_or(&target.name);
         let all_short: Vec<&SymbolEntry> = self
             .by_short_name
@@ -595,8 +796,9 @@ impl SymbolIndex {
                     .copied()
                     .filter(|e| e.matches_type_method(owner, short))
                     .collect();
-                if let Some(id) = pick_best(&own_methods, caller_rel_path, caller_is_test) {
-                    return Some(id);
+                match pick_outcome(&own_methods, caller_rel_path, caller_is_test) {
+                    ResolveOutcome::Unresolved => {}
+                    other => return other,
                 }
             }
         }
@@ -607,8 +809,9 @@ impl SymbolIndex {
                 .copied()
                 .filter(|e| e.matches_type_method(recv_ty, short))
                 .collect();
-            if let Some(id) = pick_best(&recv_methods, caller_rel_path, caller_is_test) {
-                return Some(id);
+            match pick_outcome(&recv_methods, caller_rel_path, caller_is_test) {
+                ResolveOutcome::Unresolved => {}
+                other => return other,
             }
         }
 
@@ -616,8 +819,9 @@ impl SymbolIndex {
             let qual_cands = self.candidates_for_name(&target.name, |e| {
                 e.language_family == caller_lang_family && is_callable(&e.cell_type)
             });
-            if let Some(id) = pick_best(&qual_cands, caller_rel_path, caller_is_test) {
-                return Some(id);
+            match pick_outcome(&qual_cands, caller_rel_path, caller_is_test) {
+                ResolveOutcome::Unresolved => {}
+                other => return other,
             }
         }
 
@@ -628,11 +832,19 @@ impl SymbolIndex {
                 .filter(|e| e.rel_path == caller_rel_path)
                 .collect();
             if same_file.len() == 1 {
-                return Some(same_file[0].id.clone());
+                return ResolveOutcome::Unique(same_file[0].id.clone());
             }
         }
 
-        pick_best(&all_short, caller_rel_path, caller_is_test)
+        let outcome = pick_outcome(&all_short, caller_rel_path, caller_is_test);
+        if matches!(outcome, ResolveOutcome::Ambiguous(_))
+            && target.is_method_call
+            && target.receiver_type_hint.is_none()
+            && is_generic_method_name(short)
+        {
+            return ResolveOutcome::Unresolved;
+        }
+        outcome
     }
 
     fn candidates_for_name<'a, F>(&'a self, name: &str, pred: F) -> Vec<&'a SymbolEntry>
@@ -665,15 +877,128 @@ impl SymbolIndex {
     }
 }
 
-fn pick_best(cands: &[&SymbolEntry], caller_rel_path: &str, caller_is_test: bool) -> Option<Id> {
+fn is_generic_method_name(name: &str) -> bool {
+    matches!(
+        name,
+        "new"
+            | "default"
+            | "clone"
+            | "fmt"
+            | "from"
+            | "into"
+            | "try_from"
+            | "try_into"
+            | "eq"
+            | "cmp"
+            | "partial_cmp"
+            | "hash"
+            | "deref"
+            | "drop"
+            | "as_ref"
+            | "as_str"
+            | "to_string"
+            | "len"
+            | "is_empty"
+            | "iter"
+            | "into_iter"
+            | "next"
+            | "push"
+            | "pop"
+            | "extend"
+            | "collect"
+            | "unwrap"
+            | "expect"
+            | "ok"
+            | "err"
+            | "map"
+            | "and_then"
+            | "or_else"
+            | "filter"
+            | "any"
+            | "all"
+            | "find"
+            | "fold"
+            | "contains"
+            | "starts_with"
+            | "ends_with"
+            | "trim"
+            | "split"
+            | "join"
+            | "replace"
+            | "to_owned"
+            | "to_vec"
+            | "to_lowercase"
+            | "to_uppercase"
+    )
+}
+
+fn filter_prod_candidates<'a>(
+    cands: &[&'a SymbolEntry],
+    caller_rel_path: &str,
+    caller_is_test: bool,
+) -> Vec<&'a SymbolEntry> {
+    if caller_is_test {
+        return cands.to_vec();
+    }
+    let non_test: Vec<&SymbolEntry> = cands.iter().copied().filter(|e| !e.is_test).collect();
+    if !non_test.is_empty() {
+        return non_test;
+    }
+    // Never bind a production call to a test helper in a different file;
+    // keep same-file `prod -> test` so `audit` can flag the context mismatch.
+    cands
+        .iter()
+        .copied()
+        .filter(|e| e.rel_path == caller_rel_path)
+        .collect()
+}
+
+fn pick_outcome(
+    cands: &[&SymbolEntry],
+    caller_rel_path: &str,
+    caller_is_test: bool,
+) -> ResolveOutcome {
     if cands.is_empty() {
+        return ResolveOutcome::Unresolved;
+    }
+    if let Some(best) = pick_best(cands, caller_rel_path, caller_is_test) {
+        return ResolveOutcome::Unique(best);
+    }
+    let mut pool = filter_prod_candidates(cands, caller_rel_path, caller_is_test);
+    if pool.is_empty() {
+        return ResolveOutcome::Unresolved;
+    }
+    if pool.len() > 1 {
+        let caller_crate = crate_prefix(caller_rel_path);
+        let same_crate: Vec<&SymbolEntry> = pool
+            .iter()
+            .copied()
+            .filter(|e| e.crate_prefix == caller_crate)
+            .collect();
+        if !same_crate.is_empty() {
+            pool = same_crate;
+        }
+    }
+    let mut ids: Vec<Id> = pool.into_iter().map(|e| e.id.clone()).collect();
+    ids.sort();
+    ids.dedup();
+    if ids.len() == 1 {
+        ResolveOutcome::Unique(ids.remove(0))
+    } else {
+        ResolveOutcome::Ambiguous(ids)
+    }
+}
+
+fn pick_best(cands: &[&SymbolEntry], caller_rel_path: &str, caller_is_test: bool) -> Option<Id> {
+    let pool = filter_prod_candidates(cands, caller_rel_path, caller_is_test);
+    if pool.is_empty() {
         return None;
     }
-    if cands.len() == 1 {
-        return Some(cands[0].id.clone());
+    if pool.len() == 1 {
+        return Some(pool[0].id.clone());
     }
 
-    let same_file: Vec<&SymbolEntry> = cands
+    let same_file: Vec<&SymbolEntry> = pool
         .iter()
         .copied()
         .filter(|e| e.rel_path == caller_rel_path)
@@ -683,27 +1008,13 @@ fn pick_best(cands: &[&SymbolEntry], caller_rel_path: &str, caller_is_test: bool
     }
 
     let caller_dir = parent_dir(caller_rel_path);
-    let same_dir: Vec<&SymbolEntry> = cands
+    let same_dir: Vec<&SymbolEntry> = pool
         .iter()
         .copied()
         .filter(|e| parent_dir(&e.rel_path) == caller_dir)
         .collect();
     if same_dir.len() == 1 {
         return Some(same_dir[0].id.clone());
-    }
-
-    let pool: Vec<&SymbolEntry> = if !caller_is_test {
-        let non_test: Vec<&SymbolEntry> = cands.iter().copied().filter(|e| !e.is_test).collect();
-        if non_test.is_empty() {
-            cands.to_vec()
-        } else {
-            non_test
-        }
-    } else {
-        cands.to_vec()
-    };
-    if pool.len() == 1 {
-        return Some(pool[0].id.clone());
     }
 
     let caller_crate = crate_prefix(caller_rel_path);
@@ -821,39 +1132,167 @@ fn resolve_relation(
     rel: &ExtractedRelation,
     index: &SymbolIndex,
     needed_stubs: &mut BTreeMap<Id, Cell>,
-) -> Result<Incidence> {
+) -> Result<Vec<Incidence>> {
     let from_id = Id::new(rel.from_id.clone())?;
     let caller_fam = language_family(&extracted.language);
-    let (to_id, raw_target) = match &rel.target {
-        RelationTarget::LocalCell(cell_id) => (Id::new(cell_id.clone())?, cell_id.clone()),
+    let is_soft = matches!(
+        rel.relation_type.as_str(),
+        "references" | "corresponds_to" | "implements_method"
+    );
+
+    match &rel.target {
+        RelationTarget::LocalCell(cell_id) => {
+            let to_id = Id::new(cell_id.clone())?;
+            let inc_id = Id::new(format!(
+                "inc:{}:{}:{}->{}",
+                extracted.rel_path, rel.relation_type, rel.from_id, cell_id
+            ))?;
+            let prov = code_provenance(&extracted.rel_path, cell_id)?;
+            Ok(vec![Incidence::new(
+                inc_id,
+                space_id.clone(),
+                from_id,
+                to_id,
+                rel.relation_type.clone(),
+                IncidenceOrientation::Directed,
+            )
+            .with_provenance(prov)])
+        }
         RelationTarget::SymbolRef(target) => {
             let local_hint = hint_key(target);
-            if let Some(resolved) =
-                index.resolve(&rel.relation_type, &extracted.rel_path, caller_fam, target)
-            {
-                (resolved, local_hint)
-            } else {
-                let stub = make_unresolved_cell(space_id, &rel.relation_type, &local_hint)?;
-                let stub_id = stub.id.clone();
-                needed_stubs.entry(stub_id.clone()).or_insert(stub);
-                (stub_id, local_hint)
+            let caller_is_test = extracted
+                .symbols
+                .iter()
+                .find(|s| s.id == rel.from_id)
+                .map(|s| s.is_test)
+                .unwrap_or_else(|| is_test_rel_path(&extracted.rel_path));
+            match index.resolve(
+                &rel.relation_type,
+                &extracted.rel_path,
+                caller_fam,
+                caller_is_test,
+                target,
+                &extracted.import_aliases,
+            ) {
+                ResolveOutcome::Unique(resolved) => {
+                    let inc_id = Id::new(format!(
+                        "inc:{}:{}:{}->{}",
+                        extracted.rel_path, rel.relation_type, rel.from_id, local_hint
+                    ))?;
+                    let prov = code_provenance(&extracted.rel_path, &local_hint)?;
+                    Ok(vec![Incidence::new(
+                        inc_id,
+                        space_id.clone(),
+                        from_id,
+                        resolved,
+                        rel.relation_type.clone(),
+                        IncidenceOrientation::Directed,
+                    )
+                    .with_provenance(prov)])
+                }
+                ResolveOutcome::Ambiguous(cands) => {
+                    let max_fanout = if is_soft { 4 } else { 5 };
+                    if rel.relation_type == "calls" && cands.len() <= max_fanout {
+                        let conf = Confidence::new((1.0 / cands.len() as f64).clamp(0.05, 0.95))?;
+                        let mut out = Vec::with_capacity(cands.len());
+                        for cand_id in cands {
+                            let inc_id = Id::new(format!(
+                                "inc:{}:possible_calls:{}->{}",
+                                extracted.rel_path, rel.from_id, cand_id
+                            ))?;
+                            let prov = Provenance::new(
+                                SourceRef::new(SourceKind::Code)
+                                    .with_uri(&extracted.rel_path)?
+                                    .with_source_local_id(&local_hint)?,
+                                conf,
+                            );
+                            out.push(
+                                Incidence::new(
+                                    inc_id,
+                                    space_id.clone(),
+                                    from_id.clone(),
+                                    cand_id,
+                                    "possible_calls".to_owned(),
+                                    IncidenceOrientation::Directed,
+                                )
+                                .with_provenance(prov),
+                            );
+                        }
+                        Ok(out)
+                    } else if is_soft && cands.len() <= max_fanout {
+                        let conf = Confidence::new((1.0 / cands.len() as f64).clamp(0.05, 0.95))?;
+                        let mut out = Vec::with_capacity(cands.len());
+                        for cand_id in cands {
+                            let inc_id = Id::new(format!(
+                                "inc:{}:{}:{}->{}",
+                                extracted.rel_path, rel.relation_type, rel.from_id, cand_id
+                            ))?;
+                            let prov = Provenance::new(
+                                SourceRef::new(SourceKind::Code)
+                                    .with_uri(&extracted.rel_path)?
+                                    .with_source_local_id(&local_hint)?,
+                                conf,
+                            );
+                            out.push(
+                                Incidence::new(
+                                    inc_id,
+                                    space_id.clone(),
+                                    from_id.clone(),
+                                    cand_id,
+                                    rel.relation_type.clone(),
+                                    IncidenceOrientation::Directed,
+                                )
+                                .with_provenance(prov),
+                            );
+                        }
+                        Ok(out)
+                    } else if is_soft {
+                        Ok(Vec::new())
+                    } else {
+                        let stub = make_unresolved_cell(space_id, &rel.relation_type, &local_hint)?;
+                        let stub_id = stub.id.clone();
+                        needed_stubs.entry(stub_id.clone()).or_insert(stub);
+                        let inc_id = Id::new(format!(
+                            "inc:{}:{}:{}->{}",
+                            extracted.rel_path, rel.relation_type, rel.from_id, local_hint
+                        ))?;
+                        let prov = code_provenance(&extracted.rel_path, &local_hint)?;
+                        Ok(vec![Incidence::new(
+                            inc_id,
+                            space_id.clone(),
+                            from_id,
+                            stub_id,
+                            rel.relation_type.clone(),
+                            IncidenceOrientation::Directed,
+                        )
+                        .with_provenance(prov)])
+                    }
+                }
+                ResolveOutcome::Unresolved => {
+                    if is_soft {
+                        return Ok(Vec::new());
+                    }
+                    let stub = make_unresolved_cell(space_id, &rel.relation_type, &local_hint)?;
+                    let stub_id = stub.id.clone();
+                    needed_stubs.entry(stub_id.clone()).or_insert(stub);
+                    let inc_id = Id::new(format!(
+                        "inc:{}:{}:{}->{}",
+                        extracted.rel_path, rel.relation_type, rel.from_id, local_hint
+                    ))?;
+                    let prov = code_provenance(&extracted.rel_path, &local_hint)?;
+                    Ok(vec![Incidence::new(
+                        inc_id,
+                        space_id.clone(),
+                        from_id,
+                        stub_id,
+                        rel.relation_type.clone(),
+                        IncidenceOrientation::Directed,
+                    )
+                    .with_provenance(prov)])
+                }
             }
         }
-    };
-    let inc_id = Id::new(format!(
-        "inc:{}:{}:{}->{}",
-        extracted.rel_path, rel.relation_type, rel.from_id, raw_target
-    ))?;
-    let prov = code_provenance(&extracted.rel_path, &raw_target)?;
-    Ok(Incidence::new(
-        inc_id,
-        space_id.clone(),
-        from_id,
-        to_id,
-        rel.relation_type.clone(),
-        IncidenceOrientation::Directed,
-    )
-    .with_provenance(prov))
+    }
 }
 
 fn hint_key(target: &SymbolRefTarget) -> String {
@@ -911,15 +1350,27 @@ fn maybe_rebind_incidence(
             ref_target.receiver_type_hint = Some(ty.to_owned());
         }
     }
-    let desired_to = if let Some(resolved) =
-        index.resolve(&inc.relation_type, caller_uri, caller_fam, &ref_target)
-    {
-        resolved
-    } else {
-        let stub = make_unresolved_cell(space_id, &inc.relation_type, target_symbol)?;
-        let stub_id = stub.id.clone();
-        needed_stubs.entry(stub_id.clone()).or_insert(stub);
-        stub_id
+    let empty_aliases = BTreeMap::new();
+    let caller_is_test = store.cell(&inc.from_cell_id).is_some_and(|cell| {
+        cell.context_ids
+            .iter()
+            .any(|c| c.as_str() == "context:test")
+    }) || is_test_rel_path(caller_uri);
+    let desired_to = match index.resolve(
+        &inc.relation_type,
+        caller_uri,
+        caller_fam,
+        caller_is_test,
+        &ref_target,
+        &empty_aliases,
+    ) {
+        ResolveOutcome::Unique(resolved) => resolved,
+        ResolveOutcome::Ambiguous(_) | ResolveOutcome::Unresolved => {
+            let stub = make_unresolved_cell(space_id, &inc.relation_type, target_symbol)?;
+            let stub_id = stub.id.clone();
+            needed_stubs.entry(stub_id.clone()).or_insert(stub);
+            stub_id
+        }
     };
     if desired_to == inc.to_cell_id {
         return Ok(None);

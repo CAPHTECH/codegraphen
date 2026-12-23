@@ -216,6 +216,7 @@ fn maybe_auto_sync(
         &state.registry,
         SyncOptions {
             lenient: state.lenient,
+            spec_extensions: Vec::new(),
         },
     )?;
     if report.seeded_from_main
@@ -252,11 +253,24 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
             )
         })?;
         let lenient = opt_bool(args, "lenient", state.lenient);
+        let spec_extensions = args
+            .get("spec_extensions")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
         let report = sync_repository_with_options(
             &repo,
             &target_db,
             &state.registry,
-            SyncOptions { lenient },
+            SyncOptions {
+                lenient,
+                spec_extensions,
+            },
         )?;
         state
             .queries
@@ -295,9 +309,11 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
             let pattern = req_str(args, "pattern")?;
             let kind = opt_str(args, "kind");
             let path = opt_str(args, "path");
+            let context = opt_str(args, "context");
             let include_unresolved = opt_bool(args, "include_unresolved", false);
             let limit = opt_usize(args, "limit", 30);
-            let hits = query.search(pattern, kind, path, include_unresolved, limit)?;
+            let hits =
+                query.search_in_context(pattern, kind, path, context, include_unresolved, limit)?;
             Ok(format::format_search(&hits, false))
         }
         "codegraph_context" => {
@@ -325,8 +341,9 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
             let depth = opt_usize(args, "depth", 3);
             let relation = opt_str(args, "relation").unwrap_or("calls");
             let include_tests = opt_bool(args, "include_tests", false);
-            let nodes = query.callers(target, relation, depth, include_tests)?;
-            Ok(format::format_hops_grouped(&nodes))
+            let (nodes, omitted_tests) =
+                query.callers_with_omitted(target, relation, depth, include_tests)?;
+            Ok(format::format_hops_grouped_with_note(&nodes, omitted_tests))
         }
         "codegraph_callees" => {
             let target = req_str(args, "target")?;
@@ -373,6 +390,26 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
                 stats.incidences,
                 stats.payloads
             ))
+        }
+        "codegraph_impact" => {
+            let target = req_str(args, "target")?;
+            let depth = opt_usize(args, "depth", 3);
+            let report = query.impact(target, depth)?;
+            Ok(format::format_impact(&report))
+        }
+        "codegraph_verify" => {
+            let from = req_str(args, "from")?;
+            let before = opt_str(args, "before");
+            let target = req_str(args, "target")?;
+            let max_depth = opt_usize(args, "max_depth", 12);
+            let include_possible = opt_bool(args, "include_possible", false);
+            let report = query.verify(from, before, target, max_depth, include_possible)?;
+            Ok(format::format_verify(&report))
+        }
+        "codegraph_audit" => {
+            let check_test_coverage = opt_bool(args, "check_test_coverage", false);
+            let report = query.audit(check_test_coverage)?;
+            Ok(format::format_audit(&report))
         }
         other => Err(CodeGraphenError::InvalidInput(format!(
             "unknown tool: {other}"
@@ -443,13 +480,14 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "repo": repo_prop(),
-                    "lenient": { "type": "boolean" }
+                    "lenient": { "type": "boolean" },
+                    "spec_extensions": { "type": "array", "items": { "type": "string" } }
                 }
             }
         },
         {
             "name": "codegraph_search",
-            "description": "Ranked substring search for symbols with optional kind and path filters.",
+            "description": "Ranked substring search for symbols with optional kind, path, and context filters.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -457,6 +495,7 @@ fn tool_definitions() -> Value {
                     "pattern": { "type": "string" },
                     "kind": { "type": "string" },
                     "path": { "type": "string" },
+                    "context": { "type": "string" },
                     "include_unresolved": { "type": "boolean" },
                     "limit": { "type": "integer" }
                 },
@@ -569,6 +608,46 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": { "repo": repo_prop() }
+            }
+        },
+        {
+            "name": "codegraph_impact",
+            "description": "Guaranteed impact report combining definite prod/test callers, ambiguous/reference/trait candidates, spec links, and HigherGraphen obstructions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": repo_prop(),
+                    "target": { "type": "string" },
+                    "depth": { "type": "integer" }
+                },
+                "required": ["target"]
+            }
+        },
+        {
+            "name": "codegraph_verify",
+            "description": "Verify reachability (forbidden) or ordering (always_before) invariants over the call graph via HigherGraphen ModelChecker.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": repo_prop(),
+                    "from": { "type": "string" },
+                    "before": { "type": "string" },
+                    "target": { "type": "string" },
+                    "max_depth": { "type": "integer" },
+                    "include_possible": { "type": "boolean" }
+                },
+                "required": ["from", "target"]
+            }
+        },
+        {
+            "name": "codegraph_audit",
+            "description": "Audit repository structure via HigherGraphen IncidenceConsistencyEngine (context mismatches, ambiguous calls, skipped files, unindexed extensions).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": repo_prop(),
+                    "check_test_coverage": { "type": "boolean" }
+                }
             }
         }
     ])

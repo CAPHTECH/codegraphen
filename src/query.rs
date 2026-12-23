@@ -3,9 +3,10 @@
 
 use crate::error::{CodeGraphenError, Result};
 use crate::model::{
-    CallPathResult, CycleWitness, GraphStats, HopNode, SearchHit, SymbolBrief, SymbolContext,
-    SymbolPayload,
+    AuditReport, CallPathResult, CycleWitness, GraphStats, HopNode, ImpactReport, SearchHit,
+    SymbolBrief, SymbolContext, SymbolPayload, VerifyReport,
 };
+use crate::reasoning;
 use crate::storage::CodeGraphDb;
 use crate::sync::CODE_SPACE_ID;
 use higher_graphen_core::Id;
@@ -27,7 +28,7 @@ impl CodeGraphQuery {
         Ok(Self { db, space_id })
     }
 
-    /// Ranked substring search with optional kind, path, and unresolved filters.
+    /// Ranked substring search with optional kind, path, context, and unresolved filters.
     pub fn search(
         &self,
         pattern: &str,
@@ -36,8 +37,34 @@ impl CodeGraphQuery {
         include_unresolved: bool,
         limit: usize,
     ) -> Result<Vec<SearchHit>> {
-        self.db
-            .search_cells(pattern, kind_filter, path_filter, include_unresolved, limit)
+        self.search_in_context(
+            pattern,
+            kind_filter,
+            path_filter,
+            None,
+            include_unresolved,
+            limit,
+        )
+    }
+
+    /// Ranked substring search optionally scoped to a HigherGraphen context (`code`, `test`, `spec`).
+    pub fn search_in_context(
+        &self,
+        pattern: &str,
+        kind_filter: Option<&str>,
+        path_filter: Option<&str>,
+        context_filter: Option<&str>,
+        include_unresolved: bool,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
+        self.db.search_cells_in_context(
+            pattern,
+            kind_filter,
+            path_filter,
+            context_filter,
+            include_unresolved,
+            limit,
+        )
     }
 
     /// Returns the verbatim snippet and neighboring relations for a cell ID or short symbol name.
@@ -120,15 +147,67 @@ impl CodeGraphQuery {
         max_depth: usize,
         include_tests: bool,
     ) -> Result<Vec<HopNode>> {
+        let (nodes, _) =
+            self.callers_with_omitted(target, relation_type, max_depth, include_tests)?;
+        Ok(nodes)
+    }
+
+    /// Expands reverse callers and also returns the count of direct test callers hidden
+    /// when `include_tests` is `false`.
+    pub fn callers_with_omitted(
+        &self,
+        target: &str,
+        relation_type: &str,
+        max_depth: usize,
+        include_tests: bool,
+    ) -> Result<(Vec<HopNode>, usize)> {
         let root_id = self.db.resolve_target_cell(target)?;
-        self.expand_hops(
+        let nodes = self.expand_hops(
             &root_id,
             true,
             relation_type,
             max_depth,
             false,
             include_tests,
+        )?;
+        let omitted_tests = if include_tests {
+            0
+        } else {
+            self.db.count_direct_test_callers(&root_id, relation_type)?
+        };
+        Ok((nodes, omitted_tests))
+    }
+
+    /// Computes a guaranteed HigherGraphen impact report (definite prod/test callers,
+    /// ambiguous/reference/trait candidates, spec links, obstructions, and completions).
+    pub fn impact(&self, target: &str, max_depth: usize) -> Result<ImpactReport> {
+        reasoning::compute_impact(&self.db, &self.space_id, target, max_depth)
+    }
+
+    /// Verifies a `forbidden` reachability or `always_before` ordering property using
+    /// HigherGraphen's `ModelChecker`.
+    pub fn verify(
+        &self,
+        from: &str,
+        before: Option<&str>,
+        target: &str,
+        max_depth: usize,
+        include_possible: bool,
+    ) -> Result<VerifyReport> {
+        reasoning::verify_property(
+            &self.db,
+            &self.space_id,
+            from,
+            before,
+            target,
+            max_depth,
+            include_possible,
         )
+    }
+
+    /// Audits repository consistency using HigherGraphen's `IncidenceConsistencyEngine`.
+    pub fn audit(&self, check_test_coverage: bool) -> Result<AuditReport> {
+        reasoning::audit_repository(&self.db, &self.space_id, check_test_coverage)
     }
 
     /// Expands up to `max_depth` hops of forward callees for `target`.

@@ -1,6 +1,9 @@
 //! Domain data model for extracted code symbols, relations, and sync reports.
 
+use higher_graphen_reasoning::completion::CompletionCandidate;
+use higher_graphen_reasoning::obstruction::Obstruction;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Category of an extracted code symbol.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
@@ -28,9 +31,19 @@ pub enum SymbolKind {
     TypeAlias,
     /// Constant item.
     Const,
+    /// Documentation or specification section (e.g. Markdown heading).
+    SpecSection,
+    /// Specification or DSL declaration item (e.g. `.xry`, `.fsl`).
+    SpecItem,
 }
 
 impl SymbolKind {
+    /// Returns true when this symbol belongs to documentation or specification artifacts.
+    #[must_use]
+    pub fn is_spec(self) -> bool {
+        matches!(self, Self::SpecSection | Self::SpecItem)
+    }
+
     /// Stable HigherGraphen `cell_type` string for this symbol kind.
     #[must_use]
     pub fn cell_type(self) -> &'static str {
@@ -46,6 +59,8 @@ impl SymbolKind {
             Self::Trait => "code.trait",
             Self::TypeAlias => "code.type_alias",
             Self::Const => "code.const",
+            Self::SpecSection => "code.spec_section",
+            Self::SpecItem => "code.spec_item",
         }
     }
 
@@ -64,6 +79,8 @@ impl SymbolKind {
             Self::Trait => "trait",
             Self::TypeAlias => "type_alias",
             Self::Const => "const",
+            Self::SpecSection => "spec_section",
+            Self::SpecItem => "spec_item",
         }
     }
 }
@@ -179,6 +196,8 @@ pub struct ExtractedFile {
     pub symbols: Vec<ExtractedSymbol>,
     /// Extracted intra-file and cross-file relations.
     pub relations: Vec<ExtractedRelation>,
+    /// File-local import alias map (`local_name -> canonical :: path`).
+    pub import_aliases: BTreeMap<String, String>,
 }
 
 /// Non-fatal parse failure recorded when syncing in `--lenient` mode.
@@ -377,4 +396,119 @@ pub struct CycleWitness {
     pub vertex_cell_ids: Vec<String>,
     /// Ordered incidence identifiers forming the cycle.
     pub edge_ids: Vec<String>,
+}
+
+/// Non-definite caller candidate (ambiguous call, function reference, or trait dispatch).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CandidateCaller {
+    /// HigherGraphen cell identifier.
+    pub id: String,
+    /// Display label.
+    pub label: String,
+    /// Repository-relative file path when defined.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rel_path: Option<String>,
+    /// 1-based start line when defined.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<usize>,
+    /// Relation kind (`"possible_calls"`, `"references"`, `"implements_method"`).
+    pub relation_type: String,
+    /// Confidence percentage (0..=100).
+    pub confidence_pct: u8,
+    /// Whether this candidate lives in test code.
+    pub is_test: bool,
+}
+
+/// Link between a code symbol and a specification/documentation item.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SpecLink {
+    /// HigherGraphen cell identifier of the spec/doc item.
+    pub id: String,
+    /// Symbol kind (`"spec_section"`, `"spec_item"`, `"file"`).
+    pub kind: String,
+    /// Heading or declaration label.
+    pub label: String,
+    /// Repository-relative file path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rel_path: Option<String>,
+    /// 1-based start line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<usize>,
+    /// Relation type (`"corresponds_to"`).
+    pub relation_type: String,
+}
+
+/// Guaranteed impact report powered by HigherGraphen obstructions and completions.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ImpactReport {
+    /// Resolved target cell identifier.
+    pub target_id: String,
+    /// Target symbol label.
+    pub target_label: String,
+    /// Target repository-relative path when defined.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_path: Option<String>,
+    /// Target 1-based start line when defined.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_line: Option<usize>,
+    /// `"closed"` when zero blocking obstructions remain, otherwise `"open_with_obstructions"`.
+    pub coverage_status: String,
+    /// Definite reverse production callers.
+    pub definite_prod_callers: Vec<HopNode>,
+    /// Definite reverse test callers (always included in impact reports).
+    pub definite_test_callers: Vec<HopNode>,
+    /// Non-definite caller candidates (`possible_calls`, `references`, trait dispatch).
+    pub candidate_callers: Vec<CandidateCaller>,
+    /// Linked specification and documentation items (`context:spec`).
+    pub spec_references: Vec<SpecLink>,
+    /// Structured HigherGraphen obstructions explaining every remaining gap.
+    pub obstructions: Vec<Obstruction>,
+    /// Reviewable HigherGraphen completion candidates derived from obstructions.
+    pub completion_candidates: Vec<CompletionCandidate>,
+}
+
+/// Reachability or ordering verification report powered by HigherGraphen `ModelChecker`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct VerifyReport {
+    /// Verification mode (`"always_before"` or `"forbidden"`).
+    pub mode: String,
+    /// Outcome (`"satisfied"`, `"violated"`, `"safe"`, `"unsafe"`, or `"unknown"`).
+    pub status: String,
+    /// Entry symbol cell ID.
+    pub from_id: String,
+    /// Checked target / sink cell IDs.
+    pub checked_target_ids: Vec<String>,
+    /// Required guard cell IDs (`always_before` mode).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guard_ids: Vec<String>,
+    /// Witness / counterexample path nodes when present.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub witness_nodes: Vec<PathStepNode>,
+    /// Number of graph states explored by the model checker.
+    pub explored_states: usize,
+    /// Number of graph edges explored by the model checker.
+    pub explored_edges: usize,
+    /// Concise summary message.
+    pub message: String,
+}
+
+/// Repository-wide structural audit powered by HigherGraphen `IncidenceConsistencyEngine`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct AuditReport {
+    /// HigherGraphen space ID.
+    pub space_id: String,
+    /// Number of defined cells checked.
+    pub checked_cells: usize,
+    /// Number of incidences checked.
+    pub checked_incidences: usize,
+    /// Structured HigherGraphen obstructions.
+    pub obstructions: Vec<Obstruction>,
+    /// Reviewable completion candidates derived from obstructions.
+    pub completion_candidates: Vec<CompletionCandidate>,
+    /// Counts of files whose extensions are not currently indexed.
+    pub unindexed_extensions: BTreeMap<String, usize>,
+    /// Files skipped during the last `--lenient` sync.
+    pub skipped_files: Vec<String>,
+    /// Count of `possible_calls` edges representing unresolved ambiguity.
+    pub ambiguous_call_edges: usize,
 }

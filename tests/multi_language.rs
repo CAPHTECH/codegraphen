@@ -632,8 +632,16 @@ fn strict_rejects_parse_errors_while_lenient_skips_and_preserves_watermarks() {
     drop(raw_db);
 
     // 2. Lenient mode indexes good.ts, skips broken.ts, and records warning.
-    let first = sync_repository_with_options(&repo, &db, &registry, SyncOptions { lenient: true })
-        .expect("lenient initial sync");
+    let first = sync_repository_with_options(
+        &repo,
+        &db,
+        &registry,
+        SyncOptions {
+            lenient: true,
+            ..SyncOptions::default()
+        },
+    )
+    .expect("lenient initial sync");
     assert_eq!(first.files_added, 1);
     assert_eq!(first.files_skipped, 1);
     assert_eq!(first.parse_warnings.len(), 1);
@@ -650,8 +658,16 @@ fn strict_rejects_parse_errors_while_lenient_skips_and_preserves_watermarks() {
     //    good.ts keeps its old watermark and old symbol, while second.ts is indexed.
     write(&repo, "good.ts", "export function {{{ invalid\n");
     write(&repo, "second.ts", "export function secondFn() {}\n");
-    let second = sync_repository_with_options(&repo, &db, &registry, SyncOptions { lenient: true })
-        .expect("lenient incremental sync");
+    let second = sync_repository_with_options(
+        &repo,
+        &db,
+        &registry,
+        SyncOptions {
+            lenient: true,
+            ..SyncOptions::default()
+        },
+    )
+    .expect("lenient incremental sync");
     assert_eq!(second.files_added, 1);
     assert_eq!(second.files_modified, 0);
     assert_eq!(second.files_skipped, 2);

@@ -209,6 +209,7 @@ pub(crate) struct FileBuilder<'a> {
     pub(crate) file_is_test: bool,
     pub(crate) symbols: Vec<ExtractedSymbol>,
     pub(crate) relations: Vec<ExtractedRelation>,
+    pub(crate) import_aliases: BTreeMap<String, String>,
     seen_ids: BTreeMap<String, usize>,
 }
 
@@ -238,6 +239,7 @@ impl<'a> FileBuilder<'a> {
             file_is_test,
             symbols: vec![root_symbol],
             relations: Vec::new(),
+            import_aliases: BTreeMap::new(),
             seen_ids: BTreeMap::new(),
         }
     }
@@ -309,6 +311,15 @@ impl<'a> FileBuilder<'a> {
         self.add_ref(from_id, relation_type, SymbolRefTarget::plain(cleaned));
     }
 
+    /// Records a file-local import alias (`local_name -> canonical :: path`).
+    pub(crate) fn add_import_alias(&mut self, local: String, target_path: String) {
+        let local_clean = normalize_inline(&local);
+        let target_clean = normalize_inline(&target_path);
+        if !local_clean.is_empty() && !target_clean.is_empty() {
+            self.import_aliases.insert(local_clean, target_clean);
+        }
+    }
+
     /// Finalizes the extracted file output.
     pub(crate) fn finish(self) -> ExtractedFile {
         ExtractedFile {
@@ -316,6 +327,7 @@ impl<'a> FileBuilder<'a> {
             language: self.language.to_owned(),
             symbols: self.symbols,
             relations: self.relations,
+            import_aliases: self.import_aliases,
         }
     }
 }

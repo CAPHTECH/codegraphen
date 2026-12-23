@@ -62,7 +62,7 @@ multi-hop callers, and call paths):
 cargo install codegraphen
 
 # From GitHub
-cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.1.1
+cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.2.0
 ```
 
 ## Build
@@ -91,15 +91,35 @@ codegraphen sync --lenient /path/to/repo
 
 # Query commands (pass --repo <path> or --db <path> outside the repo root)
 codegraphen --repo /path/to/repo search apply_patch
+codegraphen --repo /path/to/repo search apply_patch --context spec
 codegraphen --repo /path/to/repo outline store/patch.rs --signatures
 codegraphen --repo /path/to/repo context InMemorySpaceStore::apply_patch
 codegraphen --repo /path/to/repo context apply_patch insert_cell --signatures
 codegraphen --repo /path/to/repo brief validate_cell_references --depth 3
+codegraphen --repo /path/to/repo impact InMemorySpaceStore::apply_patch --depth 2
+codegraphen --repo /path/to/repo verify --from run_architecture_input_lift --target InMemorySpaceStore::insert_cell
+codegraphen --repo /path/to/repo audit --check-test-coverage
 codegraphen --repo /path/to/repo callers validate_cell_references --depth 3
 codegraphen --repo /path/to/repo callees run_architecture_input_lift --depth 3
 codegraphen --repo /path/to/repo path run_architecture_input_lift InMemorySpaceStore::insert_cell
 codegraphen --repo /path/to/repo cycles --relation calls --max-cycles 10
 codegraphen --repo /path/to/repo stats
+```
+
+### Indexing Specification & DSL Files (`.md`, `.xry`, `.fsl`, ...)
+
+Markdown (`.md`) and `.xry` specs are indexed into `context:spec` by default and
+linked to matching code symbols via soft `corresponds_to` edges (without
+polluting the `calls` graph). Add custom DSL extensions via `.codegraphen.toml`
+at the repository root or `--spec-ext`:
+
+```toml
+[spec]
+extensions = ["md", "xry", "fsl"]
+```
+
+```sh
+codegraphen sync --spec-ext fsl /path/to/repo
 ```
 
 Add `--json` to any command for structured JSON output.
@@ -174,13 +194,15 @@ coding agents prefer `codegraphen` over broad `rg` scans and full-file reads:
 ## Code Navigation (`codegraphen`)
 
 Prefer `codegraphen` (MCP tools or CLI) over `rg` + reading entire files when
-locating definitions, tracing impact, or exploring architecture:
+locating definitions, assessing change impact, verifying call-graph invariants,
+or exploring architecture:
 
-- **Locate**: use `codegraph_search` / `codegraph_outline` (with `signatures_only: true` / `--signatures`) before opening files.
-- **Inspect**: use `codegraph_brief` or `codegraph_context` (use `signatures_only: true` for broad surveys) to read exact snippets alongside immediate callers and callees.
-- **Impact & paths**: use `codegraph_callers`, `codegraph_callees`, `codegraph_path`, and `codegraph_cycles` before refactoring or changing public APIs.
-- **Git worktrees**: when working inside a linked git worktree, pass `repo: "<worktree_path>"` to MCP tools (or run the CLI inside the worktree) so queries hit that worktree's isolated `.codegraphen/index.db`.
-- **Fallback**: read files directly only for non-code files or exact surrounding edit context.
+- **Locate**: use `codegraph_search` (with optional `context: "code" | "test" | "spec"`) / `codegraph_outline` (with `signatures_only: true` / `--signatures`) before opening files.
+- **Inspect**: use `codegraph_brief` or `codegraph_context` (`signatures_only: true` for broad surveys) to read exact snippets alongside immediate callers and callees.
+- **Change impact**: use `codegraph_impact` before editing symbols — it returns definite prod callers, definite test callers (including macro calls), non-definite candidates (`possible_calls`, `references`, `trait_dispatch`), linked spec/doc sections, and HigherGraphen `Obstruction`s (`status: closed | open_with_obstructions`).
+- **Verify & audit**: use `codegraph_verify` (reachability / `always_before` invariants via `ModelChecker`), `codegraph_cycles`, and `codegraph_audit` (`IncidenceConsistencyEngine`).
+- **Git worktrees & repos**: pass `repo: "<repo_or_worktree_path>"` to MCP tools when the target is a different repository or linked git worktree (or run the CLI inside that worktree) so queries hit its isolated `.codegraphen/index.db`.
+- **Fallback**: when `codegraph_impact` reports `open_with_obstructions`, inspect the listed candidates/obstructions (or use targeted `rg` for unindexed extensions); read files directly only for non-code files or exact surrounding edit context.
 ````
 
 ## License

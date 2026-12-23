@@ -6,6 +6,7 @@ pub mod kotlin;
 pub mod php;
 pub mod python;
 pub mod rust;
+pub mod spec;
 pub mod swift;
 pub mod typescript;
 
@@ -20,6 +21,13 @@ pub trait LanguageAnalyzer: Send + Sync {
 
     /// File extensions handled by this analyzer without leading dots (for example `&["rs"]`).
     fn extensions(&self) -> &'static [&'static str];
+
+    /// Returns true when this analyzer handles `ext` (without leading dot).
+    fn matches_extension(&self, ext: &str) -> bool {
+        self.extensions()
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(ext))
+    }
 
     /// Parses `source` at repository-relative `rel_path` and extracts symbols and relations.
     fn extract_file(&self, rel_path: &str, source: &str) -> Result<ExtractedFile>;
@@ -38,9 +46,20 @@ impl AnalyzerRegistry {
         Self::default()
     }
 
-    /// Creates a registry populated with all built-in language analyzers.
+    /// Creates a registry populated with all built-in code and default spec/doc analyzers.
     #[must_use]
     pub fn with_defaults() -> Self {
+        let defaults: Vec<String> = crate::config::DEFAULT_SPEC_EXTENSIONS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        Self::with_spec_extensions(&defaults)
+    }
+
+    /// Creates a registry with all built-in code analyzers plus Markdown and
+    /// generic specification/DSL analyzers for `spec_extensions`.
+    #[must_use]
+    pub fn with_spec_extensions(spec_extensions: &[String]) -> Self {
         let mut registry = Self::new();
         registry.register(Box::new(rust::RustAnalyzer::new()));
         registry.register(Box::new(typescript::TypeScriptAnalyzer::new()));
@@ -51,6 +70,15 @@ impl AnalyzerRegistry {
         registry.register(Box::new(kotlin::KotlinAnalyzer::new()));
         registry.register(Box::new(swift::SwiftAnalyzer::new()));
         registry.register(Box::new(php::PhpAnalyzer::new()));
+        registry.register(Box::new(spec::MarkdownAnalyzer::new()));
+        let non_md: Vec<String> = spec_extensions
+            .iter()
+            .filter(|e| !e.eq_ignore_ascii_case("md"))
+            .cloned()
+            .collect();
+        if !non_md.is_empty() {
+            registry.register(Box::new(spec::GenericSpecAnalyzer::new(non_md)));
+        }
         registry
     }
 
@@ -65,7 +93,7 @@ impl AnalyzerRegistry {
         let ext = path.extension()?.to_str()?;
         self.analyzers
             .iter()
-            .find(|analyzer| analyzer.extensions().contains(&ext))
+            .find(|analyzer| analyzer.matches_extension(ext))
             .map(AsRef::as_ref)
     }
 }

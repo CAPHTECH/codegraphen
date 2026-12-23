@@ -1,7 +1,8 @@
 //! Shared ultra-compact text formatters for CLI and MCP tool responses.
 
 use crate::model::{
-    CallPathResult, HopNode, RelationEdge, SearchHit, SymbolBrief, SymbolContext, SymbolPayload,
+    AuditReport, CallPathResult, HopNode, ImpactReport, RelationEdge, SearchHit, SymbolBrief,
+    SymbolContext, SymbolPayload, VerifyReport,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -155,6 +156,170 @@ pub fn format_hops_grouped(nodes: &[HopNode]) -> String {
                 out.push_str(" |");
             }
             let _ = write!(out, " d{depth} {}", items.join(", "));
+        }
+    }
+    out
+}
+
+/// Formats N-hop callers or callees grouped by file path with an optional hidden-test notice.
+#[must_use]
+pub fn format_hops_grouped_with_note(nodes: &[HopNode], omitted_tests: usize) -> String {
+    let mut out = format_hops_grouped(nodes);
+    if omitted_tests > 0 {
+        let _ = write!(
+            out,
+            "\n(+{omitted_tests} direct test caller(s) hidden; pass --include-tests or use `impact`)"
+        );
+    }
+    out
+}
+
+/// Formats a HigherGraphen impact report clearly separating definite callers,
+/// non-definite candidates, spec/doc links, obstructions, and closure status.
+#[must_use]
+pub fn format_impact(report: &ImpactReport) -> String {
+    let mut out = String::new();
+    let loc = fmt_loc(report.target_path.as_deref(), report.target_line);
+    let _ = write!(
+        out,
+        "{} ({loc}) | status: {}",
+        report.target_label, report.coverage_status
+    );
+
+    let _ = write!(
+        out,
+        "\nprod callers ({}):",
+        report.definite_prod_callers.len()
+    );
+    if !report.definite_prod_callers.is_empty() {
+        let _ = write!(
+            out,
+            "\n{}",
+            format_hops_grouped(&report.definite_prod_callers)
+        );
+    }
+
+    let _ = write!(
+        out,
+        "\ntest callers ({}):",
+        report.definite_test_callers.len()
+    );
+    if !report.definite_test_callers.is_empty() {
+        let _ = write!(
+            out,
+            "\n{}",
+            format_hops_grouped(&report.definite_test_callers)
+        );
+    }
+
+    if !report.candidate_callers.is_empty() {
+        let _ = write!(
+            out,
+            "\ncandidates ({}, non-definite):",
+            report.candidate_callers.len()
+        );
+        for cand in &report.candidate_callers {
+            let cloc = fmt_loc(cand.rel_path.as_deref(), cand.start_line);
+            let test_tag = if cand.is_test { " [test]" } else { "" };
+            let _ = write!(
+                out,
+                "\n  {} ({cloc}) [{} {}%]{test_tag}",
+                cand.label, cand.relation_type, cand.confidence_pct
+            );
+        }
+    }
+
+    if !report.spec_references.is_empty() {
+        let _ = write!(out, "\nspec/doc links ({}):", report.spec_references.len());
+        for link in &report.spec_references {
+            let sloc = fmt_loc(link.rel_path.as_deref(), link.start_line);
+            let _ = write!(out, "\n  {} [{}] ({sloc})", link.label, link.kind);
+        }
+    }
+
+    if !report.obstructions.is_empty() {
+        let _ = write!(out, "\nobstructions ({}):", report.obstructions.len());
+        for obs in &report.obstructions {
+            let _ = write!(
+                out,
+                "\n  [{:?}] {}: {}",
+                obs.severity, obs.id, obs.explanation.summary
+            );
+            if let Some(ref details) = obs.explanation.details {
+                let _ = write!(out, " ({details})");
+            }
+        }
+    }
+
+    if !report.completion_candidates.is_empty() {
+        let _ = write!(
+            out,
+            "\ncompletions ({}):",
+            report.completion_candidates.len()
+        );
+        for cand in &report.completion_candidates {
+            let _ = write!(out, "\n  - {}", cand.suggested_structure.summary);
+        }
+    }
+    out
+}
+
+/// Formats a HigherGraphen `ModelChecker` verification report.
+#[must_use]
+pub fn format_verify(report: &VerifyReport) -> String {
+    let mut out = format!(
+        "[{}] {} ({} states, {} edges)\n{}",
+        report.mode,
+        report.status.to_uppercase(),
+        report.explored_states,
+        report.explored_edges,
+        report.message
+    );
+    if !report.witness_nodes.is_empty() {
+        let dummy = CallPathResult {
+            reachable: true,
+            cell_ids: Vec::new(),
+            nodes: report.witness_nodes.clone(),
+            incidence_ids: Vec::new(),
+        };
+        let _ = write!(out, "\nwitness: {}", format_path(&dummy));
+    }
+    out
+}
+
+/// Formats a repository-wide HigherGraphen `IncidenceConsistencyEngine` audit report.
+#[must_use]
+pub fn format_audit(report: &AuditReport) -> String {
+    let mut out = format!(
+        "audit {} | cells: {} | incidences: {} | ambiguous_edges: {} | skipped_files: {} | obstructions: {}",
+        report.space_id,
+        report.checked_cells,
+        report.checked_incidences,
+        report.ambiguous_call_edges,
+        report.skipped_files.len(),
+        report.obstructions.len()
+    );
+    if !report.unindexed_extensions.is_empty() {
+        let mut exts: Vec<(&String, &usize)> = report.unindexed_extensions.iter().collect();
+        exts.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        let summary: Vec<String> = exts
+            .into_iter()
+            .take(10)
+            .map(|(ext, count)| format!(".{ext} ({count})"))
+            .collect();
+        let _ = write!(out, "\nunindexed: {}", summary.join(", "));
+    }
+    if !report.obstructions.is_empty() {
+        out.push_str("\nobstructions:");
+        for obs in report.obstructions.iter().take(20) {
+            let _ = write!(
+                out,
+                "\n  [{:?}] {}: {}",
+                obs.severity, obs.id, obs.explanation.summary
+            );
+        }
+        if report.obstructions.len() > 20 {
+            let _ = write!(out, "\n  ... (+{} more)", report.obstructions.len() - 20);
         }
     }
     out
