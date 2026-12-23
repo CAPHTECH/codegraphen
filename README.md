@@ -1,7 +1,9 @@
 # codegraphen
 
 Incremental multi-language code graph indexer, query CLI, and stdio MCP server
-built on [HigherGraphen](https://github.com/CAPHTECH/higher-graphen).
+built on [HigherGraphen](https://github.com/CAPHTECH/higher-graphen) — designed
+to cut AI coding agent context-window token consumption by **90%–99%** compared
+to `rg` + full-file reads, while keeping queries in the single-digit millisecond range.
 
 ## Supported Languages
 
@@ -23,11 +25,35 @@ unrelated languages).
 
 ## Performance
 
-Measured with `v0.2.1` (`--release` on Linux) on
-[`CAPHTECH/higher-graphen`](https://github.com/CAPHTECH/higher-graphen)
+The primary performance goal of `codegraphen` is minimizing **AI agent token
+consumption** while preserving exact call-graph, test-caller, and specification
+context. All measurements below were collected with `v0.2.1` (`--release` on
+Linux) on [`CAPHTECH/higher-graphen`](https://github.com/CAPHTECH/higher-graphen)
 (`306` files including `.rs`, `.md`, and `.xry`; `5,790` defined symbols,
-`747` unresolved stubs, `27,424` incidences). Exact timings depend on hardware
+`747` unresolved stubs, `27,424` incidences). Exact figures depend on hardware
 and repository size.
+
+### AI Agent Token Consumption Reduction
+
+Tokens are estimated as `ceil(chars / 4)` for `codegraphen` output versus a
+baseline of running `rg -n` and reading the matching source, test, and spec
+files in full:
+
+| Task | Baseline (`rg` + files) | `codegraphen` | Reduction |
+| --- | ---: | ---: | ---: |
+| File structure survey (`outline --signatures` on `patch.rs`) | ~4,526 tok (1 file) | ~426 tok | **90.6%** (10.6x) |
+| Symbol context + 2-hop callers (`brief validate_cell_references`) | ~9,758 tok (`rg` + 2 files) | ~492 tok | **95.0%** (19.8x) |
+| Symbol survey (`brief --signatures validate_cell_references`) | ~9,758 tok (`rg` + 2 files) | ~277 tok | **97.2%** (35.2x) |
+| Change impact incl. tests & specs (`impact apply_patch --depth 2`) | ~13,299 tok (`rg` + 4 files) | ~258 tok | **98.1%** (51.5x) |
+| Multi-hop call path (`path run_architecture_input_lift insert_cell`) | ~14,594 tok (`rg` + 2 files) | ~63 tok | **99.6%** (231.7x) |
+| Reachability verification (`verify --from ... --target ...`) | ~14,594 tok (`rg` + 2 files) | ~88 tok | **99.4%** (165.8x) |
+| **Combined (4 independent tasks: outline + brief + impact + path)** | **~42,177 tok** | **~1,239 tok** (`~1,024` w/ `--signatures`) | **97.1%** (34.0x) / **97.6%** (41.2x) |
+
+Outputs stay compact without sacrificing recall because `codegraphen` returns
+exact symbol snippets (or signatures only via `--signatures`), elides repeated
+same-file paths, groups multi-hop callers by file, and bundles production
+callers, test callers (including macro calls), linked specs, and HigherGraphen
+obstructions into a single `impact` response instead of dumping full files.
 
 ### Indexing & Sync Latency
 
@@ -38,7 +64,8 @@ and repository size.
 
 ### Warm MCP Query Latency
 
-Median of 3 runs over a single warm stdio MCP session:
+Median of 3 runs over a single warm stdio MCP session (confirming that token
+savings add only milliseconds of latency):
 
 | Tool | Time |
 | --- | ---: |
@@ -49,17 +76,6 @@ Median of 3 runs over a single warm stdio MCP session:
 | `codegraph_path` (bidirectional SQLite BFS) | ~6.8 ms |
 | `codegraph_audit` (`IncidenceConsistencyEngine`) | ~24 ms |
 | `codegraph_verify` (`ModelChecker`) | ~116 ms |
-
-### AI Agent Token Efficiency
-
-Measured across 3 navigation tasks on `higher-graphen` (locating definitions,
-multi-hop callers, and call paths):
-
-| Approach | Tokens | Reduction |
-| --- | ---: | ---: |
-| Baseline (`rg` + reading source files) | ~11,863 | — |
-| `codegraphen` (`brief` / `context` / `path`) | ~531 | **95.5%** (~22x fewer) |
-| `codegraphen` with `--signatures` | ~384 | **96.8%** (~31x fewer) |
 
 ## Install
 
