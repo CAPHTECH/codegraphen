@@ -2,10 +2,10 @@
 
 Incremental multi-language code graph indexer, query CLI, and stdio MCP server
 built on [HigherGraphen](https://github.com/CAPHTECH/higher-graphen) — designed
-to cut AI coding agent context-window token consumption by **84%–97%** during
-code exploration and impact scoping (and **~72%** end-to-end when including
-target-file reads for editing) compared to a realistic `rg` + windowed-read
-workflow, while keeping queries in the single-digit millisecond range.
+to cut AI coding agent context-window token consumption by **85%–99%** across
+core exploration and hierarchical overview workflows (and **~71%** end-to-end
+when including target-file reads for editing) compared to a realistic `rg` +
+windowed-read workflow, while keeping queries in the millisecond range.
 
 ## Supported Languages
 
@@ -29,14 +29,13 @@ unrelated languages).
 
 The primary performance goal of `codegraphen` is minimizing **AI agent token
 consumption** while preserving exact call-graph, test-caller, and specification
-context. Token measurements below were collected with `v0.4.2` (`--release` on
+context. All measurements below were collected with `v0.5.2` (`--release` on
 Linux, backed by [`higher-graphen-store-sqlite`](https://crates.io/crates/higher-graphen-store-sqlite)
-`0.10.1`) on [`CAPHTECH/higher-graphen`](https://github.com/CAPHTECH/higher-graphen)
-(`318` indexed files including `.rs`, `.md`, and `.xry` with `.gitignore` and
-hidden dot-directories excluded; `6,186` defined symbols, `1,006` unresolved
-stubs, `29,254` incidences). Storage/indexing/latency figures below were
-measured on `v0.4.0` (`store-sqlite 0.10.0`). Exact figures depend on hardware
-and repository size.
+`0.11.0`) on [`CAPHTECH/higher-graphen`](https://github.com/CAPHTECH/higher-graphen)
+(`320` indexed files including `.rs`, `.md`, and `.xry` with `.gitignore` and
+hidden dot-directories excluded; `6,220` defined symbols, `1,303` unresolved
+stubs, `29,940` incidences). Exact figures depend on hardware and repository
+size.
 
 ### AI Agent Token Consumption Reduction
 
@@ -47,40 +46,46 @@ reading every matching file or the entire repository in full):
 
 | Task | Realistic Baseline (`rg` + windowed reads) | `codegraphen` | Reduction |
 | --- | ---: | ---: | ---: |
-| File structure survey (`outline store/patch.rs --signatures`) | ~4,526 tok (reading 1 file, 561 lines) | ~426 tok | **90.6%** (10.6x) |
-| Symbol context + 2-hop callers (`brief validate_cell_references --depth 2`) | ~4,438 tok (2-hop `rg` + 3 windowed reads) | ~475 tok | **89.3%** (9.3x) |
-| Symbol survey (`brief validate_cell_references --depth 2 --signatures`) | ~4,438 tok (2-hop `rg` + 3 windowed reads) | ~260 tok | **94.1%** (17.1x) |
-| Change impact incl. tests & specs (`impact apply_patch --depth 2`) | ~2,393 tok (`rg` + 3 windowed reads) | ~379 tok | **84.2%** (6.3x) |
-| Hub-symbol impact summary (`impact Id::new --depth 2 --summary`, 558 callers) | ~2,815 tok (`rg -n Id::new` only) / ~7,043 tok (raw call graph) | ~313 tok | **88.9%** (9.0x) / **95.6%** (22.5x vs raw) |
-| Budgeted repo overview (`overview --budget 25`) | ~19,049 tok (`Cargo.toml` + `.rs` tree + crate `lib.rs`) | ~646 tok | **96.6%** (29.5x) |
-| Seeded neighborhood overview (`overview --seed apply_patch --depth 2 --budget 25`) | ~2,393 tok (`rg` + 3 windowed reads) | ~804 tok | **66.4%** (3.0x) |
-| Multi-hop call path (`path run_architecture_input_lift insert_cell`) | ~2,019 tok (2 `rg` + 3 hop windows) | ~63 tok | **96.9%** (32.0x) |
-| Reachability verification (`verify --from ... --target ...`) | ~2,019 tok (2 `rg` + 3 hop windows) | ~88 tok | **95.6%** (22.9x) |
-| **Combined (4 core exploration tasks: outline + brief + impact + path)** | **~13,376 tok** | **~1,343 tok** (`~1,128` w/ `--signatures`) | **90.0%** (10.0x) / **91.6%** (11.9x) |
-| **End-to-end investigate + edit (2-hop `brief` + 120-line target read in both arms)** | **~5,525 tok** | **~1,562 tok** | **71.7%** (3.5x) |
+| File structure survey (`outline store/patch.rs --signatures`) | ~4,526 tok (reading 1 file, 561 lines) | ~425 tok | **90.6%** (10.6x) |
+| Symbol context + 2-hop callers (`brief validate_cell_references --depth 2`) | ~4,438 tok (2-hop `rg` + 3 windowed reads) | ~492 tok | **88.9%** (9.0x) |
+| Symbol survey (`brief validate_cell_references --depth 2 --signatures`) | ~4,438 tok (2-hop `rg` + 3 windowed reads) | ~277 tok | **93.8%** (16.0x) |
+| Change impact incl. tests, VOI, abstract interp & minimal tests (`impact apply_patch --depth 2`) | ~2,393 tok (`rg` + 3 windowed reads) | ~1,000 tok | **58.2%** (2.4x) |
+| Hub-symbol impact summary (`impact Id::new --depth 2 --summary`, 558+ callers, prod-first + minimal tests) | ~2,815 tok (`rg -n Id::new` only) / ~7,043 tok (raw call graph) | ~1,250 tok | **55.6%** / **82.3%** vs raw |
+| Budgeted crate overview (`overview --level crates --budget 25`) | ~19,049 tok (`Cargo.toml` + `.rs` tree + crate `lib.rs`) | ~256 tok | **98.7%** (74.4x) |
+| Budgeted symbol overview (`overview --level symbols --budget 25`) | ~19,049 tok (`Cargo.toml` + `.rs` tree + crate `lib.rs`) | ~727 tok | **96.2%** (26.2x) |
+| Seeded neighborhood overview (`overview --seed apply_patch --depth 2 --budget 25`) | ~2,393 tok (`rg` + 3 windowed reads) | ~787 tok | **67.1%** (3.0x) |
+| Multi-hop call path (`path run_architecture_input_lift Id::new`) | ~2,019 tok (2 `rg` + 3 hop windows) | ~68 tok | **96.6%** (29.7x) |
+| Bounded min-cut (`cut run_architecture_input_lift Id::new`) | ~2,019 tok (2 `rg` + 3 hop windows) | ~159 tok | **92.1%** (12.7x) |
+| Reachability verification (`verify --from run_architecture_input_lift --target Id::new`) | ~2,019 tok (2 `rg` + 3 hop windows) | ~92 tok | **95.4%** (21.9x) |
+| **Combined (4 core exploration tasks: outline + brief + impact + path)** | **~13,376 tok** | **~1,985 tok** (`~1,770` w/ `--signatures`) | **85.2%** (6.7x) / **86.8%** (7.6x) |
+| **End-to-end investigate + edit (2-hop `brief` + 120-line target read in both arms)** | **~5,525 tok** | **~1,579 tok** | **71.4%** (3.5x) |
+
+> Note: Since `v0.5.0`, `impact` bundles abstract interpretation, VOI `next best check`, and weighted set-cover `minimal tests` in one call, which increases per-call output relative to `v0.4.2` (`~379 tok`) while eliminating follow-up manual test/ambiguity queries.
 
 ### Why it saves tokens (and what HigherGraphen adds)
 
-1. **Base graph layer (`84–94%`)**: Returning exact symbol snippets (or
+1. **Base graph layer (`85–94%`)**: Returning exact symbol snippets (or
    signatures via `--signatures`), `file:line` locations, and file-grouped call
    relations instead of repeated `rg` outputs and surrounding code windows
    provides the foundational savings shared by pre-indexed call-graph stores.
-2. **HigherGraphen layer (`94% → 97%` & stopping repeated fallback `rg` loops)**:
+2. **HigherGraphen layer (`94% → 99%` & stopping repeated fallback `rg` loops)**:
    - **Hub compression (`analyze_subgraph_in`)**: Extracts local dominators and
-     cut-boundary callers directly on SQLite without loading the full space —
-     compressing high-fanin hubs like `Id::new` (`558` callers) by an additional
-     **95.6%** beyond raw `impact` (`~7,043 → ~313 tok`).
-   - **Budgeted projection with explicit `loss_metrics` (`project_budgeted_in`)**:
-     Selects the highest-priority hub and boundary symbols within an explicit
-     item budget while reporting coverage ratio and omitted count, preventing
-     agents from running extra `rg` scans out of uncertainty.
-   - **Explicit ambiguity + direct verification + persistent memory (`Obstruction`, `ModelChecker`, `hg_accepted_resolutions`)**:
+     prod-first cut-boundary callers directly on SQLite without loading the
+     full space — compressing high-fanin hubs like `Id::new` (`558+` callers)
+     by **82.3%** beyond raw `impact` (`~7,043 → ~1,250 tok`, including minimal
+     test selection and abstract interpretation).
+   - **Budgeted hierarchical projection with explicit `loss_metrics` (`project_budgeted_in`)**:
+     Zooms natively across `crates` (`~256 tok`, 100% coverage of 18 crates),
+     `files` (`~820 tok`), and `symbols` (`~727 tok`) within an explicit item
+     budget while reporting coverage ratio and omitted count.
+   - **Explicit ambiguity + direct verification + minimal tests + persistent memory (`Obstruction`, `ModelChecker`, `WeightedCoverageSelector`, `hg_accepted_resolutions`)**:
      Surfaces unresolved and ambiguous edges instead of silently hiding gaps,
-     answers reachability and ordering invariants directly (`~88 tok`), and
-     persists confirmed edge resolutions across syncs, turns, and subagents so
-     the same verification work is never repeated.
+     answers reachability and ordering invariants directly (`~92 tok`), selects
+     monotonic distance-tiered minimal test sets with adaptive deepening
+     (`diff-impact`), and persists confirmed edge resolutions across syncs,
+     turns, and subagents so the same verification work is never repeated.
 3. **Benchmark scope (honest caveat)**: Even after adding a 120-line target-file
-   read for editing to both arms, the net task-level reduction is **~71.7%
+   read for editing to both arms, the net task-level reduction is **~71.4%
    (3.5x)**. For trivial single-file symbol lookups where the location is
    already known, `rg` alone is already sufficient.
 
@@ -88,27 +93,49 @@ reading every matching file or the entire repository in full):
 
 | Operation / Metric | Value |
 | --- | ---: |
-| SQLite index size (`higher-graphen-store-sqlite 0.10.0` schema v2) | 67.72 MB (`-9.1%` vs v0.3.0's 74.48 MB) |
-| Cold full `index` (parallel parsing + atomic `SpacePatch` on `SqliteSpaceStore`) | ~2.25 s |
-| Incremental no-op `sync` (SHA-256 fast-path, median of 3 runs) | ~9.2 ms |
+| SQLite index size (`higher-graphen-store-sqlite 0.11.0`, incl. `crate`/`file` hierarchy & `depends_on`) | 68.91 MB |
+| Cold full `index` (parallel parsing + atomic `SpacePatch` on `SqliteSpaceStore`) | ~2.81 s |
+| Incremental no-op `sync` (SHA-256 fast-path, median of 5 runs) | ~9.25 ms |
 
 ### Warm MCP Query Latency
 
-Median of 3 runs over a single warm stdio MCP session (confirming that token
-savings add only milliseconds of latency):
+Median of 5 runs over a single warm stdio MCP session:
 
 | Tool | Time |
 | --- | ---: |
-| `codegraph_outline` | ~0.14 ms |
-| `codegraph_brief` (`depth: 2`) | ~3.5 ms |
-| `codegraph_search` | ~4.6 ms |
-| `codegraph_impact` (`depth: 2` on `apply_patch`) | ~6.1 ms |
-| `codegraph_path` (HigherGraphen `reachable_in` w/ batched frontier) | ~13.1 ms |
-| `codegraph_verify` (HigherGraphen `ModelChecker` on `SqliteSpaceStore`) | ~28.7 ms |
-| `codegraph_audit` (`IncidenceConsistencyEngine`) | ~33.9 ms |
-| `codegraph_impact` (`depth: 2`, `--summary` on 558-caller hub `Id::new`) | ~39.2 ms |
-| `codegraph_overview` (`seed: apply_patch`, `depth: 2`, `budget: 25`) | ~64.6 ms |
-| `codegraph_overview` (whole-space `budget: 25`) | ~152 ms |
+| `codegraph_outline` (`store/patch.rs`, `signatures_only: true`) | ~0.12 ms |
+| `codegraph_brief` (`validate_cell_references`, `depth: 2`) | ~4.07 ms (`--signatures`: ~4.60 ms) |
+| `codegraph_search` (`apply_patch`) | ~5.36 ms |
+| `codegraph_path` (`run_architecture_input_lift -> Id::new`) | ~15.23 ms |
+| `codegraph_overview` (`level: crates`, `budget: 25`) | ~29.22 ms |
+| `codegraph_verify` (`ModelChecker`, `run_architecture_input_lift -> Id::new`) | ~31.26 ms |
+| `codegraph_overview` (`level: files`, `budget: 25`) | ~31.72 ms |
+| `codegraph_cut` (`analyze_subgraph_in`, `run_architecture_input_lift -> Id::new`) | ~35.22 ms |
+| `codegraph_audit` (`IncidenceConsistencyEngine`) | ~35.94 ms |
+| `codegraph_impact` (`apply_patch`, `depth: 2`) | ~44.10 ms |
+| `codegraph_overview` (`seed: apply_patch`, `depth: 2`, `budget: 25`) | ~59.05 ms |
+| `codegraph_impact` (`Id::new`, `depth: 2`, `--summary`) | ~228.67 ms |
+| `codegraph_overview` (`level: symbols`, `budget: 25`) | ~259.15 ms |
+| `codegraph_diff_impact` (`git_diff: HEAD~1`, 89 targets, `depth: 3 / 10 / 15`) | ~418 ms / ~522 ms / ~523 ms |
+
+### Minimal Test Selection (`diff-impact`)
+
+Measured on commit `0483988` (`HEAD~1`: 13 files, 89 changed production
+symbols) and hub `Id::new`. Because `v0.5.2` builds an in-memory reverse
+adjacency map once and runs monotonic distance tiers with adaptive deepening:
+
+| Target | `--depth` | Median Latency | Minimal Tests | Test Reduction | `[changed]` Selected | Tokens |
+| --- | ---: | ---: | --- | ---: | ---: | ---: |
+| `HEAD~1` (89 targets) | `3` (`auto-depth<=12`) | ~418 ms | **11 / 78** (targets 84/89) | **85.9%** | First 7 tests | ~4,040 tok |
+| `HEAD~1` (89 targets) | `10` (`auto-depth<=12`) | ~522 ms | **11 / 78** (targets 84/89) | **85.9%** | First 7 tests | ~4,572 tok |
+| `HEAD~1` (89 targets) | `15` (`depth<=15`) | ~523 ms | **11 / 78** (targets 84/89) | **85.9%** | First 7 tests | ~4,571 tok |
+| `Id::new` (1 hub target) | `3` (`depth<=6`) | ~596 ms | **12 / 253** (targets 1/1) | **95.3%** | — | ~3,411 tok |
+| `Id::new` (1 hub target) | `10` (`depth<=10`) | ~595 ms | **12 / 253** (targets 1/1) | **95.3%** | — | ~3,991 tok |
+| `Id::new` (1 hub target) | `15` (`depth<=15`) | ~587 ms | **12 / 253** (targets 1/1) | **95.3%** | — | ~3,991 tok |
+
+Raising `--depth` from `3 → 15` selected the **exact same 11 tests** on
+`HEAD~1` (never displacing `[changed]` or close `d1` tests with distant
+catch-all tests) with nearly flat latency.
 
 ## Install
 
