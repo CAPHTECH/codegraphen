@@ -1,6 +1,6 @@
 [package]
 name = "codegraphen"
-version = "0.10.0"
+version = "0.10.1"
 edition = "2021"
 description = "Incremental multi-language code graph indexer, CLI, and MCP server built on HigherGraphen."
 authors = ["CAPH TECH Inc."]
@@ -13,12 +13,12 @@ exclude = [".github", ".codegraphen"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-higher-graphen-core = "0.14.0"
-higher-graphen-evidence = "0.14.0"
-higher-graphen-projection = "0.14.0"
-higher-graphen-reasoning = "0.14.0"
-higher-graphen-store-sqlite = "0.14.0"
-higher-graphen-structure = "0.14.0"
+higher-graphen-core = "0.14.1"
+higher-graphen-evidence = "0.14.1"
+higher-graphen-projection = "0.14.1"
+higher-graphen-reasoning = "0.14.1"
+higher-graphen-store-sqlite = "0.14.1"
+higher-graphen-structure = "0.14.1"
 ignore = "0.4"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

@@ -1,5 +1,33 @@
 # Release Notes
 
+## v0.10.1
+
+Patch QA & hardening release upgrading to **`higher-graphen v0.14.1`** with
+zero new production dependencies and `EXTRACTOR_VERSION` unchanged at `"13"`
+(no reindex required from `v0.10.0`):
+
+1. **Incremental sync bug fix (`src/sync.rs`)**:
+   - Discovered by proptest differential oracle: removing symbols until a
+     file dropped below 3 symbols left a stale `face:mod:{rel_path}` 2-cell in
+     incremental sync compared with a fresh full sync. Now pruned via
+     `doomed_cell_ids` with regression test
+     `incremental_sync_prunes_stale_module_face`.
+2. **Zero production panics & rustdoc gate (`src/hg_advanced.rs`, `src/sync.rs`)**:
+   - Removed all 3 production `.unwrap()` / `.expect()` calls and fixed the
+     broken `[`EGraph`]` intra-doc link.
+   - Added `scripts/check-code-quality.py`, `scripts/qa.sh`, `deny.toml`
+     (`bans ok, licenses ok, sources ok`, zero warnings), and enforced
+     `RUSTDOCFLAGS="-D warnings"` + quality ratchets in CI.
+3. **Formal verification & test coverage**:
+   - Added 3 kernel-certified `k-induction` `xiryu` specs
+     (`scip_promotion.xry`, `dbsp_reach_parity.xry`, `mcp_preset_dispatch.xry`),
+     verified a real SQLite `CodeGraphDb` 7-state SCIP trace (`CONFORMS`),
+     and added `tests/pbt_and_fuzz.rs` + `tests/cli_and_contracts.rs`
+     (lifting `main.rs` line coverage `34.07% → 83.89%`, `scip.rs`
+     `78.67% → 91.11%`, total `80.89% → 82.95%`).
+   - Targeted mutation probe: **8 / 8 killed** across `codegraphen` and
+     `higher-graphen`.
+
 ## v0.10.0
 
 Finishes the 4 final cost-reduction & self-verifying-proof levers on top of

@@ -235,7 +235,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "codegraphen"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "clap",
  "higher-graphen-core",
@@ -458,18 +458,18 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "higher-graphen-core"
-version = "0.14.0"
+version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb859fedf4e728b28833399ffaf0c47fa22925f03d4585b403c6f1084138f5ac"
+checksum = "253bacfdb0c52200efb4ce38844afbc8b4629129c6a61361eacaaad8e53644c6"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "higher-graphen-evidence"
-version = "0.14.0"
+version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "421254961d3ab7b6f4ebc2b7c452540b615ad0a87ebd6e6ce1048a512e7ed5a8"
+checksum = "03348984d22e92a3c33c21aba34371c9c10ce86afe590bf9a88a14b23cbccaf8"
 dependencies = [
  "higher-graphen-core",
  "serde",
@@ -477,9 +477,9 @@ dependencies = [
 
 [[package]]
 name = "higher-graphen-projection"
-version = "0.14.0"
+version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b95159be77a8bc9db157dfc50326254a11447aecfc175499e94e66f1c78a58c"
+checksum = "709e465d0058b4ae87534eee61e396b920ec45f8ec9d7b7ce91a263e079bd97e"
 dependencies = [
  "higher-graphen-core",
  "higher-graphen-structure",
@@ -489,9 +489,9 @@ dependencies = [
 
 [[package]]
 name = "higher-graphen-reasoning"
-version = "0.14.0"
+version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb22b5e2a5ee8f88bbbfe93cdeabff8656c7d4346fcc7da8737003bb8aa66628"
+checksum = "b3dab2ba5bca669b807cf1a6d414b58bf3490bac859ccb767e48b1645f289752"
 dependencies = [
  "higher-graphen-core",
  "higher-graphen-projection",
@@ -501,9 +501,9 @@ dependencies = [
 
 [[package]]
 name = "higher-graphen-store-sqlite"
-version = "0.14.0"
+version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80cc7e1ba1826d68605627cacfe29bd1e86294fb5268cebd7b1679cd53af8618"
+checksum = "5e9b7c94278f1371634592771ae5fe0f8e837e9a2cf9ae67486f7b1a99e7f53c"
 dependencies = [
  "higher-graphen-core",
  "higher-graphen-structure",
@@ -514,9 +514,9 @@ dependencies = [
 
 [[package]]
 name = "higher-graphen-structure"
-version = "0.14.0"
+version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2b30f3f26fa67109c0956e291a2b48c002868a6c9f831755465924e4f3b9739"
+checksum = "683bbbf86fbdf150c1d43094ebb1381a369c3dcc66469566378679469d5b1c5c"
 dependencies = [
  "higher-graphen-core",
  "serde",

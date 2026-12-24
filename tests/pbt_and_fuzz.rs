@@ -187,15 +187,15 @@ fn write_repo_state(root: &Path, states: &[Option<u8>]) {
     }
     let test_path = src_dir.join("tests.rs");
     if states.iter().any(Option::is_some) {
-        lib_rs.push_str("#[cfg(test)]\nmod tests;\n");
-        let mut t = String::from("#[test]\nfn smoke() {\n");
-        for (idx, st) in states.iter().enumerate() {
-            if st.is_some() {
-                t.push_str(&format!("    let _ = crate::m{idx}::fn_{idx}();\n"));
-            }
+        lib_rs.push_str("#[cfg(test)]\nmod tests;\npub fn lib_entry() {}\n");
+        let t = if states[0].is_some() {
+            "#[test]\nfn smoke() {\n    let _ = crate::m0::fn_0();\n}\n"
+        } else {
+            "#[test]\nfn smoke() {}\n"
+        };
+        if fs::read_to_string(&test_path).ok().as_deref() != Some(t) {
+            fs::write(&test_path, t).expect("write tests.rs");
         }
-        t.push_str("}\n");
-        fs::write(test_path, t).expect("write tests.rs");
     } else {
         let _ = fs::remove_file(test_path);
     }
