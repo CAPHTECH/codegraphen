@@ -948,12 +948,25 @@ pub fn audit_repository_with_config(
             prov.clone(),
         )?);
     }
-    if let Some(obs) = build_unindexed_obstruction(space_id, &unindexed_extensions, prov)? {
+    if let Some(obs) = build_unindexed_obstruction(space_id, &unindexed_extensions, prov.clone())? {
         obstructions.push(obs);
     }
+    obstructions.extend(crate::xiryu::collect_xiryu_audit_obstructions(
+        db,
+        space_id,
+        &prod_callables,
+        &prov,
+    )?);
 
-    let completion_candidates =
-        derive_completions(space_id, &obstructions, vec![ctx_code, ctx_test])?;
+    let mut completion_candidates = derive_completions(
+        space_id,
+        &obstructions,
+        vec![ctx_code, ctx_test, Id::new("context:spec")?],
+    )?;
+    completion_candidates.extend(crate::xiryu::build_xiryu_completion_candidates(
+        space_id,
+        &obstructions,
+    )?);
     let invariant_violations =
         hg_advanced::evaluate_repo_invariants(db, space_id, invariants, None)?;
     let spec_targets: Vec<String> = prod_callables.iter().take(20).cloned().collect();

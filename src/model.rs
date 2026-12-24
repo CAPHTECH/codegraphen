@@ -915,6 +915,12 @@ pub struct DiffImpactReport {
     /// Concise commit subject/body summary when analyzing `--commit <SHA>` or `A..B`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_summary: Option<String>,
+    /// Verification/boundary obstructions affecting changed targets (stale xiryu evidence, violations, unmodeled boundaries).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub obstructions: Vec<Obstruction>,
+    /// Reviewable (`Unreviewed`) completion candidates derived from `obstructions`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub completion_candidates: Vec<CompletionCandidate>,
 }
 
 /// Two-endpoint bounded min-cut & bottleneck report powered by `analyze_subgraph_in`.

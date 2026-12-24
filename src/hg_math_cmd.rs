@@ -26,9 +26,9 @@ use higher_graphen_reasoning::optimization::{
 };
 use higher_graphen_reasoning::sheaf::{
     analyze_sheaf_cohomology, analyze_typed_effect_sheaf, CellularSheaf, EdgeRestriction,
-    EffectLayerSheafInput, TypedCallEdge, TypedNodeStalk, EFFECT_DB, EFFECT_IO, EFFECT_PANIC,
-    EFFECT_UNSAFE,
+    EffectLayerSheafInput, TypedCallEdge, TypedNodeStalk, EFFECT_PANIC, EFFECT_UNSAFE,
 };
+pub(crate) use higher_graphen_reasoning::sheaf::{EFFECT_DB, EFFECT_IO};
 use higher_graphen_structure::morphism::{
     check_parallel_independence, evaluate_dpo_rule_in, DpoRule,
 };
@@ -549,10 +549,11 @@ pub fn compute_audit_math_summary(db: &CodeGraphDb, space_id: &Id) -> Result<Aud
     let (sheaf_h1, _) = build_crate_sheaf(db, space_id)?;
     let fca_clusters = build_fca_clusters(db, 5)?;
     let layer_order_violations = compute_layer_order_violations(db, space_id)?;
+    let spec_cells = db.load_spec_cell_ids()?;
     let spec_pullback_matched = db
-        .load_typed_edges_by_types(&["references"])?
+        .load_typed_edges_by_types(&["corresponds_to", "references"])?
         .into_iter()
-        .filter(|(f, _, _, _)| f.contains(".md:") || f.contains(".xry:"))
+        .filter(|(f, _, _, _)| spec_cells.contains(f))
         .count();
     let evidence_count = db.count_evidence_records()?;
     Ok(AuditMathSummary {
@@ -1102,6 +1103,10 @@ pub fn compute_topology(
     }
 }
 
+pub(crate) fn infer_effect_bits(db: &CodeGraphDb, cell_id: &str) -> u32 {
+    infer_effect_and_locks(db, cell_id).0
+}
+
 fn infer_effect_and_locks(db: &CodeGraphDb, cell_id: &str) -> (u32, Vec<u32>, u32) {
     let mut effects = 0u32;
     let mut locks = Vec::new();
@@ -1595,9 +1600,10 @@ fn load_and_store_evidence(
         match fmt {
             "lcov" => parse_lcov_evidence(db, &raw, &uri, now)?,
             "scip-json" | "lsp-calls" | "witness" => parse_json_evidence(db, &raw, fmt, &uri, now)?,
+            "xiryu" => crate::xiryu::parse_xiryu_evidence(db, &raw, &uri, now)?,
             other => {
                 return Err(CodeGraphenError::InvalidInput(format!(
-                    "unsupported evidence format {other:?}: expected lcov|scip|scip-json|lsp-calls|witness"
+                    "unsupported evidence format {other:?}: expected lcov|scip|scip-json|lsp-calls|witness|xiryu"
                 )));
             }
         }

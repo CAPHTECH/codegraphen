@@ -365,12 +365,12 @@ enum Command {
         #[arg(long, default_value_t = 24)]
         limit: usize,
     },
-    /// Ingest LCOV/SCIP/witness evidence, run on-demand LSP disambiguation, or summarize records.
+    /// Ingest LCOV/SCIP/witness/xiryu evidence, run on-demand LSP disambiguation, or summarize records.
     Evidence {
         /// Action: `ingest`, `summary`, or `lsp-resolve`.
         #[arg(long, default_value = "summary")]
         action: String,
-        /// Format for `ingest`: `lcov`, `scip`, `scip-json`, `lsp-calls`, or `witness`.
+        /// Format for `ingest`: `lcov`, `scip`, `scip-json`, `lsp-calls`, `witness`, or `xiryu`.
         #[arg(long)]
         format: Option<String>,
         /// Input file path for `ingest`.

@@ -17,6 +17,8 @@ pub mod scip;
 pub mod storage;
 pub mod sync;
 pub mod worktree;
+pub mod xiryu;
+pub mod xiryu_diff;
 
 pub use analyzer::{AnalyzerRegistry, LanguageAnalyzer};
 pub use config::{InvariantRuleConfig, RepoConfig};
