@@ -178,6 +178,34 @@ enum Command {
         /// Always render compact dominator & boundary summary instead of full raw callers.
         #[arg(long)]
         summary: bool,
+        /// Force weighted set-cover minimal test plan even when test fan-in is small.
+        #[arg(long)]
+        tests_minimal: bool,
+    },
+    /// Unified change-set impact across explicit targets or `git diff` using all 5 HigherGraphen engines.
+    DiffImpact {
+        /// Comma-separated or repeated target symbols (omit to read `git diff`).
+        #[arg(long, value_delimiter = ',')]
+        targets: Vec<String>,
+        /// Optional git ref for `git diff <REF>` when `--targets` is empty.
+        #[arg(long)]
+        git_diff: Option<String>,
+        /// Maximum traversal depth.
+        #[arg(long, default_value_t = 3)]
+        depth: usize,
+        /// Optional maximum number of tests selected by weighted set cover.
+        #[arg(long)]
+        max_tests: Option<usize>,
+    },
+    /// Compute bounded minimum vertex-cut sets and articulation points separating two symbols.
+    Cut {
+        /// Source symbol cell ID or short name.
+        from: String,
+        /// Target symbol cell ID or short name.
+        to: String,
+        /// Maximum forward traversal depth.
+        #[arg(long, default_value_t = 8)]
+        depth: usize,
     },
     /// Compute a budgeted hierarchical overview powered by HigherGraphen projection.
     Overview {
@@ -190,6 +218,9 @@ enum Command {
         /// Maximum number of prioritized symbols to include.
         #[arg(long, default_value_t = 25)]
         budget: usize,
+        /// Hierarchy zoom level (`symbols`, `files`, `crates`, or `auto`).
+        #[arg(long)]
+        level: Option<String>,
         /// Show signature lines instead of `kind name`.
         #[arg(long)]
         signatures: bool,
@@ -529,25 +560,69 @@ fn run() -> Result<()> {
             depth,
             max_callers,
             summary,
+            tests_minimal,
         } => {
             let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
             let query = CodeGraphQuery::open(&db_path)?;
-            let report = query.impact_with_options(&target, depth, Some(max_callers), summary)?;
+            let report =
+                query.impact_full(&target, depth, Some(max_callers), summary, tests_minimal)?;
             if cli.json {
                 print_json(&report)?;
             } else {
                 println!("{}", format::format_impact(&report));
             }
         }
+        Command::DiffImpact {
+            targets,
+            git_diff,
+            depth,
+            max_tests,
+        } => {
+            let repo_root = cli
+                .repo
+                .clone()
+                .map(|r| worktree::resolve_repo_root(&r))
+                .or_else(|| {
+                    std::env::current_dir()
+                        .ok()
+                        .and_then(|cwd| worktree::find_repo_root(&cwd))
+                });
+            let db_path = resolve_db_path(cli.db.as_deref(), repo_root.as_deref());
+            let query = CodeGraphQuery::open(&db_path)?;
+            let report = query.diff_impact(
+                repo_root.as_deref(),
+                &targets,
+                git_diff.as_deref(),
+                depth,
+                max_tests,
+            )?;
+            if cli.json {
+                print_json(&report)?;
+            } else {
+                println!("{}", format::format_diff_impact(&report));
+            }
+        }
+        Command::Cut { from, to, depth } => {
+            let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
+            let query = CodeGraphQuery::open(&db_path)?;
+            let report = query.cut(&from, &to, depth)?;
+            if cli.json {
+                print_json(&report)?;
+            } else {
+                println!("{}", format::format_cut(&report));
+            }
+        }
         Command::Overview {
             seed,
             depth,
             budget,
+            level,
             signatures,
         } => {
             let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
             let query = CodeGraphQuery::open(&db_path)?;
-            let report = query.overview(seed.as_deref(), depth, budget)?;
+            let report =
+                query.overview_with_level(seed.as_deref(), depth, budget, level.as_deref())?;
             if cli.json {
                 print_json(&report)?;
             } else {
@@ -624,9 +699,18 @@ fn run() -> Result<()> {
         Command::Audit {
             check_test_coverage,
         } => {
-            let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
+            let repo_root = cli
+                .repo
+                .clone()
+                .map(|r| worktree::resolve_repo_root(&r))
+                .or_else(|| {
+                    std::env::current_dir()
+                        .ok()
+                        .and_then(|cwd| worktree::find_repo_root(&cwd))
+                });
+            let db_path = resolve_db_path(cli.db.as_deref(), repo_root.as_deref());
             let query = CodeGraphQuery::open(&db_path)?;
-            let report = query.audit(check_test_coverage)?;
+            let report = query.audit_with_repo(repo_root.as_deref(), check_test_coverage)?;
             if cli.json {
                 print_json(&report)?;
             } else {

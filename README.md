@@ -142,7 +142,7 @@ cargo binstall codegraphen
 cargo install codegraphen
 
 # From GitHub
-cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.4.3
+cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.5.0
 ```
 
 ## Upgrading
@@ -219,8 +219,12 @@ codegraphen sync /path/to/repo
 codegraphen sync --lenient /path/to/repo
 
 # Query commands (pass --repo <path> or --db <path> outside the repo root)
-codegraphen --repo /path/to/repo overview --budget 25
+codegraphen --repo /path/to/repo overview --level crates --budget 25
+codegraphen --repo /path/to/repo overview --level files --budget 25
 codegraphen --repo /path/to/repo overview --seed InMemorySpaceStore::apply_patch --depth 2 --budget 25 --signatures
+codegraphen --repo /path/to/repo diff-impact --git-diff
+codegraphen --repo /path/to/repo diff-impact --targets CompletionReviewRequest::new,run_architecture_input_lift
+codegraphen --repo /path/to/repo cut architecture_input_lift_json Id::new
 codegraphen --repo /path/to/repo search apply_patch
 codegraphen --repo /path/to/repo search apply_patch --context spec
 codegraphen --repo /path/to/repo outline store/patch.rs --signatures
@@ -229,6 +233,7 @@ codegraphen --repo /path/to/repo context apply_patch insert_cell --signatures
 codegraphen --repo /path/to/repo brief validate_cell_references --depth 3
 codegraphen --repo /path/to/repo impact InMemorySpaceStore::apply_patch --depth 2
 codegraphen --repo /path/to/repo impact Id::new --depth 2 --summary
+codegraphen --repo /path/to/repo impact Id::new --depth 2 --tests-minimal
 codegraphen --repo /path/to/repo impact Id::new --depth 2 --max-callers 30
 codegraphen --repo /path/to/repo resolve --from run --target A::validate --notes "confirmed concrete dispatch"
 codegraphen --repo /path/to/repo resolutions
@@ -252,6 +257,14 @@ at the repository root or `--spec-ext`:
 ```toml
 [spec]
 extensions = ["md", "xry", "fsl"]
+
+[[invariants]]
+id = "no-domain-to-infra"
+kind = "forbidden"        # forbidden | always_before | acyclic
+from = "src/domain"
+to = "src/infra"
+severity = "high"
+max_depth = 8
 ```
 
 ```sh

@@ -1,11 +1,13 @@
 //! Fast SpannerCG-style query operations backed by indexed SQLite tables,
 //! bidirectional shortest-path BFS, and HigherGraphen cycle analysis.
 
+use crate::config::RepoConfig;
 use crate::error::{CodeGraphenError, Result};
+use crate::hg_advanced;
 use crate::model::{
-    AuditReport, CallPathResult, CycleWitness, GraphStats, HopNode, ImpactReport, OverviewReport,
-    ResolutionMutationResult, ResolutionRecord, SearchHit, SymbolBrief, SymbolContext,
-    SymbolPayload, VerifyReport,
+    AuditReport, CallPathResult, CutReport, CycleWitness, DiffImpactReport, GraphStats, HopNode,
+    ImpactReport, OverviewReport, ResolutionMutationResult, ResolutionRecord, SearchHit,
+    SymbolBrief, SymbolContext, SymbolPayload, VerifyReport,
 };
 use crate::reasoning;
 use crate::storage::CodeGraphDb;
@@ -196,13 +198,34 @@ impl CodeGraphQuery {
         max_callers: Option<usize>,
         summary: bool,
     ) -> Result<ImpactReport> {
-        reasoning::compute_impact_with_options(
+        reasoning::compute_impact_full(
             &self.db,
             &self.space_id,
             target,
             max_depth,
             max_callers,
             summary,
+            false,
+        )
+    }
+
+    /// Computes a guaranteed HigherGraphen impact report with optional forced minimal test set cover.
+    pub fn impact_full(
+        &self,
+        target: &str,
+        max_depth: usize,
+        max_callers: Option<usize>,
+        summary: bool,
+        tests_minimal: bool,
+    ) -> Result<ImpactReport> {
+        reasoning::compute_impact_full(
+            &self.db,
+            &self.space_id,
+            target,
+            max_depth,
+            max_callers,
+            summary,
+            tests_minimal,
         )
     }
 
@@ -213,7 +236,47 @@ impl CodeGraphQuery {
         depth: usize,
         budget: usize,
     ) -> Result<OverviewReport> {
-        reasoning::compute_overview(&self.db, &self.space_id, seed, depth, budget)
+        reasoning::compute_overview_with_level(&self.db, &self.space_id, seed, depth, budget, None)
+    }
+
+    /// Computes a budgeted hierarchical overview at an explicit zoom level (`symbols`, `files`, `crates`, `auto`).
+    pub fn overview_with_level(
+        &self,
+        seed: Option<&str>,
+        depth: usize,
+        budget: usize,
+        level: Option<&str>,
+    ) -> Result<OverviewReport> {
+        reasoning::compute_overview_with_level(&self.db, &self.space_id, seed, depth, budget, level)
+    }
+
+    /// Computes unified change-set impact (explicit targets or `git diff`) across all five HigherGraphen engines.
+    pub fn diff_impact(
+        &self,
+        repo_root: Option<&Path>,
+        targets: &[String],
+        git_ref: Option<&str>,
+        max_depth: usize,
+        max_tests: Option<usize>,
+    ) -> Result<DiffImpactReport> {
+        let invariants = repo_root
+            .map(|root| RepoConfig::load(root, &[]).invariants)
+            .unwrap_or_default();
+        hg_advanced::compute_diff_impact(
+            &self.db,
+            &self.space_id,
+            repo_root,
+            targets,
+            git_ref,
+            max_depth,
+            max_tests,
+            &invariants,
+        )
+    }
+
+    /// Computes bounded minimum vertex-cut sets separating `from` from `to`.
+    pub fn cut(&self, from: &str, to: &str, max_depth: usize) -> Result<CutReport> {
+        hg_advanced::compute_cut(&self.db, &self.space_id, from, to, max_depth)
     }
 
     /// Persists an accepted resolution and immediately upgrades the edge in `SqliteSpaceStore`.
@@ -274,6 +337,23 @@ impl CodeGraphQuery {
     /// Audits repository consistency using HigherGraphen's `IncidenceConsistencyEngine`.
     pub fn audit(&self, check_test_coverage: bool) -> Result<AuditReport> {
         reasoning::audit_repository(&self.db, &self.space_id, check_test_coverage)
+    }
+
+    /// Audits repository consistency including `.codegraphen.toml` `[[invariants]]` when `repo_root` is provided.
+    pub fn audit_with_repo(
+        &self,
+        repo_root: Option<&Path>,
+        check_test_coverage: bool,
+    ) -> Result<AuditReport> {
+        let invariants = repo_root
+            .map(|root| RepoConfig::load(root, &[]).invariants)
+            .unwrap_or_default();
+        reasoning::audit_repository_with_config(
+            &self.db,
+            &self.space_id,
+            check_test_coverage,
+            &invariants,
+        )
     }
 
     /// Expands up to `max_depth` hops of forward callees for `target`.

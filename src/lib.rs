@@ -5,6 +5,7 @@ pub mod analyzer;
 pub mod config;
 pub mod error;
 pub mod format;
+pub mod hg_advanced;
 pub mod mcp;
 pub mod model;
 pub mod query;
@@ -14,14 +15,16 @@ pub mod sync;
 pub mod worktree;
 
 pub use analyzer::{AnalyzerRegistry, LanguageAnalyzer};
-pub use config::RepoConfig;
+pub use config::{InvariantRuleConfig, RepoConfig};
 pub use error::{CodeGraphenError, Result};
 pub use model::{
-    AuditReport, CallPathResult, CandidateCaller, CycleWitness, ExtractedFile, ExtractedRelation,
-    ExtractedSymbol, GraphStats, HopNode, ImpactReport, OverviewEntry, OverviewLossMetrics,
-    OverviewReport, ParseWarning, PathStepNode, RelationEdge, RelationTarget,
-    ResolutionMutationResult, ResolutionRecord, SearchHit, SpecLink, SymbolBrief, SymbolContext,
-    SymbolKind, SymbolPayload, SymbolRefTarget, SyncReport, VerifyReport,
+    AuditReport, CallPathResult, CandidateCaller, CorrespondenceFinding, CutReport, CycleWitness,
+    DiffImpactReport, ExtractedFile, ExtractedRelation, ExtractedSymbol, GraphStats, HopNode,
+    ImpactReport, InvariantViolation, MinimalTestPlan, OverviewEntry, OverviewLossMetrics,
+    OverviewReport, ParseWarning, PathStepNode, RecommendedObservation, RelationEdge,
+    RelationTarget, ResolutionMutationResult, ResolutionRecord, SearchHit, SelectedTest, SpecLink,
+    SymbolBrief, SymbolContext, SymbolKind, SymbolPayload, SymbolRefTarget, SyncReport,
+    VerifyReport,
 };
 pub use query::CodeGraphQuery;
 pub use reasoning::DEFAULT_IMPACT_MAX_CALLERS;

@@ -1,5 +1,73 @@
 # Release Notes
 
+## v0.5.0
+
+Unlocks all five previously unused HigherGraphen reasoning/structural engines,
+adds hierarchical `crate -> file -> symbol` zoom with native HG filtering, and
+fixes 4 real-world Rust accuracy/UX findings (`higher-graphen v0.11.0`,
+`EXTRACTOR_VERSION = "7"`, auto-rebuilds existing indexes):
+
+### 5 HigherGraphen Engines Unlocked
+- **Minimal test set selection (`coverage::WeightedCoverageSelector`)**:
+  - `diff-impact` (and `impact --tests-minimal` / hubs with `>5` test callers)
+    computes the minimal set of tests covering changed symbols (weight 10) and
+    depth-1 production callers (weight 3), surfacing any `uncovered` targets.
+    Empirical check on `higher-graphen`: `Id::new` shrinks `222 -> 11` tests
+    (95.0% fewer tests); `CompletionReviewRequest::new` +
+    `run_architecture_input_lift` shrinks `16 -> 2` tests (87.5% fewer).
+- **Value-of-Information next observation (`uncertainty::score_multi_claim_information_gain`)**:
+  - Ranks non-definite candidates (`possible_calls`, `references`,
+    `trait_dispatch`, `unresolved_call:...`) by entropy reduction vs inspection
+    cost and upstream fan-in, surfacing top 3 `next best check` sites directly
+    in `impact` and `diff-impact`.
+- **Multi-hop abstract interpretation (`abstract_interpretation::run_fixpoint` + `demote_definite`)**:
+  - Propagates `definite` vs `possible` reachability backwards across
+    non-definite edges so multi-hop `possible callers (multi-hop)` surface
+    with honest `soundness: sound|unknown` and explicit `loss_regions`.
+- **Unified `diff-impact` & 2-seed bounded `cut` (`subgraph::analyze_subgraph_in`)**:
+  - New CLI `codegraphen diff-impact [--targets ...] [--git-diff [REF]]` /
+    MCP `codegraph_diff_impact` combines all 5 HG engines in one call with
+    `preferred_context_ids` (prod-first) and `excluded_cell_types`.
+  - New CLI `codegraphen cut <FROM> <TO>` / MCP `codegraph_cut` reports
+    bounded minimum vertex-cut sets, articulation points, and bridge counts
+    (independent of lexicographic seed order).
+- **Architecture invariants (`.codegraphen.toml` `[[invariants]]`) & spec correspondence (`correspondence`)**:
+  - Evaluates `forbidden`, `always_before` (`ModelChecker`), and `acyclic`
+    (`find_simple_cycles_in`) rules in `audit` and `diff-impact` with witness
+    paths.
+  - Surfaces structural code ↔ spec ↔ test overlap/drift findings via
+    `derive_correspondence_candidates`.
+
+### Hierarchical Zoom & Native HG Filtering
+- Promotes `file:<rel_path>` to `Dimension(1)`, adds `Dimension(2)`
+  `crate:<group>` cells and aggregated cross-file/cross-crate `depends_on`
+  edges (`higher-graphen` cold index: `79 MB -> 69 MB`, `2.6s`).
+- `overview --level <symbols|files|crates|auto>` / MCP
+  `codegraph_overview(level=...)` uses native `BudgetedProjectionInput`
+  dimension/type filters (eliminating the `unresolved_total` over-fetch hack).
+
+### 4 Field-Report Fixes
+1. **Unknown-receiver `.f()` calls (`Command::args` -> `Scratch::args`)**:
+   - Infers constructor/builder/unit-struct receiver types (`Command::new().args()`,
+     `let c = Checker;`), expands `is_stdlib_concrete_type` &
+     `is_generic_method_name` (`args`, `arg`, `env`, `output`, `status`, ...),
+     blocks production-to-test method binding, and routes unknown-receiver &
+     single-letter generic-param Rust `.f()` calls strictly to `possible_calls`
+     candidates (never confirmed `calls`).
+2. **`#[path = "..."] mod x;` resolution**:
+   - Persists declared `#[path = "..."]` aliases in `mod_path_aliases` and
+     resolves relative / `crate::` calls like `product::product_source()` and
+     `cases::rejected_domain()` across incremental syncs.
+3. **`--summary` production callers upfront & prod-first `boundary`**:
+   - Keeps `prod callers (N):` visible upfront in `--summary` mode whenever
+     `N <= DEFAULT_IMPACT_MAX_CALLERS`, passes `preferred_context_ids` to HG
+     `analyze_subgraph_in`, and seeds prod boundaries ahead of test boundaries.
+4. **Function values in `.map`/`.and_then`/`.any`, macros & inline `mod`**:
+   - Fixes inline `mod` free functions (`owner_type.is_some()` instead of
+     `scope_prefix.is_some()`), handles `Self::` value refs, and extracts bare
+     and scoped function-value references inside macro token trees
+     (`assert!`, `assert_eq!`, `json!`, etc.).
+
 ## v0.4.3
 
 Addresses 5 real-world Rust call-graph accuracy and UX findings from field

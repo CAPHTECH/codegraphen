@@ -483,7 +483,9 @@ fn incremental_sqlite_diff_stays_in_sync_with_store_across_edits() {
             .space_store()
             .list_cells_in_space(&space_id)
             .expect("cells")
-            .len()
+            .into_iter()
+            .filter(|c| c.cell_type != "code.crate")
+            .count()
     );
     assert_eq!(
         stats.incidences,
@@ -826,7 +828,7 @@ fn upgrades_extractor_v3_database_to_v4_with_sqlite_v2_compression() {
 
     let first = sync_repository(&repo, &db, &registry).expect("initial v6 sync");
     assert!(!first.reindexed);
-    assert_eq!(EXTRACTOR_VERSION, "6");
+    assert_eq!(EXTRACTOR_VERSION, "7");
 
     // Simulate a v0.3.0 database with extractor_version = "3" and populated provenance_json.
     {
@@ -851,7 +853,7 @@ fn upgrades_extractor_v3_database_to_v4_with_sqlite_v2_compression() {
             .expect("open db")
             .load_extractor_version()
             .expect("version"),
-        Some("6".to_owned())
+        Some("7".to_owned())
     );
 
     // Verify schema v2 compression: standard cells have provenance_json = NULL and has_undirected = 0.
@@ -937,6 +939,62 @@ fn skips_hidden_dot_directories_and_gitignore_ignored_files() {
     let second = sync_repository(&repo, &db, &registry).expect("second sync");
     assert_eq!(second.files_added, 0);
     assert_eq!(second.files_unchanged, 1);
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn emits_hierarchical_file_and_crate_cells_with_depends_on_and_overview_levels() {
+    let dir = temp_dir("hierarchy_levels");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        "crates/core-lib/Cargo.toml",
+        "[package]\nname = \"core-lib\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &repo,
+        "crates/core-lib/src/lib.rs",
+        "pub fn base_op() -> i32 { 42 }\n",
+    );
+    write(
+        &repo,
+        "crates/app-bin/Cargo.toml",
+        "[package]\nname = \"app-bin\"\nversion = \"0.1.0\"\n[dependencies]\ncore-lib = { path = \"../core-lib\" }\n",
+    );
+    write(
+        &repo,
+        "crates/app-bin/src/main.rs",
+        "fn main() { let _ = core_lib::base_op(); }\n",
+    );
+
+    sync_repository(&repo, &db, &registry).expect("sync");
+    let q = CodeGraphQuery::open(&db).expect("query");
+
+    let crates_ov = q
+        .overview_with_level(None, 2, 10, Some("crates"))
+        .expect("crates overview");
+    assert_eq!(crates_ov.level, "crates");
+    assert_eq!(crates_ov.entries.len(), 2);
+    assert!(crates_ov.entries.iter().all(|e| e.dimension == 2));
+    assert!(crates_ov.entries.iter().any(|e| e.label == "core-lib"));
+    assert!(crates_ov.entries.iter().any(|e| e.label == "app-bin"));
+
+    let files_ov = q
+        .overview_with_level(None, 2, 10, Some("files"))
+        .expect("files overview");
+    assert_eq!(files_ov.level, "files");
+    assert_eq!(files_ov.entries.len(), 2);
+    assert!(files_ov.entries.iter().all(|e| e.dimension == 1));
+
+    let syms_ov = q
+        .overview_with_level(None, 2, 10, Some("symbols"))
+        .expect("symbols overview");
+    assert_eq!(syms_ov.level, "symbols");
+    assert!(syms_ov.entries.iter().all(|e| e.dimension == 0));
 
     let _ = fs::remove_dir_all(dir);
 }

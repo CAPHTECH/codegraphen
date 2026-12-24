@@ -1,7 +1,9 @@
 //! HigherGraphen reasoning integration: guaranteed impact reports,
 //! model-checked reachability/ordering verification, and incidence audits.
 
+use crate::config::InvariantRuleConfig;
 use crate::error::Result;
+use crate::hg_advanced;
 use crate::model::{
     AuditReport, CandidateCaller, HopNode, ImpactReport, OverviewEntry, OverviewLossMetrics,
     OverviewReport, SpecLink, VerifyReport,
@@ -57,6 +59,30 @@ pub fn compute_impact_with_options(
     max_depth: usize,
     max_callers: Option<usize>,
     summary_mode: bool,
+) -> Result<ImpactReport> {
+    compute_impact_full(
+        db,
+        space_id,
+        target,
+        max_depth,
+        max_callers,
+        summary_mode,
+        false,
+    )
+}
+
+/// Computes a guaranteed impact report with full HigherGraphen analytics:
+/// prod-first hub dominator/boundary summarization, abstract interpretation,
+/// VOI next-observation recommendations, and optional weighted set-cover minimal tests.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_impact_full(
+    db: &CodeGraphDb,
+    space_id: &Id,
+    target: &str,
+    max_depth: usize,
+    max_callers: Option<usize>,
+    summary_mode: bool,
+    tests_minimal: bool,
 ) -> Result<ImpactReport> {
     let target_id = db.resolve_target_cell(target)?;
     let info = db.load_cell_info(&target_id)?;
@@ -288,6 +314,8 @@ pub fn compute_impact_with_options(
             .with_seed_cell_ids([target_cell_id.clone()])
             .with_relation_type("calls")?
             .in_direction(TraversalDirection::Incoming)
+            .with_excluded_cell_type("code.unresolved")?
+            .with_preferred_context_id(Id::new("context:code")?)
             .with_max_depth(max_depth)
             .with_max_cells(SUBGRAPH_MAX_CELLS)
             .with_summary_limit(summary_cap);
@@ -315,7 +343,6 @@ pub fn compute_impact_with_options(
             }
         }
         dominator_summary.extend(prod_doms);
-        let has_prod_dom = !dominator_summary.is_empty();
         dominator_summary.extend(test_doms);
 
         let boundary_cap = if dominator_summary.is_empty() {
@@ -342,9 +369,14 @@ pub fn compute_impact_with_options(
                 prod_boundaries.push(node);
             }
         }
-        // Only seed production callers directly when heavy test fan-in starved ALL
-        // production nodes out of the bounded subgraph (SUBGRAPH_MAX_CELLS).
-        if !has_prod_dom && prod_boundaries.is_empty() && !definite_prod_callers.is_empty() {
+        let has_prod_dom = !dominator_summary.is_empty();
+        // Always ensure remaining production callers appear ahead of test boundaries
+        // when the bounded subgraph produced no production boundary nodes (unless
+        // prod dominators already summarize a pure-production hub with zero test boundaries).
+        if prod_boundaries.is_empty()
+            && !definite_prod_callers.is_empty()
+            && (!has_prod_dom || !test_boundaries.is_empty())
+        {
             for pnode in &definite_prod_callers {
                 if prod_boundaries.len() >= boundary_cap {
                     break;
@@ -373,9 +405,16 @@ pub fn compute_impact_with_options(
         }
 
         if summary_mode {
-            definite_prod_callers.clear();
-            definite_test_callers.clear();
-            truncated_callers = total_definite;
+            if orig_prod_count > 0 && orig_prod_count <= DEFAULT_IMPACT_MAX_CALLERS {
+                // Keep all production callers upfront in `--summary` mode when they fit
+                // within the default caller cap (e.g. `parse_kernel_source`: 11 prod, 997 test).
+                definite_test_callers.clear();
+                truncated_callers = orig_test_count;
+            } else {
+                definite_prod_callers.clear();
+                definite_test_callers.clear();
+                truncated_callers = total_definite;
+            }
         } else if let Some(cap) = max_callers {
             let prod_keep = definite_prod_callers.len().min(cap);
             definite_prod_callers.truncate(prod_keep);
@@ -386,6 +425,28 @@ pub fn compute_impact_with_options(
             truncated_callers = total_definite.saturating_sub(prod_keep + test_keep);
         }
     }
+
+    let definite_id_set: BTreeSet<String> = all_callers.iter().map(|n| n.id.clone()).collect();
+    let has_incomplete_index = !skipped_files.is_empty() || !unindexed_extensions.is_empty();
+    let abs = hg_advanced::propagate_abstract_impact(
+        db,
+        std::slice::from_ref(&target_id),
+        &definite_id_set,
+        max_depth,
+        has_incomplete_index,
+    )?;
+    let recommended_observations =
+        hg_advanced::recommend_next_observations(db, &candidate_callers, 3)?;
+    let minimal_test_plan = if tests_minimal || orig_test_count > 5 {
+        Some(hg_advanced::select_minimal_tests(
+            db,
+            std::slice::from_ref(&target_id),
+            max_depth.max(3),
+            None,
+        )?)
+    } else {
+        None
+    };
 
     Ok(ImpactReport {
         target_id,
@@ -404,6 +465,11 @@ pub fn compute_impact_with_options(
         spec_references,
         obstructions,
         completion_candidates,
+        propagated_possible_callers: abs.propagated_possible_callers,
+        soundness_status: abs.soundness_status,
+        loss_regions: abs.loss_regions,
+        recommended_observations,
+        minimal_test_plan,
     })
 }
 
@@ -415,6 +481,19 @@ pub fn compute_overview(
     seed: Option<&str>,
     depth: usize,
     budget: usize,
+) -> Result<OverviewReport> {
+    compute_overview_with_level(db, space_id, seed, depth, budget, None)
+}
+
+/// Computes a budgeted hierarchical overview at an explicit zoom `level`
+/// (`"symbols"`, `"files"`, `"crates"`, or `"auto"`).
+pub fn compute_overview_with_level(
+    db: &CodeGraphDb,
+    space_id: &Id,
+    seed: Option<&str>,
+    depth: usize,
+    budget: usize,
+    level: Option<&str>,
 ) -> Result<OverviewReport> {
     let (seed_id, seed_label) = match seed {
         Some(raw) => {
@@ -428,15 +507,34 @@ pub fn compute_overview(
         None => (None, None),
     };
 
-    // Over-fetch by the count of unresolved placeholder stubs in the store so that
-    // filtering out external stdlib stubs still yields up to `budget` real defined symbols
-    // while running `project_budgeted_in` directly on `db.space_store()`.
-    let (_, unresolved_total) = db.count_cells()?;
-    let fetch_budget = budget.saturating_add(unresolved_total);
+    let (defined_total_all, _) = db.count_cells()?;
+    let eff_level = match level.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("files") => "files",
+        Some("crates") => "crates",
+        Some("auto") if seed_id.is_none() && defined_total_all > 200 => "crates",
+        _ => "symbols",
+    };
 
-    let mut input = BudgetedProjectionInput::new(space_id.clone(), fetch_budget)
-        .with_relation_type("calls")?
+    let mut input = BudgetedProjectionInput::new(space_id.clone(), budget)
+        .with_excluded_cell_type("code.unresolved")?
         .in_direction(TraversalDirection::Both);
+    match eff_level {
+        "files" => {
+            input = input
+                .with_min_dimension(1)
+                .with_max_dimension(1)
+                .with_relation_type("depends_on")?;
+        }
+        "crates" => {
+            input = input
+                .with_min_dimension(2)
+                .with_max_dimension(2)
+                .with_relation_type("depends_on")?;
+        }
+        _ => {
+            input = input.with_max_dimension(0).with_relation_type("calls")?;
+        }
+    }
     if let Some(ref sid) = seed_id {
         input = input
             .with_seed_cell_ids([Id::new(sid.clone())?])
@@ -444,22 +542,10 @@ pub fn compute_overview(
     }
 
     let report = project_budgeted_in(db.space_store(), &input)?;
-    let defined_total = report
-        .included_cell_ids
-        .iter()
-        .chain(report.omitted_cell_ids.iter())
-        .filter(|id| !id.as_str().starts_with("unresolved:"))
-        .count();
+    let defined_total = report.eligible_cell_count;
 
-    let mut entries = Vec::with_capacity(budget.min(report.entries.len()));
+    let mut entries = Vec::with_capacity(report.entries.len());
     for entry in report.entries {
-        if entries.len() >= budget {
-            break;
-        }
-        if entry.cell_type == "code.unresolved" || entry.cell_id.as_str().starts_with("unresolved:")
-        {
-            continue;
-        }
         let cid = entry.cell_id.as_str();
         let payload = db.load_payload(cid)?;
         let kind = payload.as_ref().map(|p| p.kind.clone()).unwrap_or_else(|| {
@@ -474,7 +560,7 @@ pub fn compute_overview(
             .or_else(|| payload.as_ref().map(|p| p.qualified_name.clone()))
             .unwrap_or_else(|| cid.to_owned());
         entries.push(OverviewEntry {
-            priority_rank: entries.len(),
+            priority_rank: entry.priority_rank,
             id: cid.to_owned(),
             kind,
             label,
@@ -487,36 +573,21 @@ pub fn compute_overview(
             connectivity: entry.connectivity,
             depth: entry.depth,
             unresolved: false,
+            dimension: entry.dimension,
         });
     }
 
-    let included = entries.len();
-    let omitted_count = defined_total.saturating_sub(included);
-    let coverage_ratio = if defined_total == 0 {
-        1.0
-    } else {
-        included as f64 / defined_total as f64
-    };
-    let truncated = omitted_count > 0;
-    let information_loss = if truncated {
-        vec![format!(
-            "omitted {omitted_count} scoped symbol(s) under item_budget {budget}"
-        )]
-    } else {
-        report
+    let loss_metrics = OverviewLossMetrics {
+        included: entries.len(),
+        total: defined_total,
+        coverage_ratio: report.coverage_ratio,
+        omitted_count: report.omitted_count,
+        truncated: report.truncated,
+        information_loss: report
             .information_loss
             .into_iter()
             .map(|loss| loss.description)
-            .collect()
-    };
-
-    let loss_metrics = OverviewLossMetrics {
-        included,
-        total: defined_total,
-        coverage_ratio,
-        omitted_count,
-        truncated,
-        information_loss,
+            .collect(),
     };
 
     Ok(OverviewReport {
@@ -525,6 +596,7 @@ pub fn compute_overview(
         seed_label,
         depth: seed.map(|_| depth),
         budget,
+        level: eff_level.to_owned(),
         entries,
         loss_metrics,
     })
@@ -641,6 +713,17 @@ pub fn audit_repository(
     space_id: &Id,
     check_test_coverage: bool,
 ) -> Result<AuditReport> {
+    audit_repository_with_config(db, space_id, check_test_coverage, &[])
+}
+
+/// Audits repository structure including `.codegraphen.toml` `[[invariants]]` and
+/// structural spec/code/test correspondence drift findings.
+pub fn audit_repository_with_config(
+    db: &CodeGraphDb,
+    space_id: &Id,
+    check_test_coverage: bool,
+    invariants: &[InvariantRuleConfig],
+) -> Result<AuditReport> {
     let (cells, incidences) = db.load_audit_snapshot()?;
     let prov = reasoning_provenance("codegraphen://audit")?;
     let ctx_code = Id::new("context:code")?;
@@ -750,6 +833,10 @@ pub fn audit_repository(
 
     let completion_candidates =
         derive_completions(space_id, &obstructions, vec![ctx_code, ctx_test])?;
+    let invariant_violations =
+        hg_advanced::evaluate_repo_invariants(db, space_id, invariants, None)?;
+    let spec_targets: Vec<String> = prod_callables.iter().take(20).cloned().collect();
+    let spec_correspondences = hg_advanced::compute_spec_correspondences(db, &spec_targets)?;
 
     Ok(AuditReport {
         space_id: space_id.as_str().to_owned(),
@@ -760,6 +847,8 @@ pub fn audit_repository(
         unindexed_extensions,
         skipped_files,
         ambiguous_call_edges,
+        invariant_violations,
+        spec_correspondences,
     })
 }
 

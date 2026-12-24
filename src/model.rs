@@ -483,6 +483,21 @@ pub struct ImpactReport {
     pub obstructions: Vec<Obstruction>,
     /// Reviewable HigherGraphen completion candidates derived from obstructions.
     pub completion_candidates: Vec<CompletionCandidate>,
+    /// Multi-hop callers reachable only via non-definite edges (abstract interpretation may-minus-must).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub propagated_possible_callers: Vec<HopNode>,
+    /// Abstract-interpretation soundness status (`"sound"` or `"unknown"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub soundness_status: String,
+    /// Precision-loss regions reported by abstract interpretation or incomplete indexing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loss_regions: Vec<String>,
+    /// Top value-of-information (VOI) observation targets to check next.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recommended_observations: Vec<RecommendedObservation>,
+    /// Optional minimal test plan selected via weighted set cover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimal_test_plan: Option<MinimalTestPlan>,
 }
 
 /// One prioritized symbol entry returned by `overview` / `codegraph_overview`.
@@ -519,6 +534,9 @@ pub struct OverviewEntry {
     pub depth: Option<usize>,
     /// Whether this entry is an unresolved placeholder cell.
     pub unresolved: bool,
+    /// Structural cell dimension (`0` = symbol, `1` = file, `2` = crate/group).
+    #[serde(default)]
+    pub dimension: u32,
 }
 
 /// Explicit projection loss accounting surfaced by `overview` / `codegraph_overview`.
@@ -555,6 +573,9 @@ pub struct OverviewReport {
     pub depth: Option<usize>,
     /// Requested item budget.
     pub budget: usize,
+    /// Hierarchy zoom level (`"symbols"`, `"files"`, `"crates"`, or `"auto"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub level: String,
     /// Prioritized symbol entries within `budget`.
     pub entries: Vec<OverviewEntry>,
     /// Explicit projection loss metrics from `project_budgeted_in`.
@@ -664,4 +685,166 @@ pub struct AuditReport {
     pub skipped_files: Vec<String>,
     /// Count of `possible_calls` edges representing unresolved ambiguity.
     pub ambiguous_call_edges: usize,
+    /// Violations from `.codegraphen.toml` `[[invariants]]` rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invariant_violations: Vec<InvariantViolation>,
+    /// Structural spec/code/test correspondence findings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spec_correspondences: Vec<CorrespondenceFinding>,
+}
+
+/// Top value-of-information observation recommended to resolve uncertainty fastest.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct RecommendedObservation {
+    /// Candidate caller cell identifier.
+    pub cell_id: String,
+    /// Display label.
+    pub label: String,
+    /// Repository-relative path when defined.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rel_path: Option<String>,
+    /// 1-based start line when defined.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<usize>,
+    /// Relation category (`possible_calls`, `references`, `trait_dispatch`, `unresolved_call:...`).
+    pub relation_type: String,
+    /// Expected entropy reduction from verifying this call site.
+    pub expected_information_gain: f64,
+    /// Net value after subtracting normalized reading cost.
+    pub net_value: f64,
+    /// Estimated downstream caller fan-in unlocked by resolving this site.
+    pub downstream_impact: usize,
+    /// Short explanation.
+    pub reason: String,
+}
+
+/// One selected test returned by weighted set-cover minimization.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SelectedTest {
+    /// Test cell identifier.
+    pub id: String,
+    /// Display label.
+    pub label: String,
+    /// Repository-relative file path when defined.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rel_path: Option<String>,
+    /// 1-based start line when defined.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<usize>,
+    /// Target symbol labels covered by this test.
+    pub covers_labels: Vec<String>,
+    /// Shortest hop depth from this test to any covered target.
+    pub min_depth: usize,
+}
+
+/// Minimal test set covering changed/target symbols via HigherGraphen weighted set cover.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MinimalTestPlan {
+    /// Greedily selected tests in priority order.
+    pub selected_tests: Vec<SelectedTest>,
+    /// Total distinct test callers reachable before minimization.
+    pub total_reachable_tests: usize,
+    /// Universe labels covered by `selected_tests`.
+    pub covered_targets: Vec<String>,
+    /// Universe labels left uncovered by any indexed test.
+    pub uncovered_targets: Vec<String>,
+    /// Total weight covered by `selected_tests`.
+    pub covered_weight: u32,
+    /// Total universe weight.
+    pub total_weight: u32,
+}
+
+/// Architecture invariant violation from `.codegraphen.toml` `[[invariants]]`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct InvariantViolation {
+    /// Rule identifier.
+    pub rule_id: String,
+    /// Rule kind (`"forbidden"`, `"always_before"`, `"acyclic"`).
+    pub kind: String,
+    /// Severity string.
+    pub severity: String,
+    /// Human-readable summary.
+    pub message: String,
+    /// Counterexample / witness path nodes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub witness_nodes: Vec<PathStepNode>,
+}
+
+/// Structural correspondence / drift finding between code, spec, and tests.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct CorrespondenceFinding {
+    /// Correspondence candidate identifier.
+    pub id: String,
+    /// Polarity (`"supporting"`, `"diverging"`, etc.).
+    pub polarity: String,
+    /// Confidence score (`0.0..=1.0`).
+    pub confidence: f64,
+    /// Participating labels.
+    pub participants: Vec<String>,
+    /// Summary of overlap/difference witnesses.
+    pub summary: String,
+    /// Difference/drift messages when any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub differences: Vec<String>,
+}
+
+/// Unified change-set impact report integrating all five HigherGraphen engines.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct DiffImpactReport {
+    /// Seed target symbols analyzed.
+    pub targets: Vec<HopNode>,
+    /// Source of targets (`"explicit"` or `"git_diff"`).
+    pub source: String,
+    /// Definite production callers across all targets (deduplicated).
+    pub prod_callers: Vec<HopNode>,
+    /// Structural articulation points in the combined incoming subgraph.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub articulation_points: Vec<HopNode>,
+    /// Count of bridge edges in the combined incoming subgraph.
+    pub bridge_count: usize,
+    /// Minimal test plan covering changed targets and direct prod callers.
+    pub minimal_test_plan: MinimalTestPlan,
+    /// Direct non-definite caller candidates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidate_callers: Vec<CandidateCaller>,
+    /// Multi-hop possible-only callers from abstract interpretation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub propagated_possible_callers: Vec<HopNode>,
+    /// Soundness status (`"sound"` or `"unknown"`).
+    pub soundness_status: String,
+    /// Precision-loss regions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loss_regions: Vec<String>,
+    /// Top VOI observation targets to inspect next.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recommended_observations: Vec<RecommendedObservation>,
+    /// Architecture invariant violations affecting the diff.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invariant_violations: Vec<InvariantViolation>,
+    /// Structural spec/code/test correspondence findings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spec_correspondences: Vec<CorrespondenceFinding>,
+}
+
+/// Two-endpoint bounded min-cut & bottleneck report powered by `analyze_subgraph_in`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CutReport {
+    /// Source symbol.
+    pub from: HopNode,
+    /// Target symbol.
+    pub to: HopNode,
+    /// Whether `to` is reachable from `from` along `calls`.
+    pub reachable: bool,
+    /// Minimum vertex-cut sets separating `from` from `to` (up to size 3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub min_cut_sets: Vec<Vec<HopNode>>,
+    /// Articulation points inside the bounded forward subgraph.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub articulation_points: Vec<HopNode>,
+    /// Count of bridge edges in the bounded forward subgraph.
+    pub bridge_count: usize,
+    /// Number of cells inspected in the bounded subgraph.
+    pub subgraph_cells: usize,
+    /// True when `max_depth` or `max_cells` truncated the subgraph.
+    pub truncated: bool,
 }

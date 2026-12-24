@@ -447,16 +447,47 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
             let depth = opt_usize(args, "depth", 3);
             let max_callers = opt_usize(args, "max_callers", DEFAULT_IMPACT_MAX_CALLERS);
             let summary = opt_bool(args, "summary", false);
-            let report = query.impact_with_options(target, depth, Some(max_callers), summary)?;
+            let tests_minimal = opt_bool(args, "tests_minimal", false);
+            let report =
+                query.impact_full(target, depth, Some(max_callers), summary, tests_minimal)?;
             Ok(format::format_impact(&report))
+        }
+        "codegraph_diff_impact" => {
+            let targets: Vec<String> = args
+                .get("targets")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let git_ref = opt_str(args, "git_diff");
+            let depth = opt_usize(args, "depth", 3);
+            let max_tests = args
+                .get("max_tests")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
+            let report =
+                query.diff_impact(target_repo.as_deref(), &targets, git_ref, depth, max_tests)?;
+            Ok(format::format_diff_impact(&report))
+        }
+        "codegraph_cut" => {
+            let from = req_str(args, "from")?;
+            let to = req_str(args, "to")?;
+            let depth = opt_usize(args, "depth", 8);
+            let report = query.cut(from, to, depth)?;
+            Ok(format::format_cut(&report))
         }
         "codegraph_overview" => {
             let seed = opt_str(args, "seed");
             let depth = opt_usize(args, "depth", 2);
             let budget = opt_usize(args, "budget", 25);
+            let level = opt_str(args, "level");
             let signatures_only =
                 opt_bool(args, "signatures_only", false) || opt_bool(args, "signatures", false);
-            let report = query.overview(seed, depth, budget)?;
+            let report = query.overview_with_level(seed, depth, budget, level)?;
             Ok(format::format_overview(&report, signatures_only))
         }
         "codegraph_verify" => {
@@ -470,7 +501,7 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
         }
         "codegraph_audit" => {
             let check_test_coverage = opt_bool(args, "check_test_coverage", false);
-            let report = query.audit(check_test_coverage)?;
+            let report = query.audit_with_repo(target_repo.as_deref(), check_test_coverage)?;
             Ok(format::format_audit(&report))
         }
         other => Err(CodeGraphenError::InvalidInput(format!(
@@ -674,7 +705,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "codegraph_impact",
-            "description": "Guaranteed impact report combining definite prod/test callers, hub-symbol dominator summarization, ambiguous/reference/trait candidates, spec links, and HigherGraphen obstructions.",
+            "description": "Guaranteed impact report combining definite prod/test callers, prod-first dominator/boundary summarization, multi-hop abstract interpretation, VOI next-observation guide, optional minimal test set cover, and HigherGraphen obstructions.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -682,14 +713,43 @@ fn tool_definitions() -> Value {
                     "target": { "type": "string" },
                     "depth": { "type": "integer" },
                     "max_callers": { "type": "integer" },
-                    "summary": { "type": "boolean" }
+                    "summary": { "type": "boolean" },
+                    "tests_minimal": { "type": "boolean" }
                 },
                 "required": ["target"]
             }
         },
         {
+            "name": "codegraph_diff_impact",
+            "description": "Unified change-set impact across explicit targets or git diff combining subgraph bottlenecks, weighted set-cover minimal tests, multi-hop abstract interpretation, VOI observations, architecture invariants, and spec correspondence.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": repo_prop(),
+                    "targets": { "type": "array", "items": { "type": "string" } },
+                    "git_diff": { "type": "string" },
+                    "depth": { "type": "integer" },
+                    "max_tests": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "codegraph_cut",
+            "description": "Compute bounded minimum vertex-cut sets and articulation points separating two symbols along calls.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": repo_prop(),
+                    "from": { "type": "string" },
+                    "to": { "type": "string" },
+                    "depth": { "type": "integer" }
+                },
+                "required": ["from", "to"]
+            }
+        },
+        {
             "name": "codegraph_overview",
-            "description": "Budgeted hierarchical code-graph overview powered by HigherGraphen projection with explicit coverage and information-loss metrics.",
+            "description": "Budgeted hierarchical code-graph overview powered by HigherGraphen projection with native dimension/type filtering and explicit coverage/loss metrics.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -697,6 +757,7 @@ fn tool_definitions() -> Value {
                     "seed": { "type": "string" },
                     "depth": { "type": "integer" },
                     "budget": { "type": "integer" },
+                    "level": { "type": "string", "enum": ["symbols", "files", "crates", "auto"] },
                     "signatures_only": { "type": "boolean" }
                 }
             }

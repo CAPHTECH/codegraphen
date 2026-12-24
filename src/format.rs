@@ -1,9 +1,9 @@
 //! Shared ultra-compact text formatters for CLI and MCP tool responses.
 
 use crate::model::{
-    AuditReport, CallPathResult, HopNode, ImpactReport, OverviewReport, RelationEdge,
-    ResolutionMutationResult, ResolutionRecord, SearchHit, SymbolBrief, SymbolContext,
-    SymbolPayload, VerifyReport,
+    AuditReport, CallPathResult, CutReport, DiffImpactReport, HopNode, ImpactReport,
+    OverviewReport, RelationEdge, ResolutionMutationResult, ResolutionRecord, SearchHit,
+    SymbolBrief, SymbolContext, SymbolPayload, VerifyReport,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -292,6 +292,68 @@ pub fn format_impact(report: &ImpactReport) -> String {
         }
     }
 
+    if !report.propagated_possible_callers.is_empty() {
+        let _ = write!(
+            out,
+            "\npossible callers (multi-hop, {}):",
+            report.propagated_possible_callers.len()
+        );
+        let _ = write!(
+            out,
+            "\n{}",
+            format_hops_grouped(&report.propagated_possible_callers)
+        );
+    }
+
+    if report.soundness_status == "unknown" || !report.loss_regions.is_empty() {
+        let _ = write!(out, "\nsoundness: {}", report.soundness_status);
+        if !report.loss_regions.is_empty() {
+            let _ = write!(out, " ({})", report.loss_regions.join("; "));
+        }
+    }
+
+    if !report.recommended_observations.is_empty() {
+        let _ = write!(
+            out,
+            "\nnext best check ({}):",
+            report.recommended_observations.len()
+        );
+        for rec in &report.recommended_observations {
+            let rloc = fmt_loc(rec.rel_path.as_deref(), rec.start_line);
+            let _ = write!(
+                out,
+                "\n  {} ({rloc}) [gain={:.3}, net={:.3}] {}",
+                rec.label, rec.expected_information_gain, rec.net_value, rec.reason
+            );
+        }
+    }
+
+    if let Some(ref plan) = report.minimal_test_plan {
+        if plan.total_reachable_tests > 0 || !plan.uncovered_targets.is_empty() {
+            let _ = write!(
+                out,
+                "\nminimal tests ({}/{} reachable, weight {}/{}):",
+                plan.selected_tests.len(),
+                plan.total_reachable_tests,
+                plan.covered_weight,
+                plan.total_weight
+            );
+            for t in &plan.selected_tests {
+                let tloc = fmt_loc(t.rel_path.as_deref(), t.start_line);
+                let _ = write!(
+                    out,
+                    "\n  {} ({tloc}) d{} covers=[{}]",
+                    t.label,
+                    t.min_depth,
+                    t.covers_labels.join(", ")
+                );
+            }
+            if !plan.uncovered_targets.is_empty() {
+                let _ = write!(out, "\n  uncovered: {}", plan.uncovered_targets.join(", "));
+            }
+        }
+    }
+
     if !report.completion_candidates.is_empty() {
         let _ = write!(
             out,
@@ -305,6 +367,163 @@ pub fn format_impact(report: &ImpactReport) -> String {
     out
 }
 
+/// Formats a unified change-set impact report (`diff-impact`).
+#[must_use]
+pub fn format_diff_impact(report: &DiffImpactReport) -> String {
+    let labels: Vec<&str> = report.targets.iter().map(|t| t.label.as_str()).collect();
+    let mut out = format!(
+        "diff-impact [{}] ({} targets: {}) | soundness: {}",
+        report.source,
+        report.targets.len(),
+        labels.join(", "),
+        report.soundness_status
+    );
+    if !report.loss_regions.is_empty() {
+        let _ = write!(out, " ({})", report.loss_regions.join("; "));
+    }
+    let _ = write!(out, "\nprod callers ({}):", report.prod_callers.len());
+    if !report.prod_callers.is_empty() {
+        let _ = write!(out, "\n{}", format_hops_grouped(&report.prod_callers));
+    }
+    if !report.articulation_points.is_empty() || report.bridge_count > 0 {
+        let _ = write!(
+            out,
+            "\nbottlenecks: {} articulation point(s), {} bridge edge(s)",
+            report.articulation_points.len(),
+            report.bridge_count
+        );
+        if !report.articulation_points.is_empty() {
+            let _ = write!(
+                out,
+                "\n{}",
+                format_hops_grouped(&report.articulation_points)
+            );
+        }
+    }
+    let plan = &report.minimal_test_plan;
+    let _ = write!(
+        out,
+        "\nminimal tests ({}/{} reachable, weight {}/{}):",
+        plan.selected_tests.len(),
+        plan.total_reachable_tests,
+        plan.covered_weight,
+        plan.total_weight
+    );
+    for t in &plan.selected_tests {
+        let tloc = fmt_loc(t.rel_path.as_deref(), t.start_line);
+        let _ = write!(
+            out,
+            "\n  {} ({tloc}) d{} covers=[{}]",
+            t.label,
+            t.min_depth,
+            t.covers_labels.join(", ")
+        );
+    }
+    if !plan.uncovered_targets.is_empty() {
+        let _ = write!(out, "\n  uncovered: {}", plan.uncovered_targets.join(", "));
+    }
+    if !report.propagated_possible_callers.is_empty() {
+        let _ = write!(
+            out,
+            "\npossible callers (multi-hop, {}):",
+            report.propagated_possible_callers.len()
+        );
+        let _ = write!(
+            out,
+            "\n{}",
+            format_hops_grouped(&report.propagated_possible_callers)
+        );
+    }
+    if !report.recommended_observations.is_empty() {
+        let _ = write!(
+            out,
+            "\nnext best check ({}):",
+            report.recommended_observations.len()
+        );
+        for rec in &report.recommended_observations {
+            let rloc = fmt_loc(rec.rel_path.as_deref(), rec.start_line);
+            let _ = write!(
+                out,
+                "\n  {} ({rloc}) [gain={:.3}, net={:.3}] {}",
+                rec.label, rec.expected_information_gain, rec.net_value, rec.reason
+            );
+        }
+    }
+    if !report.invariant_violations.is_empty() {
+        let _ = write!(
+            out,
+            "\ninvariant violations ({}):",
+            report.invariant_violations.len()
+        );
+        for v in &report.invariant_violations {
+            let _ = write!(out, "\n  [{}] {}: {}", v.severity, v.rule_id, v.message);
+            if !v.witness_nodes.is_empty() {
+                let dummy = CallPathResult {
+                    reachable: true,
+                    cell_ids: Vec::new(),
+                    nodes: v.witness_nodes.clone(),
+                    incidence_ids: Vec::new(),
+                };
+                let _ = write!(out, " | witness: {}", format_path(&dummy));
+            }
+        }
+    }
+    if !report.spec_correspondences.is_empty() {
+        let _ = write!(
+            out,
+            "\nspec correspondence ({}):",
+            report.spec_correspondences.len()
+        );
+        for c in &report.spec_correspondences {
+            let _ = write!(out, "\n  [{}] {}", c.polarity, c.summary);
+        }
+    }
+    out
+}
+
+/// Formats a bounded two-endpoint min-cut report (`cut`).
+#[must_use]
+pub fn format_cut(report: &CutReport) -> String {
+    let mut out = format!(
+        "cut: {} -> {} | reachable: {} | subgraph: {} cells{} | bridges: {}",
+        report.from.label,
+        report.to.label,
+        report.reachable,
+        report.subgraph_cells,
+        if report.truncated { " (truncated)" } else { "" },
+        report.bridge_count
+    );
+    if !report.min_cut_sets.is_empty() {
+        let _ = write!(out, "\nmin cut sets ({}):", report.min_cut_sets.len());
+        for set in &report.min_cut_sets {
+            let parts: Vec<String> = set
+                .iter()
+                .map(|n| {
+                    format!(
+                        "{} ({})",
+                        n.label,
+                        fmt_loc(n.rel_path.as_deref(), n.start_line)
+                    )
+                })
+                .collect();
+            let _ = write!(out, "\n  [{}]", parts.join(", "));
+        }
+    }
+    if !report.articulation_points.is_empty() {
+        let _ = write!(
+            out,
+            "\narticulation points ({}):",
+            report.articulation_points.len()
+        );
+        let _ = write!(
+            out,
+            "\n{}",
+            format_hops_grouped(&report.articulation_points)
+        );
+    }
+    out
+}
+
 /// Formats a budgeted hierarchical overview ultra-compactly with explicit loss metrics.
 #[must_use]
 pub fn format_overview(report: &OverviewReport, signatures_only: bool) -> String {
@@ -314,8 +533,13 @@ pub fn format_overview(report: &OverviewReport, signatures_only: bool) -> String
         _ => "space".to_owned(),
     };
     let cov_pct = report.loss_metrics.coverage_ratio * 100.0;
+    let level_tag = if report.level.is_empty() {
+        String::new()
+    } else {
+        format!(", level: {}", report.level)
+    };
     let mut out = format!(
-        "overview [{scope}] | {}/{} ({cov_pct:.1}%, {} omitted)",
+        "overview [{scope}{level_tag}] | {}/{} ({cov_pct:.1}%, {} omitted)",
         report.loss_metrics.included, report.loss_metrics.total, report.loss_metrics.omitted_count
     );
     if !report.loss_metrics.information_loss.is_empty() {
@@ -479,6 +703,35 @@ pub fn format_audit(report: &AuditReport) -> String {
         }
         if report.obstructions.len() > 20 {
             let _ = write!(out, "\n  ... (+{} more)", report.obstructions.len() - 20);
+        }
+    }
+    if !report.invariant_violations.is_empty() {
+        let _ = write!(
+            out,
+            "\ninvariant violations ({}):",
+            report.invariant_violations.len()
+        );
+        for v in &report.invariant_violations {
+            let _ = write!(out, "\n  [{}] {}: {}", v.severity, v.rule_id, v.message);
+            if !v.witness_nodes.is_empty() {
+                let dummy = CallPathResult {
+                    reachable: true,
+                    cell_ids: Vec::new(),
+                    nodes: v.witness_nodes.clone(),
+                    incidence_ids: Vec::new(),
+                };
+                let _ = write!(out, " | witness: {}", format_path(&dummy));
+            }
+        }
+    }
+    if !report.spec_correspondences.is_empty() {
+        let _ = write!(
+            out,
+            "\nspec correspondence ({}):",
+            report.spec_correspondences.len()
+        );
+        for c in report.spec_correspondences.iter().take(10) {
+            let _ = write!(out, "\n  [{}] {}", c.polarity, c.summary);
         }
     }
     out

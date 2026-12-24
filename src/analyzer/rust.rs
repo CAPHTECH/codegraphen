@@ -68,7 +68,7 @@ fn visit_items<'a>(
         let item_test = in_test || has_test_attr(child, builder.source);
         match child.kind() {
             "function_item" => {
-                let kind = if scope_prefix.is_some() {
+                let kind = if owner_type.is_some() {
                     SymbolKind::Method
                 } else {
                     SymbolKind::Function
@@ -161,6 +161,13 @@ fn visit_items<'a>(
                     if let Some(body) = child.child_by_field_name("body") {
                         let next_scope = qualify(scope_prefix, &mod_name);
                         visit_items(builder, body, &mod_id, Some(&next_scope), None, mod_is_test);
+                    } else if let Some(path_target) = extract_mod_path_attr(child, builder.source) {
+                        if !mod_name.is_empty() {
+                            let resolved = resolve_mod_path_attr(builder.rel_path, &path_target);
+                            if !resolved.is_empty() {
+                                builder.add_import_alias(mod_name, format!("__path__:{resolved}"));
+                            }
+                        }
                     }
                 }
             }
@@ -386,7 +393,9 @@ fn collect_calls(
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 if child.kind() == "token_tree" {
-                    collect_macro_calls(builder, child, caller_id, owner_type, var_types);
+                    collect_macro_calls(
+                        builder, child, caller_id, owner_type, var_types, local_vars,
+                    );
                 }
             }
             return;
@@ -438,6 +447,20 @@ fn collect_value_ref(
         "scoped_identifier" => {
             let raw = strip_turbofish(&normalize_inline(node_text(expr, builder.source)));
             if !raw.is_empty() {
+                if let Some(tail) = raw.strip_prefix("Self::") {
+                    builder.add_ref(
+                        caller_id,
+                        "references",
+                        SymbolRefTarget {
+                            name: tail.to_owned(),
+                            is_self_call: true,
+                            is_method_call: false,
+                            receiver_type_hint: owner_type.map(str::to_owned),
+                            owner_type: owner_type.map(str::to_owned),
+                        },
+                    );
+                    return;
+                }
                 let receiver_type_hint = raw
                     .rsplit_once("::")
                     .map(|(prefix, _)| prefix.rsplit("::").next().unwrap_or(prefix))
@@ -564,12 +587,15 @@ fn collect_macro_calls(
     caller_id: &str,
     owner_type: Option<&str>,
     var_types: &BTreeMap<String, String>,
+    local_vars: &BTreeSet<String>,
 ) {
     let mut cursor = tree.walk();
     let children: Vec<Node<'_>> = tree.children(&mut cursor).collect();
-    for (idx, child) in children.iter().enumerate() {
+    let mut idx = 0usize;
+    while idx < children.len() {
+        let child = children[idx];
         if child.kind() == "token_tree" {
-            let is_call_parens = node_text(*child, builder.source).starts_with('(');
+            let is_call_parens = node_text(child, builder.source).starts_with('(');
             if is_call_parens && idx >= 1 {
                 let prev = children[idx - 1];
                 let prev_text = normalize_inline(node_text(prev, builder.source));
@@ -639,9 +665,143 @@ fn collect_macro_calls(
                     }
                 }
             }
-            collect_macro_calls(builder, *child, caller_id, owner_type, var_types);
+            collect_macro_calls(builder, child, caller_id, owner_type, var_types, local_vars);
+            idx += 1;
+            continue;
         }
+        // Extract value-position function references inside macro token trees
+        // (e.g. `assert!(items.iter().any(confirms_top))`, `json!({ "k": x.map(origin_site_json) })`).
+        if child.kind() == "identifier" {
+            let prev_tok = (idx >= 1).then(|| node_text(children[idx - 1], builder.source));
+            let next_node = children.get(idx + 1).copied();
+            let next_tok = next_node.map(|n| node_text(n, builder.source));
+            let is_call = next_node.is_some_and(|n| {
+                n.kind() == "token_tree" && node_text(n, builder.source).starts_with('(')
+            });
+            let is_scoped_start = next_tok == Some("::") && prev_tok != Some("::");
+            if is_scoped_start && prev_tok != Some(".") {
+                let mut segs = vec![normalize_inline(node_text(child, builder.source))];
+                let mut end = idx;
+                while end + 2 < children.len()
+                    && node_text(children[end + 1], builder.source) == "::"
+                    && children[end + 2].kind() == "identifier"
+                {
+                    segs.push(normalize_inline(node_text(
+                        children[end + 2],
+                        builder.source,
+                    )));
+                    end += 2;
+                }
+                let after = children.get(end + 1).copied();
+                let after_is_call = after.is_some_and(|n| {
+                    n.kind() == "token_tree" && node_text(n, builder.source).starts_with('(')
+                });
+                let after_tok = after.map(|n| node_text(n, builder.source));
+                if !after_is_call && after_tok != Some("!") && segs.len() >= 2 {
+                    let raw = segs.join("::");
+                    let target = if let Some(tail) = raw.strip_prefix("Self::") {
+                        SymbolRefTarget {
+                            name: tail.to_owned(),
+                            is_self_call: true,
+                            is_method_call: false,
+                            receiver_type_hint: owner_type.map(str::to_owned),
+                            owner_type: owner_type.map(str::to_owned),
+                        }
+                    } else {
+                        let hint = segs
+                            .get(segs.len() - 2)
+                            .filter(|ty| starts_uppercase(ty))
+                            .cloned();
+                        SymbolRefTarget {
+                            name: raw,
+                            is_self_call: false,
+                            is_method_call: false,
+                            receiver_type_hint: hint,
+                            owner_type: owner_type.map(str::to_owned),
+                        }
+                    };
+                    builder.add_ref(caller_id, "references", target);
+                }
+                idx = end + 1;
+                continue;
+            }
+            let ident = normalize_inline(node_text(child, builder.source));
+            if !is_call
+                && prev_tok != Some(".")
+                && prev_tok != Some("::")
+                && !matches!(next_tok, Some("!" | ":" | "::"))
+                && !ident.is_empty()
+                && !starts_uppercase(&ident)
+                && !local_vars.contains(&ident)
+                && !is_rust_ignored_macro_ident(&ident)
+                && !is_rust_keyword(&ident)
+            {
+                builder.add_ref(
+                    caller_id,
+                    "references",
+                    SymbolRefTarget {
+                        name: ident,
+                        is_self_call: false,
+                        is_method_call: false,
+                        receiver_type_hint: None,
+                        owner_type: owner_type.map(str::to_owned),
+                    },
+                );
+            }
+        }
+        idx += 1;
     }
+}
+
+fn is_rust_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "pub"
+            | "fn"
+            | "mut"
+            | "ref"
+            | "in"
+            | "as"
+            | "where"
+            | "impl"
+            | "trait"
+            | "struct"
+            | "enum"
+            | "mod"
+            | "use"
+            | "const"
+            | "static"
+            | "type"
+            | "unsafe"
+            | "async"
+            | "await"
+            | "move"
+            | "dyn"
+            | "crate"
+            | "super"
+            | "self"
+            | "Self"
+            | "break"
+            | "continue"
+            | "extern"
+            | "bool"
+            | "str"
+            | "usize"
+            | "isize"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "f32"
+            | "f64"
+            | "char"
+    )
 }
 
 fn is_rust_ignored_macro_ident(name: &str) -> bool {
@@ -827,18 +987,110 @@ fn extract_pattern_ident(pattern: Node<'_>, source: &str) -> Option<String> {
     is_ident(cleaned).then(|| cleaned.to_owned())
 }
 
+fn extract_mod_path_attr(node: Node<'_>, source: &str) -> Option<String> {
+    let mut prev = node.prev_sibling();
+    while let Some(sib) = prev {
+        match sib.kind() {
+            "attribute_item" => {
+                let text = normalize_inline(node_text(sib, source));
+                if let Some(inner) = text.strip_prefix("#[").and_then(|s| s.strip_suffix(']')) {
+                    let trimmed = inner.trim();
+                    if let Some((key, val)) = trimmed.split_once('=') {
+                        if key.trim() == "path" {
+                            let v = val.trim();
+                            let unquoted = v
+                                .strip_prefix("r#\"")
+                                .and_then(|s| s.strip_suffix("\"#"))
+                                .or_else(|| v.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+                                .unwrap_or("");
+                            if !unquoted.is_empty() {
+                                return Some(unquoted.to_owned());
+                            }
+                        }
+                    }
+                }
+                prev = sib.prev_sibling();
+            }
+            "line_comment" | "block_comment" => prev = sib.prev_sibling(),
+            _ => break,
+        }
+    }
+    None
+}
+
+fn resolve_mod_path_attr(declaring_rel_path: &str, attr_path: &str) -> String {
+    let base_dir = declaring_rel_path
+        .rsplit_once('/')
+        .map(|(dir, _)| dir)
+        .unwrap_or("");
+    let combined = if base_dir.is_empty() {
+        attr_path.to_owned()
+    } else {
+        format!("{base_dir}/{attr_path}")
+    };
+    let mut parts = Vec::new();
+    let normalized = combined.replace('\\', "/");
+    for seg in normalized.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
 fn infer_ctor_type(value: Node<'_>, source: &str) -> Option<String> {
-    if value.kind() != "call_expression" {
-        return None;
+    match value.kind() {
+        "identifier" => {
+            let ty = normalize_inline(node_text(value, source));
+            (starts_uppercase(&ty) && !matches!(ty.as_str(), "None" | "Some" | "Ok" | "Err"))
+                .then_some(ty)
+        }
+        "struct_expression" => {
+            let name_node = value.child_by_field_name("name")?;
+            let ty = clean_simple_type(node_text(name_node, source));
+            starts_uppercase(&ty).then_some(ty)
+        }
+        "call_expression" => {
+            let func = value.child_by_field_name("function")?;
+            match func.kind() {
+                "scoped_identifier" => {
+                    let raw = strip_turbofish(&normalize_inline(node_text(func, source)));
+                    let (prefix, _) = raw.rsplit_once("::")?;
+                    let ty = prefix.rsplit("::").next().unwrap_or(prefix).trim();
+                    starts_uppercase(ty).then(|| ty.to_owned())
+                }
+                "generic_function" => {
+                    let inner = func.child_by_field_name("function")?;
+                    if inner.kind() == "scoped_identifier" {
+                        let raw = strip_turbofish(&normalize_inline(node_text(inner, source)));
+                        let (prefix, _) = raw.rsplit_once("::")?;
+                        let ty = prefix.rsplit("::").next().unwrap_or(prefix).trim();
+                        starts_uppercase(ty).then(|| ty.to_owned())
+                    } else {
+                        None
+                    }
+                }
+                "field_expression" => {
+                    let recv = func.child_by_field_name("value")?;
+                    infer_ctor_type(recv, source)
+                }
+                _ => None,
+            }
+        }
+        "reference_expression" => {
+            let inner = value.child_by_field_name("value")?;
+            infer_ctor_type(inner, source)
+        }
+        "parenthesized_expression" => {
+            let inner = value.named_child(0)?;
+            infer_ctor_type(inner, source)
+        }
+        _ => None,
     }
-    let func = value.child_by_field_name("function")?;
-    if func.kind() != "scoped_identifier" {
-        return None;
-    }
-    let raw = strip_turbofish(&normalize_inline(node_text(func, source)));
-    let (prefix, _) = raw.rsplit_once("::")?;
-    let ty = prefix.rsplit("::").next().unwrap_or(prefix).trim();
-    starts_uppercase(ty).then(|| ty.to_owned())
 }
 
 fn strip_turbofish(raw: &str) -> String {
@@ -923,8 +1175,8 @@ fn extract_callee(
             if method.is_empty() {
                 return None;
             }
-            let receiver = node
-                .child_by_field_name("value")
+            let receiver_node = node.child_by_field_name("value");
+            let receiver = receiver_node
                 .map(|v| normalize_inline(node_text(v, source)))
                 .unwrap_or_default();
             let recv_clean = receiver.trim_start_matches('&').trim();
@@ -937,7 +1189,10 @@ fn extract_callee(
                     owner_type: owner_type.map(str::to_owned),
                 });
             }
-            let hint = var_types.get(recv_clean).cloned();
+            let hint = var_types
+                .get(recv_clean)
+                .cloned()
+                .or_else(|| receiver_node.and_then(|v| infer_ctor_type(v, source)));
             Some(SymbolRefTarget {
                 name: method,
                 is_self_call: false,

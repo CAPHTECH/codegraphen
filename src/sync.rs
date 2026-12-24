@@ -55,11 +55,15 @@ fn acquire_sync_lock(db_path: &Path) -> Result<SyncLockGuard> {
 pub const CODE_SPACE_ID: &str = "space:codegraphen";
 /// Synthetic `SourceRef.uri` assigned to unresolved placeholder symbol cells.
 pub const UNRESOLVED_SOURCE_URI: &str = "codegraphen://unresolved";
+/// Synthetic `SourceRef.uri` assigned to aggregated `Dimension(2)` crate container cells.
+const CRATES_SOURCE_URI: &str = "codegraphen://crates";
+/// Synthetic `SourceRef.uri` assigned to aggregated file/crate `depends_on` edges.
+const DEPENDS_SOURCE_URI: &str = "codegraphen://depends";
 /// Monotonic index/extractor format version persisted in SQLite `hg_meta`.
 /// Bump whenever AST extraction, symbol IDs, edge semantics, context mapping, or
 /// storage schema change so existing `.codegraphen/index.db` files rebuild cleanly
 /// on the next sync.
-pub const EXTRACTOR_VERSION: &str = "6";
+pub const EXTRACTOR_VERSION: &str = "7";
 
 struct DiskFile {
     rel_path: String,
@@ -218,6 +222,23 @@ pub fn sync_repository_with_options(
     let deleted_set: BTreeSet<&str> = deleted.iter().map(String::as_str).collect();
     let replaced_uris: BTreeSet<&str> = parsed_files.iter().map(|f| f.rel_path.as_str()).collect();
     let workspace_crates = discover_workspace_crates(repo_root);
+    let existing_mod_aliases = if needs_full_reindex {
+        Vec::new()
+    } else {
+        db.load_mod_path_aliases()?
+    };
+    let mut new_mod_path_aliases: Vec<(String, String, String)> = Vec::new();
+    for extracted in &parsed_files {
+        for (mod_name, val) in &extracted.import_aliases {
+            if let Some(target_rel) = val.strip_prefix("__path__:") {
+                new_mod_path_aliases.push((
+                    extracted.rel_path.clone(),
+                    mod_name.clone(),
+                    target_rel.to_owned(),
+                ));
+            }
+        }
+    }
     let symbol_index = if needs_full_reindex {
         build_symbol_index(
             &[],
@@ -226,6 +247,7 @@ pub fn sync_repository_with_options(
             &replaced_uris,
             &parsed_files,
             workspace_crates,
+            &existing_mod_aliases,
         )
     } else {
         let rows = db.load_symbol_index_rows(&space_id)?;
@@ -236,6 +258,7 @@ pub fn sync_repository_with_options(
             &replaced_uris,
             &parsed_files,
             workspace_crates,
+            &existing_mod_aliases,
         )
     };
 
@@ -277,8 +300,9 @@ pub fn sync_repository_with_options(
             } else {
                 "context:code"
             };
+            let cell_dim = if sym.kind == SymbolKind::File { 1 } else { 0 };
             new_defined_cells.push(
-                Cell::new(cell_id, space_id.clone(), 0, sym.kind.cell_type())
+                Cell::new(cell_id, space_id.clone(), cell_dim, sym.kind.cell_type())
                     .with_label(sym.qualified_name.clone())
                     .with_context(Id::new(context_name)?)
                     .with_provenance(prov),
@@ -299,10 +323,11 @@ pub fn sync_repository_with_options(
         }
     }
 
-    let doomed_cell_ids: BTreeSet<Id> = existing_changed_cells
+    let mut doomed_cell_ids: BTreeSet<Id> = existing_changed_cells
         .into_iter()
         .filter(|cell| {
             cell.cell_type != "code.unresolved"
+                && cell.cell_type != "code.crate"
                 && (deleted_set.contains(cell_source_uri(cell))
                     || !keep_cell_ids.contains(&cell.id))
         })
@@ -417,10 +442,163 @@ pub fn sync_repository_with_options(
         }
     }
 
+    // Reconcile Dimension(2) crate/group container cells and aggregated file/crate `depends_on` edges.
+    let mut live_files: BTreeSet<String> = existing_files
+        .keys()
+        .filter(|rel| !deleted_set.contains(rel.as_str()))
+        .cloned()
+        .collect();
+    for file in &parsed_files {
+        live_files.insert(file.rel_path.clone());
+    }
+    let mut crate_cells: BTreeMap<Id, Cell> = BTreeMap::new();
+    let mut live_crate_ids: BTreeSet<Id> = BTreeSet::new();
+    for rel_path in &live_files {
+        let group = crate_group_for_file(&symbol_index, rel_path);
+        let crate_id = Id::new(format!("crate:{group}"))?;
+        live_crate_ids.insert(crate_id.clone());
+        crate_cells.entry(crate_id.clone()).or_insert_with(|| {
+            Cell::new(crate_id, space_id.clone(), 2, "code.crate")
+                .with_label(group.clone())
+                .with_context(Id::new("context:code").expect("valid context"))
+                .with_provenance(Provenance::new(
+                    SourceRef::new(SourceKind::Code)
+                        .with_uri(CRATES_SOURCE_URI)
+                        .expect("uri"),
+                    Confidence::ONE,
+                ))
+        });
+    }
+    for file in &parsed_files {
+        let group = crate_group_for_file(&symbol_index, &file.rel_path);
+        let crate_id = Id::new(format!("crate:{group}"))?;
+        let file_id = Id::new(format!("file:{}", file.rel_path))?;
+        let inc_id = Id::new(format!(
+            "inc:{}:contains:{}->{}",
+            file.rel_path, crate_id, file_id
+        ))?;
+        new_incidences.insert(
+            inc_id.clone(),
+            Incidence::new(
+                inc_id,
+                space_id.clone(),
+                crate_id,
+                file_id,
+                "contains".to_owned(),
+                IncidenceOrientation::Directed,
+            )
+            .with_provenance(code_provenance(&file.rel_path, &file.rel_path)?),
+        );
+    }
+    // Drop previously aggregated `depends_on` edges and orphan `crate:*` cells before rebuilding.
+    if !needs_full_reindex {
+        let old_deps = db.space_store().query_incidences_view(
+            &IncidenceQuery::new()
+                .in_space(space_id.clone())
+                .with_source_uri(DEPENDS_SOURCE_URI),
+        )?;
+        for inc in old_deps {
+            drop_inc_ids.insert(inc.id);
+        }
+        let old_crates = db.space_store().query_cells_view(
+            &CellQuery::new()
+                .in_space(space_id.clone())
+                .with_source_uri(CRATES_SOURCE_URI),
+        )?;
+        for crate_cell in old_crates {
+            if !live_crate_ids.contains(&crate_cell.id) {
+                doomed_cell_ids.insert(crate_cell.id);
+            }
+        }
+    }
+    // Aggregate cross-file and cross-crate `depends_on` edges from resolved `calls` incidences.
+    let mut cell_to_file: BTreeMap<String, String> = BTreeMap::new();
+    if !needs_full_reindex {
+        for (cid, rel_path) in db.load_all_symbol_paths()? {
+            if !deleted_set.contains(rel_path.as_str()) {
+                cell_to_file.insert(cid, rel_path);
+            }
+        }
+    }
+    for p in &new_payloads {
+        cell_to_file.insert(p.id.clone(), p.rel_path.clone());
+    }
+    let mut file_deps: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut crate_deps: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut record_call_dep = |from_s: &str, to_s: &str| {
+        if let (Some(f_src), Some(f_dst)) = (cell_to_file.get(from_s), cell_to_file.get(to_s)) {
+            if f_src != f_dst {
+                file_deps.insert((f_src.clone(), f_dst.clone()));
+            }
+            let c_src = crate_group_for_file(&symbol_index, f_src);
+            let c_dst = crate_group_for_file(&symbol_index, f_dst);
+            if c_src != c_dst {
+                crate_deps.insert((c_src, c_dst));
+            }
+        }
+    };
+    if !needs_full_reindex {
+        for (from_s, to_s, _, _) in db.load_typed_edges_by_types(&["calls"])? {
+            if let Some(f_src) = cell_to_file.get(&from_s) {
+                if !replaced_uris.contains(f_src.as_str()) {
+                    record_call_dep(&from_s, &to_s);
+                }
+            }
+        }
+    }
+    for inc in new_incidences.values() {
+        if inc.relation_type == "calls" && !inc.to_cell_id.as_str().starts_with("unresolved:") {
+            record_call_dep(inc.from_cell_id.as_str(), inc.to_cell_id.as_str());
+        }
+    }
+    let dep_prov = Provenance::new(
+        SourceRef::new(SourceKind::Code).with_uri(DEPENDS_SOURCE_URI)?,
+        Confidence::ONE,
+    );
+    for (f_src, f_dst) in file_deps {
+        let from_id = Id::new(format!("file:{f_src}"))?;
+        let to_id = Id::new(format!("file:{f_dst}"))?;
+        let inc_id = Id::new(format!("inc:dep:file:{f_src}->{f_dst}"))?;
+        new_incidences.insert(
+            inc_id.clone(),
+            Incidence::new(
+                inc_id,
+                space_id.clone(),
+                from_id,
+                to_id,
+                "depends_on".to_owned(),
+                IncidenceOrientation::Directed,
+            )
+            .with_provenance(dep_prov.clone()),
+        );
+    }
+    for (c_src, c_dst) in crate_deps {
+        let from_id = Id::new(format!("crate:{c_src}"))?;
+        let to_id = Id::new(format!("crate:{c_dst}"))?;
+        if live_crate_ids.contains(&from_id) && live_crate_ids.contains(&to_id) {
+            let inc_id = Id::new(format!("inc:dep:crate:{c_src}->{c_dst}"))?;
+            new_incidences.insert(
+                inc_id.clone(),
+                Incidence::new(
+                    inc_id,
+                    space_id.clone(),
+                    from_id,
+                    to_id,
+                    "depends_on".to_owned(),
+                    IncidenceOrientation::Directed,
+                )
+                .with_provenance(dep_prov.clone()),
+            );
+        }
+    }
+
     // Build ONE atomic SpacePatch in dependency-safe order.
     let mut patch = SpacePatch::new(space_id.clone()).with_dangling_policy(DanglingPolicy::Reject);
     for inc_id in drop_inc_ids {
         patch = patch.remove_incidence(inc_id);
+    }
+    for cell in crate_cells.into_values() {
+        patch = patch.upsert_cell(cell);
     }
     for cell in new_defined_cells {
         patch = patch.upsert_cell(cell);
@@ -458,6 +636,7 @@ pub fn sync_repository_with_options(
         reset_all: needs_full_reindex,
         extractor_version: EXTRACTOR_VERSION,
         stale_resolution_keys: &stale_resolution_keys,
+        new_mod_path_aliases: &new_mod_path_aliases,
     })?;
 
     let (_, unresolved_cells) = db.count_cells()?;
@@ -792,6 +971,8 @@ struct SymbolIndex {
     manifest_dirs: BTreeSet<String>,
     reachable_prod_crates: BTreeMap<String, BTreeSet<String>>,
     reachable_test_crates: BTreeMap<String, BTreeSet<String>>,
+    path_mod_targets: BTreeMap<(String, String), String>,
+    crate_path_mod_targets: BTreeMap<(String, String), String>,
 }
 
 impl SymbolIndex {
@@ -1012,8 +1193,24 @@ impl SymbolIndex {
                 return ResolveOutcome::Unresolved;
             }
             // If a trait object / generic receiver had no exact type-method match, allow
-            // non-generic methods with multiple local candidates to surface as `possible_calls`
+            // non-generic methods with 1..=5 local candidates to surface as `possible_calls`
             // (never promoting to a confirmed `calls` edge for a mismatched receiver type).
+            let is_type_param = recv_ty.len() == 1
+                && recv_ty
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_uppercase());
+            if is_type_param && caller_lang_family == "rust" {
+                let pool = filter_prod_candidates(&method_pool, caller_rel_path, caller_is_test);
+                let mut ids: Vec<Id> = pool.into_iter().map(|e| e.id.clone()).collect();
+                ids.sort();
+                ids.dedup();
+                return if ids.is_empty() || ids.len() > 5 {
+                    ResolveOutcome::Unresolved
+                } else {
+                    ResolveOutcome::Ambiguous(ids)
+                };
+            }
             let fallback = pick_outcome(&method_pool, caller_rel_path, caller_is_test);
             return match fallback {
                 ResolveOutcome::Ambiguous(ids) => ResolveOutcome::Ambiguous(ids),
@@ -1022,7 +1219,9 @@ impl SymbolIndex {
         }
 
         // 5. Untyped method call (`recv.method(...)` with unknown receiver type).
-        // In Rust, `.f()` can NEVER call a free function (`code.function`).
+        // In Rust, `.f()` can NEVER call a free function (`code.function`), must not
+        // cross from production into test-only methods, and without a known receiver type
+        // is routed to `possible_calls` candidates (never promoted to a confirmed `calls` edge).
         if target.is_method_call {
             if is_generic_method_name(short) {
                 return ResolveOutcome::Unresolved;
@@ -1036,6 +1235,17 @@ impl SymbolIndex {
             } else {
                 all_short
             };
+            if caller_lang_family == "rust" {
+                let pool = filter_prod_candidates(&method_pool, caller_rel_path, caller_is_test);
+                let mut ids: Vec<Id> = pool.into_iter().map(|e| e.id.clone()).collect();
+                ids.sort();
+                ids.dedup();
+                return if ids.is_empty() || ids.len() > 5 {
+                    ResolveOutcome::Unresolved
+                } else {
+                    ResolveOutcome::Ambiguous(ids)
+                };
+            }
             return pick_outcome(&method_pool, caller_rel_path, caller_is_test);
         }
 
@@ -1139,6 +1349,16 @@ impl SymbolIndex {
         }
         if !raw_path.contains("::") {
             return pick_outcome(&callable, caller_rel_path, caller_is_test);
+        }
+
+        // Case 0: Rust `#[path = "..."] mod x;` resolved alias (`__path__:<rel_path>::<rest>`).
+        if let Some(after_tag) = raw_path.strip_prefix("__path__:") {
+            if let Some((target_file, rest)) = after_tag.split_once("::") {
+                let matched = match_in_path_mod_target(&callable, target_file, rest, short);
+                if !matched.is_empty() {
+                    return pick_outcome(&matched, caller_rel_path, caller_is_test);
+                }
+            }
         }
 
         // Case A: `self::...` relative to caller's file/module.
@@ -1295,6 +1515,17 @@ impl SymbolIndex {
         // Case C: `crate::...` scoped strictly to the caller's own workspace crate.
         if let Some(rest) = raw_path.strip_prefix("crate::") {
             let caller_crate_root = self.crate_root_for_file(caller_rel_path).unwrap_or("");
+            if let Some((first_seg, tail)) = rest.split_once("::") {
+                if let Some(target_file) = self
+                    .crate_path_mod_targets
+                    .get(&(caller_crate_root.to_owned(), first_seg.to_owned()))
+                {
+                    let matched = match_in_path_mod_target(&callable, target_file, tail, short);
+                    if !matched.is_empty() {
+                        return pick_outcome(&matched, caller_rel_path, caller_is_test);
+                    }
+                }
+            }
             let crate_cands: Vec<&SymbolEntry> = callable
                 .into_iter()
                 .filter(|e| self.file_in_crate_root(&e.rel_path, caller_crate_root))
@@ -1388,6 +1619,23 @@ impl SymbolIndex {
                 })
                 .collect();
             return pick_outcome(&typed, caller_rel_path, caller_is_test);
+        }
+
+        // First check Rust `#[path = "..."] mod x;` declarations in caller file or crate root.
+        if let Some((first_seg, tail)) = raw_path.split_once("::") {
+            if let Some(target_file) = self
+                .path_mod_targets
+                .get(&(caller_rel_path.to_owned(), first_seg.to_owned()))
+                .or_else(|| {
+                    self.crate_path_mod_targets
+                        .get(&(caller_crate_root.to_owned(), first_seg.to_owned()))
+                })
+            {
+                let matched = match_in_path_mod_target(&allowed_callable, target_file, tail, short);
+                if !matched.is_empty() {
+                    return pick_outcome(&matched, caller_rel_path, caller_is_test);
+                }
+            }
         }
 
         // First match inline module qualified names (e.g. `tests::test_cache_root`, `census::json_kinds`).
@@ -1520,6 +1768,16 @@ fn is_stdlib_concrete_type(ty: &str) -> bool {
             | "Result"
             | "BufReader"
             | "BufWriter"
+            | "Command"
+            | "Mutex"
+            | "RwLock"
+            | "Arc"
+            | "Rc"
+            | "Box"
+            | "Value"
+            | "Regex"
+            | "Client"
+            | "HeaderMap"
     )
 }
 
@@ -2139,6 +2397,16 @@ pub(crate) fn is_generic_method_name(name: &str) -> bool {
             | "recv"
             | "try_recv"
             | "spawn"
+            | "args"
+            | "arg"
+            | "env"
+            | "envs"
+            | "current_dir"
+            | "output"
+            | "status"
+            | "stdin"
+            | "stdout"
+            | "stderr"
     )
 }
 
@@ -2224,6 +2492,7 @@ fn build_symbol_index(
     replaced_uris: &BTreeSet<&str>,
     parsed_files: &[ExtractedFile],
     mut workspace_graph: WorkspaceCrateGraph,
+    existing_mod_aliases: &[(String, String, String)],
 ) -> SymbolIndex {
     let mut known_dirs: BTreeSet<String> = workspace_graph
         .crate_roots
@@ -2256,6 +2525,8 @@ fn build_symbol_index(
         manifest_dirs: BTreeSet::new(),
         reachable_prod_crates: BTreeMap::new(),
         reachable_test_crates: BTreeMap::new(),
+        path_mod_targets: BTreeMap::new(),
+        crate_path_mod_targets: BTreeMap::new(),
     };
     for row in existing_rows {
         if deleted_uris.contains(row.source_uri.as_str())
@@ -2314,7 +2585,106 @@ fn build_symbol_index(
     index.manifest_dirs = workspace_graph.manifest_dirs;
     index.workspace_crates = workspace_graph.crate_roots;
     index.non_empty_crate_roots = non_empty_roots;
+
+    // Populate `#[path = "..."] mod x;` lookup tables from surviving and newly parsed files.
+    let mut register_alias = |decl_file: &str, mod_name: &str, target_rel: &str| {
+        index.path_mod_targets.insert(
+            (decl_file.to_owned(), mod_name.to_owned()),
+            target_rel.to_owned(),
+        );
+        let crate_root = index
+            .crate_root_for_file(decl_file)
+            .unwrap_or("")
+            .to_owned();
+        if is_mod_root_file(decl_file) {
+            index
+                .crate_path_mod_targets
+                .insert((crate_root, mod_name.to_owned()), target_rel.to_owned());
+        }
+    };
+    for (decl, mod_name, target) in existing_mod_aliases {
+        if !deleted_uris.contains(decl.as_str()) && !replaced_uris.contains(decl.as_str()) {
+            register_alias(decl, mod_name, target);
+        }
+    }
+    for file in parsed_files {
+        for (mod_name, val) in &file.import_aliases {
+            if let Some(target_rel) = val.strip_prefix("__path__:") {
+                register_alias(&file.rel_path, mod_name, target_rel);
+            }
+        }
+    }
     index
+}
+
+fn match_in_path_mod_target<'a>(
+    cands: &[&'a SymbolEntry],
+    target_file: &str,
+    rest: &str,
+    short: &str,
+) -> Vec<&'a SymbolEntry> {
+    let target_dir = parent_dir(target_file);
+    let in_target: Vec<&SymbolEntry> = cands
+        .iter()
+        .copied()
+        .filter(|e| e.rel_path == target_file)
+        .collect();
+    if !rest.contains("::") {
+        if !in_target.is_empty() {
+            return in_target;
+        }
+        return if target_dir.is_empty() {
+            Vec::new()
+        } else {
+            cands
+                .iter()
+                .copied()
+                .filter(|e| e.rel_path.starts_with(&format!("{target_dir}/")))
+                .collect()
+        };
+    }
+    let (prefix, _) = rest.rsplit_once("::").unwrap_or((rest, short));
+    let last_seg = prefix.rsplit("::").next().unwrap_or(prefix);
+    if last_seg
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_ascii_uppercase())
+    {
+        return in_target
+            .into_iter()
+            .filter(|e| {
+                e.matches_type_method(last_seg, short)
+                    || e.qualified_name == rest
+                    || e.qualified_name.ends_with(&format!("::{rest}"))
+            })
+            .collect();
+    }
+    let inline = match_inline_qualified_name(&in_target, rest);
+    if !inline.is_empty() {
+        return inline;
+    }
+    if !target_dir.is_empty() {
+        let sub_path = format!("{target_dir}/{}", prefix.replace("::", "/"));
+        let sub_hits = match_module_or_subtree(cands, &sub_path);
+        if !sub_hits.is_empty() {
+            return sub_hits;
+        }
+    }
+    in_target
+}
+
+fn crate_group_for_file(index: &SymbolIndex, rel_path: &str) -> String {
+    if let Some(root) = index.crate_root_for_file(rel_path) {
+        if !root.is_empty() {
+            return root.rsplit('/').next().unwrap_or(root).to_owned();
+        }
+    }
+    let first = rel_path.split('/').next().unwrap_or("root");
+    if rel_path.contains('/') {
+        first.to_owned()
+    } else {
+        "root".to_owned()
+    }
 }
 
 fn resolve_relation(
@@ -2514,6 +2884,9 @@ fn maybe_rebind_incidence<S: SpaceReader + ?Sized>(
     index: &SymbolIndex,
     needed_stubs: &mut BTreeMap<Id, Cell>,
 ) -> Result<Option<Incidence>> {
+    if matches!(inc.relation_type.as_str(), "depends_on" | "contains") {
+        return Ok(None);
+    }
     let target_cell = store.get_cell(&inc.to_cell_id)?;
     let target_is_doomed = doomed_cells.contains(&inc.to_cell_id);
     let target_is_stub = target_cell

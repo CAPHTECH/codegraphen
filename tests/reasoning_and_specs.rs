@@ -385,7 +385,7 @@ fn mcp_serves_impact_verify_and_audit_tools() {
     );
     assert_eq!(ov["result"]["isError"], false);
     let ov_text = ov["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(ov_text.contains("overview [seed: sink, d<=2] | 2/3"));
+    assert!(ov_text.contains("overview [seed: sink, d<=2, level: symbols] | 2/3"));
     assert!(ov_text.contains("1 omitted"));
     assert!(ov_text.contains("pub fn sink()"));
 
@@ -546,7 +546,7 @@ pub fn isolated() {}
     );
 
     let text = codegraphen::format::format_overview(&seeded, true);
-    assert!(text.contains("overview [seed: hub, d<=2] | 3/7"));
+    assert!(text.contains("overview [seed: hub, d<=2, level: symbols] | 3/7"));
     assert!(text.contains("4 omitted"));
     assert!(text.contains("loss:"));
     assert!(text.contains("pub fn hub()"));
@@ -1151,11 +1151,13 @@ fn impact_summary_prioritizes_production_callers_over_tests() {
         "expected prod_entry_0 visible upfront:\n{formatted}"
     );
 
-    // Explicit --summary mode: production callers must appear in boundary_summary before tests.
+    // Explicit --summary mode: production callers fitting in the default cap stay upfront,
+    // and boundary_summary puts production callers ahead of tests.
     let summary = q
         .impact_with_options("parse_kernel_source", 2, Some(30), true)
         .expect("impact summary");
-    assert!(summary.definite_prod_callers.is_empty());
+    assert_eq!(summary.definite_prod_callers.len(), 5);
+    assert!(summary.definite_test_callers.is_empty());
     assert!(
         summary
             .boundary_summary
@@ -1345,6 +1347,250 @@ pub fn shadows_local(target: i32) -> i32 {
         !ref_labels.contains(&"shadows_local"),
         "local parameter shadowing `target` must NOT be recorded as a reference: {ref_labels:?}"
     );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn untyped_method_calls_route_to_candidates_and_avoid_command_args_false_binding() {
+    let dir = temp_dir("untyped_method_candidates");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        "src/lib.rs",
+        r#"
+use std::process::Command;
+
+pub fn invoke_cli() {
+    let _ = Command::new("echo").args(["hi"]);
+}
+
+pub struct Widget;
+impl Widget {
+    pub fn frobnicate(&self) {}
+}
+
+pub fn call_untyped<T>(x: T) {
+    x.frobnicate();
+}
+
+#[cfg(test)]
+mod tests {
+    pub struct Scratch;
+    impl Scratch {
+        pub fn args(&self) {}
+    }
+    #[test]
+    fn scratch_ok() {
+        let s = Scratch;
+        s.args();
+    }
+}
+"#,
+    );
+
+    sync_repository(&repo, &db, &registry).expect("sync");
+    let q = CodeGraphQuery::open(&db).expect("query");
+
+    // Production `Command::new("echo").args(...)` must NEVER bind to test-only `Scratch::args`.
+    let args_imp = q.impact("Scratch::args", 2).expect("impact Scratch::args");
+    assert!(
+        !args_imp
+            .definite_prod_callers
+            .iter()
+            .any(|n| n.label == "invoke_cli"),
+        "Command::args falsely bound to Scratch::args: {:?}",
+        args_imp.definite_prod_callers
+    );
+
+    // Unknown-receiver `x.frobnicate()` must NOT be promoted to definite `calls`;
+    // it must surface as a non-definite candidate (`possible_calls`).
+    let frob_imp = q
+        .impact("Widget::frobnicate", 2)
+        .expect("impact Widget::frobnicate");
+    assert!(
+        !frob_imp
+            .definite_prod_callers
+            .iter()
+            .any(|n| n.label == "call_untyped"),
+        "untyped receiver call should not be definite: {:?}",
+        frob_imp.definite_prod_callers
+    );
+    assert!(
+        frob_imp
+            .candidate_callers
+            .iter()
+            .any(|c| c.label == "call_untyped" && c.relation_type == "possible_calls"),
+        "expected untyped receiver call as possible_calls candidate: {:?}",
+        frob_imp.candidate_callers
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn resolves_rust_mod_path_attr_modules() {
+    let dir = temp_dir("mod_path_attr");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        "src/lib.rs",
+        r#"
+#[path = "alt/product_impl.rs"]
+mod product;
+
+#[path = "alt/cases_impl.rs"]
+mod cases;
+
+pub fn entry() {
+    product::product_source();
+    cases::rejected_domain();
+}
+"#,
+    );
+    write(
+        &repo,
+        "src/alt/product_impl.rs",
+        "pub fn product_source() {}\n",
+    );
+    write(
+        &repo,
+        "src/alt/cases_impl.rs",
+        "pub fn rejected_domain() {}\n",
+    );
+
+    sync_repository(&repo, &db, &registry).expect("sync");
+    let q = CodeGraphQuery::open(&db).expect("query");
+
+    let p_imp = q
+        .impact("product_source", 2)
+        .expect("impact product_source");
+    assert!(
+        p_imp
+            .definite_prod_callers
+            .iter()
+            .any(|n| n.label == "entry"),
+        "missing #[path] mod caller for product::product_source: {:?}",
+        p_imp.definite_prod_callers
+    );
+    let c_imp = q
+        .impact("rejected_domain", 2)
+        .expect("impact rejected_domain");
+    assert!(
+        c_imp
+            .definite_prod_callers
+            .iter()
+            .any(|n| n.label == "entry"),
+        "missing #[path] mod caller for cases::rejected_domain: {:?}",
+        c_imp.definite_prod_callers
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn summary_mode_shows_prod_callers_upfront_and_prod_first_boundary() {
+    let dir = temp_dir("summary_prod_upfront");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        "Cargo.toml",
+        "[package]\nname = \"hub-demo\"\nversion = \"0.1.0\"\n",
+    );
+    let mut lib = String::from("pub fn core_fn() {}\n");
+    for i in 0..4 {
+        lib.push_str(&format!("pub fn prod_{i}() {{ core_fn(); }}\n"));
+    }
+    write(&repo, "src/lib.rs", &lib);
+    let mut tests_rs = String::from("use hub_demo::core_fn;\n");
+    for i in 0..35 {
+        tests_rs.push_str(&format!("#[test]\nfn t_{i}() {{ core_fn(); }}\n"));
+    }
+    write(&repo, "tests/fanin.rs", &tests_rs);
+
+    sync_repository(&repo, &db, &registry).expect("sync");
+    let q = CodeGraphQuery::open(&db).expect("query");
+    let rep = q
+        .impact_with_options("core_fn", 2, Some(30), true)
+        .expect("summary");
+    let formatted = codegraphen::format::format_impact(&rep);
+    assert!(
+        formatted.contains("prod callers (4):"),
+        "expected prod callers upfront in --summary:\n{formatted}"
+    );
+    assert!(
+        rep.boundary_summary
+            .first()
+            .is_some_and(|n| n.label.starts_with("prod_")),
+        "expected prod caller first in boundary_summary: {:?}",
+        rep.boundary_summary
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn captures_fn_values_in_map_and_then_any_including_macros_and_inline_mods() {
+    let dir = temp_dir("fn_values_map_and_macros");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        "src/lib.rs",
+        r#"
+mod helpers {
+    pub fn origin_site_json(x: i32) -> i32 { x }
+    pub fn origin_display_name(x: i32) -> Option<i32> { Some(x) }
+    pub fn confirms_top(x: &i32) -> bool { *x > 0 }
+}
+
+pub fn use_iter(v: Option<i32>, items: &[i32]) -> bool {
+    let _ = v.map(helpers::origin_site_json);
+    let _ = v.and_then(helpers::origin_display_name);
+    items.iter().any(helpers::confirms_top)
+}
+
+#[test]
+fn use_in_macro() {
+    let items = [1, 2];
+    let v = Some(1);
+    assert!(items.iter().any(helpers::confirms_top));
+    assert_eq!(v.map(helpers::origin_site_json), Some(1));
+    assert_eq!(v.and_then(helpers::origin_display_name), Some(1));
+}
+"#,
+    );
+
+    sync_repository(&repo, &db, &registry).expect("sync");
+    let q = CodeGraphQuery::open(&db).expect("query");
+    for sym in ["origin_site_json", "origin_display_name", "confirms_top"] {
+        let imp = q.impact(sym, 1).expect("impact");
+        let refs: Vec<&str> = imp
+            .candidate_callers
+            .iter()
+            .filter(|c| c.relation_type == "references")
+            .map(|c| c.label.as_str())
+            .collect();
+        assert!(
+            refs.contains(&"use_iter"),
+            "missing normal iter value ref to {sym}: {refs:?}"
+        );
+        assert!(
+            refs.contains(&"use_in_macro"),
+            "missing macro value ref to {sym}: {refs:?}"
+        );
+    }
 
     let _ = fs::remove_dir_all(dir);
 }

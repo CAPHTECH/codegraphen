@@ -88,6 +88,8 @@ pub struct SyncCommit<'a> {
     pub extractor_version: &'a str,
     /// Accepted resolution keys whose source or target cell no longer exists and must be pruned.
     pub stale_resolution_keys: &'a [String],
+    /// Rust `#[path = "..."] mod x;` aliases extracted from `replace_payload_files`.
+    pub new_mod_path_aliases: &'a [(String, String, String)],
 }
 
 /// SQL expression computing a cell's primary HigherGraphen context ID.
@@ -121,6 +123,12 @@ CREATE TABLE IF NOT EXISTS symbol_payloads (
     signature TEXT NOT NULL,
     snippet TEXT NOT NULL,
     is_test INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS mod_path_aliases (
+    declaring_file TEXT NOT NULL,
+    mod_name TEXT NOT NULL,
+    target_rel_path TEXT NOT NULL,
+    PRIMARY KEY (declaring_file, mod_name)
 );
 CREATE INDEX IF NOT EXISTS idx_symbol_payloads_rel_path ON symbol_payloads(rel_path);
 ";
@@ -582,6 +590,203 @@ impl CodeGraphDb {
         Ok(nodes)
     }
 
+    /// Loads all persisted Rust `#[path = "..."] mod x;` aliases.
+    pub fn load_mod_path_aliases(&self) -> Result<Vec<(String, String, String)>> {
+        let mut stmt = self.store.connection().prepare(
+            "SELECT declaring_file, mod_name, target_rel_path FROM mod_path_aliases ORDER BY declaring_file, mod_name",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Loads symbol cell IDs in `rel_path` whose line spans overlap any range in `ranges`.
+    /// Falls back to top-level callable/symbol IDs in the file when a hunk hits no specific span.
+    pub fn load_symbols_in_line_ranges(
+        &self,
+        rel_path: &str,
+        ranges: &[(usize, usize)],
+    ) -> Result<Vec<String>> {
+        let mut stmt = self.store.connection().prepare(
+            "SELECT cell_id, kind, start_line, end_line
+             FROM symbol_payloads
+             WHERE rel_path = ?1 AND kind != 'file'
+             ORDER BY start_line, end_line, cell_id",
+        )?;
+        let rows = stmt.query_map(params![rel_path], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?.max(0) as usize,
+                row.get::<_, i64>(3)?.max(0) as usize,
+            ))
+        })?;
+        let mut matched = Vec::new();
+        let mut callables = Vec::new();
+        for row in rows {
+            let (cid, kind, start, end) = row?;
+            let is_callable = matches!(kind.as_str(), "function" | "method");
+            if is_callable {
+                callables.push(cid.clone());
+            }
+            if is_callable
+                && (ranges.is_empty()
+                    || ranges
+                        .iter()
+                        .any(|&(r_start, r_end)| start <= r_end && end >= r_start))
+            {
+                matched.push(cid);
+            }
+        }
+        if matched.is_empty() {
+            Ok(callables)
+        } else {
+            Ok(matched)
+        }
+    }
+
+    /// Returns the line count `(end_line - start_line + 1)` for a symbol cell (defaults to 20).
+    pub fn load_symbol_span(&self, cell_id: &str) -> Result<usize> {
+        let span: Option<(i64, i64)> = self
+            .store
+            .connection()
+            .query_row(
+                "SELECT start_line, end_line FROM symbol_payloads WHERE cell_id = ?1",
+                params![cell_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(span.map(|(s, e)| (e - s + 1).max(1) as usize).unwrap_or(20))
+    }
+
+    /// Resolves an invariant selector (`context:*`, `crate:<name>`, path prefix, cell ID, or symbol).
+    pub fn resolve_selector_cells(&self, selector: &str) -> Result<Vec<String>> {
+        let trimmed = selector.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(ctx) = trimmed.strip_prefix("context:") {
+            let full_ctx = format!("context:{ctx}");
+            let mut stmt = self.store.connection().prepare(
+                "SELECT DISTINCT c.cell_id FROM hg_cells c
+                 JOIN hg_cell_contexts cc ON cc.cell_id = c.cell_id
+                 WHERE c.space_id = 'space:codegraphen'
+                   AND cc.context_id = ?1
+                   AND c.cell_type IN ('code.function', 'code.method')
+                 ORDER BY c.cell_id",
+            )?;
+            let rows = stmt.query_map(params![full_ctx], |r| r.get::<_, String>(0))?;
+            return rows
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(Into::into);
+        }
+        if self.load_cell_info(trimmed)?.is_some() {
+            return Ok(vec![trimmed.to_owned()]);
+        }
+        if trimmed.contains('/')
+            || trimmed.ends_with(".rs")
+            || trimmed.ends_with(".ts")
+            || trimmed.ends_with(".py")
+        {
+            let prefix = format!("{trimmed}%");
+            let mut stmt = self.store.connection().prepare(
+                "SELECT cell_id FROM symbol_payloads
+                 WHERE rel_path LIKE ?1 AND kind IN ('function', 'method')
+                 ORDER BY cell_id",
+            )?;
+            let rows = stmt.query_map(params![prefix], |r| r.get::<_, String>(0))?;
+            let found = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            if !found.is_empty() {
+                return Ok(found);
+            }
+        }
+        if let Some(crate_name) = trimmed.strip_prefix("crate:") {
+            let crate_id = format!("crate:{crate_name}");
+            let mut stmt = self.store.connection().prepare(
+                "SELECT DISTINCT p.cell_id
+                 FROM hg_incidences i_cf
+                 JOIN hg_incidences i_fs ON i_fs.from_cell_id = i_cf.to_cell_id
+                 JOIN symbol_payloads p ON p.cell_id = i_fs.to_cell_id
+                 WHERE i_cf.space_id = 'space:codegraphen'
+                   AND i_cf.from_cell_id = ?1
+                   AND i_cf.relation_type = 'contains'
+                   AND i_fs.relation_type = 'contains'
+                   AND p.kind IN ('function', 'method')
+                 ORDER BY p.cell_id",
+            )?;
+            let rows = stmt.query_map(params![crate_id], |r| r.get::<_, String>(0))?;
+            return rows
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(Into::into);
+        }
+        if let Ok(resolved) = self.resolve_target_cell(trimmed) {
+            return Ok(vec![resolved]);
+        }
+        let like_prefix = format!("{trimmed}%");
+        let mut stmt = self.store.connection().prepare(
+            "SELECT cell_id FROM symbol_payloads
+             WHERE (qualified_name = ?1 OR name = ?1 OR rel_path LIKE ?2)
+               AND kind IN ('function', 'method')
+             ORDER BY cell_id",
+        )?;
+        let rows = stmt.query_map(params![trimmed, like_prefix], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// Loads `(from_cell_id, to_cell_id, relation_type, confidence)` for graph-level edges
+    /// used by abstract interpretation, VOI, and hierarchical `depends_on` aggregation.
+    pub fn load_typed_edges_by_types(
+        &self,
+        relation_types: &[&str],
+    ) -> Result<Vec<(String, String, String, f64)>> {
+        if relation_types.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = relation_types
+            .iter()
+            .enumerate()
+            .map(|(i, _)| format!("?{}", i + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT from_cell_id, to_cell_id, relation_type, COALESCE(confidence, 1.0)
+             FROM hg_incidences
+             WHERE space_id = 'space:codegraphen' AND relation_type IN ({placeholders})
+             ORDER BY from_cell_id, to_cell_id, relation_type"
+        );
+        let mut stmt = self.store.connection().prepare(&sql)?;
+        let params_vec: Vec<&dyn rusqlite::ToSql> = relation_types
+            .iter()
+            .map(|s| s as &dyn rusqlite::ToSql)
+            .collect();
+        let rows = stmt.query_map(params_vec.as_slice(), |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Loads all indexed `(cell_id, rel_path)` pairs for live symbol cells.
+    pub fn load_all_symbol_paths(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self
+            .store
+            .connection()
+            .prepare("SELECT cell_id, rel_path FROM symbol_payloads ORDER BY cell_id")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     /// Returns `(defined_cells, unresolved_cells)` counts from `hg_cells`.
     pub fn count_cells(&self) -> Result<(usize, usize)> {
         let unresolved: i64 = self.store.connection().query_row(
@@ -590,7 +795,7 @@ impl CodeGraphDb {
             |row| row.get(0),
         )?;
         let defined: i64 = self.store.connection().query_row(
-            "SELECT COUNT(*) FROM hg_cells c WHERE c.space_id = 'space:codegraphen' AND NOT (COALESCE(c.source_uri, '') = 'codegraphen://unresolved' OR c.cell_type = 'code.unresolved')",
+            "SELECT COUNT(*) FROM hg_cells c WHERE c.space_id = 'space:codegraphen' AND c.cell_type != 'code.crate' AND NOT (COALESCE(c.source_uri, '') = 'codegraphen://unresolved' OR c.cell_type = 'code.unresolved')",
             [],
             |row| row.get(0),
         )?;
@@ -663,11 +868,17 @@ impl CodeGraphDb {
              WHERE c.space_id = 'space:codegraphen'
                AND (?1 = 1 OR NOT {IS_UNRESOLVED_EXPR})
                AND (?3 IS NULL OR EXISTS (SELECT 1 FROM hg_cell_contexts cc WHERE cc.cell_id = c.cell_id AND cc.context_id = ?3))
+               AND (c.cell_type NOT IN ('code.crate') OR LOWER(?2) LIKE 'crate:%' OR LOWER(COALESCE(?4, '')) = 'crate')
                AND (LOWER(c.cell_id) LIKE ?2 OR LOWER(COALESCE(c.label, c.cell_id)) LIKE ?2 OR LOWER(COALESCE(p.kind, c.cell_type)) LIKE ?2)"
         );
         let mut stmt = self.store.connection().prepare(&sql)?;
         let rows = stmt.query_map(
-            params![i64::from(include_unresolved), like_arg, ctx_normalized],
+            params![
+                i64::from(include_unresolved),
+                like_arg,
+                ctx_normalized,
+                kind_filter
+            ],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -764,6 +975,7 @@ impl CodeGraphDb {
              LEFT JOIN symbol_payloads p ON p.cell_id = c.cell_id
              WHERE c.space_id = 'space:codegraphen'
                AND NOT {IS_UNRESOLVED_EXPR}
+               AND c.cell_type NOT IN ('code.file', 'code.crate', 'spec.file')
                AND (COALESCE(c.label, c.cell_id) = ?1 OR p.name = ?1 OR COALESCE(c.label, c.cell_id) LIKE ?2)
              ORDER BY COALESCE(c.label, c.cell_id), c.cell_id"
         );
@@ -994,6 +1206,7 @@ impl CodeGraphDb {
                     .execute_batch(
                         "DELETE FROM symbol_payloads;
                          DELETE FROM indexed_files;
+                         DELETE FROM mod_path_aliases;
                          DROP TABLE IF EXISTS graph_incidences;
                          DROP TABLE IF EXISTS graph_cells;
                          DROP TABLE IF EXISTS meta;",
@@ -1027,6 +1240,7 @@ impl CodeGraphDb {
                 commit.replace_payload_files,
                 commit.upserted_files,
                 commit.new_payloads,
+                commit.new_mod_path_aliases,
             )
             .map_err(|err| {
                 higher_graphen_core::CoreError::storage_failure("sidecar_updates", err.to_string())
@@ -1549,7 +1763,9 @@ impl CodeGraphDb {
             "SELECT c.cell_id, c.cell_type, {CONTEXT_ID_EXPR}, {IS_UNRESOLVED_EXPR}, {IS_TEST_EXPR}
              FROM hg_cells c
              LEFT JOIN symbol_payloads p ON p.cell_id = c.cell_id
-             WHERE c.space_id = 'space:codegraphen' AND NOT {IS_UNRESOLVED_EXPR}
+             WHERE c.space_id = 'space:codegraphen'
+               AND NOT {IS_UNRESOLVED_EXPR}
+               AND c.cell_type NOT IN ('code.file', 'code.crate', 'spec.file')
              ORDER BY c.cell_id"
         );
         let mut cell_stmt = self.store.connection().prepare(&cell_sql)?;
@@ -1673,6 +1889,7 @@ fn apply_sidecar_updates(
     replace_payload_files: &[String],
     upserted_files: &[IndexedFileRecord],
     new_payloads: &[SymbolPayload],
+    new_mod_path_aliases: &[(String, String, String)],
 ) -> rusqlite::Result<()> {
     for rel_path in deleted_files {
         conn.execute(
@@ -1683,10 +1900,18 @@ fn apply_sidecar_updates(
             "DELETE FROM indexed_files WHERE rel_path = ?1",
             params![rel_path],
         )?;
+        conn.execute(
+            "DELETE FROM mod_path_aliases WHERE declaring_file = ?1",
+            params![rel_path],
+        )?;
     }
     for rel_path in replace_payload_files {
         conn.execute(
             "DELETE FROM symbol_payloads WHERE rel_path = ?1",
+            params![rel_path],
+        )?;
+        conn.execute(
+            "DELETE FROM mod_path_aliases WHERE declaring_file = ?1",
             params![rel_path],
         )?;
     }
@@ -1720,6 +1945,15 @@ fn apply_sidecar_updates(
                 p.snippet,
                 i64::from(p.is_test),
             ])?;
+        }
+    }
+    {
+        let mut insert_alias = conn.prepare_cached(
+            "INSERT OR REPLACE INTO mod_path_aliases (declaring_file, mod_name, target_rel_path)
+             VALUES (?1, ?2, ?3)",
+        )?;
+        for (declaring_file, mod_name, target_rel_path) in new_mod_path_aliases {
+            insert_alias.execute(params![declaring_file, mod_name, target_rel_path])?;
         }
     }
     Ok(())
@@ -1796,12 +2030,12 @@ fn to_storage_err(err: CodeGraphenError) -> higher_graphen_core::CoreError {
 fn sidecar_schema_ready(conn: &rusqlite::Connection) -> Result<bool> {
     let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master
-         WHERE (type = 'table' AND name IN ('indexed_files', 'symbol_payloads'))
+         WHERE (type = 'table' AND name IN ('indexed_files', 'symbol_payloads', 'mod_path_aliases'))
             OR (type = 'index' AND name = 'idx_symbol_payloads_rel_path')",
         [],
         |row| row.get(0),
     )?;
-    if count < 3 {
+    if count < 4 {
         return Ok(false);
     }
     let mut stmt = conn.prepare("PRAGMA table_info(symbol_payloads)")?;
