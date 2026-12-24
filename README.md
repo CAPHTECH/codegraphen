@@ -54,14 +54,31 @@ files in full:
 | Reachability verification (`verify --from ... --target ...`) | ~35,255 tok (`rg` + 7 files) | ~88 tok | **99.8%** (400.6x) |
 | **Combined (4 core tasks: outline + brief + impact + path)** | **~72,981 tok** | **~1,343 tok** (`~1,128` w/ `--signatures`) | **98.2%** (54.3x) / **98.5%** (64.7x) |
 
-Outputs stay compact without sacrificing recall because `codegraphen` returns
-exact symbol snippets (or signatures only via `--signatures`), elides repeated
-same-file paths, groups multi-hop callers by file, summarizes high-fanin hub
-symbols via HigherGraphen's local dominator analytics (`analyze_subgraph_in`),
-caps broad architectural surveys with explicit information-loss accounting
-(`project_budgeted_in`), and bundles production callers, test callers (including
-macro calls), linked specs, and HigherGraphen obstructions into a single
-`impact` response instead of dumping full files.
+### Why it saves tokens (and what HigherGraphen adds)
+
+1. **Base graph layer (`90–98%`)**: Returning exact symbol snippets (or
+   signatures via `--signatures`), `file:line` locations, and file-grouped call
+   relations instead of full file bodies provides the foundational savings
+   shared by pre-indexed call-graph stores.
+2. **HigherGraphen layer (`98% → 99.9%` & stopping repeated fallback `rg` loops)**:
+   - **Hub compression (`analyze_subgraph_in`)**: Extracts local dominators and
+     cut-boundary callers directly on SQLite without loading the full space —
+     compressing high-fanin hubs like `Id::new` (`558` callers) by an additional
+     **95.5%** beyond raw `impact` (`~6,988 → ~313 tok`).
+   - **Budgeted projection with explicit `loss_metrics` (`project_budgeted_in`)**:
+     Selects the highest-priority hub and boundary symbols within an explicit
+     item budget while reporting coverage ratio and omitted count, preventing
+     agents from running extra `rg` scans out of uncertainty.
+   - **Explicit ambiguity + direct verification + persistent memory (`Obstruction`, `ModelChecker`, `hg_accepted_resolutions`)**:
+     Surfaces unresolved and ambiguous edges instead of silently hiding gaps,
+     answers reachability and ordering invariants directly (`~88 tok`), and
+     persists confirmed edge resolutions across syncs, turns, and subagents so
+     the same verification work is never repeated.
+3. **Benchmark scope (honest caveat)**: The baseline measures exploration,
+   architectural scoping, change-impact analysis, and subagent onboarding (`rg`
+   plus reading candidate files). Editing code still requires reading the target
+   files directly — the win is keeping the discovery phase from blowing up the
+   context window.
 
 ### Indexing, Storage & Sync Latency
 
