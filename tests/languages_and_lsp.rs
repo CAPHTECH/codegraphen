@@ -398,6 +398,10 @@ while True:
     log.flush()
     if m == "initialize":
         send_msg({{"jsonrpc":"2.0","id":msg["id"],"result":{{"capabilities":{{"definitionProvider":True}}}}}})
+    elif m == "initialized":
+        send_msg({{"jsonrpc":"2.0","method":"$/progress","params":{{"token":"idx","value":{{"kind":"begin","title":"Indexing"}}}}}})
+        send_msg({{"jsonrpc":"2.0","method":"$/progress","params":{{"token":"idx","value":{{"kind":"end"}}}}}})
+        send_msg({{"jsonrpc":"2.0","method":"experimental/serverStatus","params":{{"quiescent":True}}}})
     elif m == "textDocument/definition":
         # Emit a server-to-client request first to confirm deadlock-free handling.
         send_msg({{"jsonrpc":"2.0","id":999,"method":"workspace/configuration","params":{{"items":[]}}}})

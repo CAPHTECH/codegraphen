@@ -1,5 +1,29 @@
 # Release Notes
 
+## v0.11.1
+
+Real-world `rust-analyzer 1.99.1` fix & precision hardening for hybrid LSP
+disambiguation (`src/lsp.rs`):
+
+1. **LSP warmup progress tracking (`wait_for_warmup`)**:
+   - Declares `window.workDoneProgress` and
+     `experimental.serverStatusNotification` capabilities plus
+     `initializationOptions.checkOnSave = false` (skipping unnecessary
+     `flycheck` cargo checks).
+   - Tracks `$/progress` (`begin`/`end`) and `experimental/serverStatus`
+     (`quiescent: true`) before issuing `textDocument/definition`, eliminating
+     the cold-start race where `rust-analyzer` returned empty `[]` in `0.02 s`.
+2. **Strict definition line guard**:
+   - Filters `load_symbols_in_line_ranges` candidates to symbols strictly
+     spanning `def_line1` (`start_line <= def_line1 <= end_line`) so out-of-range
+     LSP locations never trigger a false-positive fallback match.
+3. **Live `rust-analyzer 1.99.1` benchmark results**:
+   - **`codegraphen`** (`--limit 150`): **`5.21 s`** — promoted **`109` edges**,
+     cleared **`110 / 128` `possible_calls` (-85.9%)**, **`accepted = 0`**.
+   - **`higher-graphen`** (`--limit 1500`): **`6.52 s`** — promoted **`712`
+     edges**, cleared **`695 / 1,401` `possible_calls` (-49.6%)**,
+     **`accepted = 0`** (~5 s one-time Cargo warmup + ~1.5 s for all queries).
+
 ## v0.11.0
 
 Expands native language coverage from 9 to **13 languages** and adds

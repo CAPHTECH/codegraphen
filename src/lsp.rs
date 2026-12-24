@@ -16,7 +16,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const DEFAULT_TIMEOUT_MS: u64 = 10_000;
+const DEFAULT_TIMEOUT_MS: u64 = 15_000;
+const WARMUP_MAX_SECS: u64 = 30;
 const LSP_CONFIDENCE: f64 = 0.98;
 
 struct LspClient {
@@ -44,18 +45,11 @@ impl LspClient {
             .map_err(|err| {
                 CodeGraphenError::InvalidInput(format!("failed to spawn LSP `{program}`: {err}"))
             })?;
-        let Some(stdin) = child.stdin.take() else {
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill();
             let _ = child.wait();
             return Err(CodeGraphenError::InvalidInput(
-                "failed to open LSP stdin".to_owned(),
-            ));
-        };
-        let Some(stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(CodeGraphenError::InvalidInput(
-                "failed to open LSP stdout".to_owned(),
+                "failed to open LSP stdio".to_owned(),
             ));
         };
 
@@ -83,22 +77,13 @@ impl LspClient {
     }
 
     fn notify(&mut self, method: &str, params: Value) -> Result<()> {
-        self.send_raw(&json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        }))
+        self.send_raw(&json!({ "jsonrpc": "2.0", "method": method, "params": params }))
     }
 
     fn request(&mut self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
-        self.send_raw(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        }))?;
+        self.send_raw(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
         let deadline = std::time::Instant::now() + self.timeout;
         loop {
             let now = std::time::Instant::now();
@@ -117,13 +102,9 @@ impl LspClient {
             let msg_id = msg.get("id");
             let has_method = msg.get("method").is_some();
             if has_method && msg_id.is_some() {
-                // Reply with null result to server-to-client requests so servers never deadlock.
-                let reply_id = msg_id.cloned().unwrap_or(Value::Null);
-                let _ = self.send_raw(&json!({
-                    "jsonrpc": "2.0",
-                    "id": reply_id,
-                    "result": Value::Null,
-                }));
+                let rid = msg_id.cloned().unwrap_or(Value::Null);
+                let _ =
+                    self.send_raw(&json!({ "jsonrpc": "2.0", "id": rid, "result": Value::Null }));
                 continue;
             }
             if has_method {
@@ -148,50 +129,87 @@ impl LspClient {
             json!({
                 "processId": std::process::id(),
                 "rootUri": root_uri,
+                "initializationOptions": { "checkOnSave": false },
                 "capabilities": {
-                    "textDocument": {
-                        "definition": { "linkSupport": true }
-                    }
+                    "window": { "workDoneProgress": true },
+                    "experimental": { "serverStatusNotification": true },
+                    "textDocument": { "definition": { "linkSupport": true } }
                 }
             }),
         )?;
-        self.notify("initialized", json!({}))?;
-        Ok(())
+        self.notify("initialized", json!({}))
+    }
+
+    fn wait_for_warmup(&mut self, max_wait: Duration) {
+        let deadline = std::time::Instant::now() + max_wait;
+        let mut active: BTreeSet<String> = BTreeSet::new();
+        let mut saw_progress = false;
+        while let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) {
+            let poll_ms = if !saw_progress {
+                150
+            } else if !active.is_empty() {
+                2_000
+            } else {
+                400
+            };
+            let Ok(msg) = self
+                .rx
+                .recv_timeout(rem.min(Duration::from_millis(poll_ms)))
+            else {
+                if active.is_empty() {
+                    break;
+                }
+                continue;
+            };
+            let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+            if !method.is_empty() && msg.get("id").is_some() {
+                let rid = msg.get("id").cloned().unwrap_or(Value::Null);
+                let _ =
+                    self.send_raw(&json!({ "jsonrpc": "2.0", "id": rid, "result": Value::Null }));
+            } else if method == "$/progress" {
+                saw_progress = true;
+                let tok = msg
+                    .pointer("/params/token")
+                    .map(|v| v.to_string())
+                    .unwrap_or_default();
+                match msg.pointer("/params/value/kind").and_then(Value::as_str) {
+                    Some("begin") => {
+                        active.insert(tok);
+                    }
+                    Some("end") => {
+                        active.remove(&tok);
+                    }
+                    _ => {}
+                }
+            } else if method == "experimental/serverStatus" {
+                saw_progress = true;
+                let q = msg
+                    .pointer("/params/quiescent")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if q && active.is_empty() {
+                    break;
+                }
+            }
+        }
     }
 
     fn did_open(&mut self, abs_path: &Path, lang_id: &str, text: &str) -> Result<()> {
-        self.notify(
-            "textDocument/didOpen",
-            json!({
-                "textDocument": {
-                    "uri": path_to_file_uri(abs_path),
-                    "languageId": lang_id,
-                    "version": 1,
-                    "text": text,
-                }
-            }),
-        )
+        let uri = path_to_file_uri(abs_path);
+        self.notify("textDocument/didOpen", json!({ "textDocument": { "uri": uri, "languageId": lang_id, "version": 1, "text": text } }))
     }
 
     fn did_close(&mut self, abs_path: &Path) {
+        let uri = path_to_file_uri(abs_path);
         let _ = self.notify(
             "textDocument/didClose",
-            json!({
-                "textDocument": {
-                    "uri": path_to_file_uri(abs_path),
-                }
-            }),
+            json!({ "textDocument": { "uri": uri } }),
         );
     }
 
     fn definition(&mut self, abs_path: &Path, line: usize, character: usize) -> Result<Value> {
-        self.request(
-            "textDocument/definition",
-            json!({
-                "textDocument": { "uri": path_to_file_uri(abs_path) },
-                "position": { "line": line, "character": character }
-            }),
-        )
+        let uri = path_to_file_uri(abs_path);
+        self.request("textDocument/definition", json!({ "textDocument": { "uri": uri }, "position": { "line": line, "character": character } }))
     }
 
     fn shutdown_cleanly(&mut self) {
@@ -515,6 +533,7 @@ fn query_family_with_lsp(
         notes.push(format!("lsp_init_failed:{server_name}:{err}"));
         return Vec::new();
     }
+    client.wait_for_warmup(Duration::from_secs(WARMUP_MAX_SECS));
 
     let mut records = Vec::new();
     let mut seen_edges = BTreeSet::new();
@@ -559,7 +578,10 @@ fn query_family_with_lsp(
                 else {
                     continue;
                 };
-                let Some(target_id) = targets.first() else {
+                let target_id = targets.iter().find(|cid| {
+                    matches!(db.load_payload(cid), Ok(Some(p)) if p.start_line <= def_line1 && def_line1 <= p.end_line)
+                });
+                let Some(target_id) = target_id else {
                     continue;
                 };
                 if target_id == &site.caller_id
