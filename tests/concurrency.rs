@@ -121,10 +121,11 @@ fn concurrent_readers_auto_sync_and_writers_never_lock_fail() {
             let reg = AnalyzerRegistry::with_defaults();
             b.wait();
             for i in 0..5 {
-                let extra = format!(
-                    "use crate::alpha;\npub fn entry() -> i32 {{ alpha() + {i} }}\npub fn helper_{i}() -> i32 {{ {i} }}\n"
-                );
-                fs::write(r.join("src/extra.rs"), extra)?;
+                let dynamic = format!("pub fn helper_{i}() -> i32 {{ {i} }}\n");
+                let tmp = r.join("src/dynamic.tmp");
+                let dst = r.join("src/dynamic.rs");
+                fs::write(&tmp, dynamic)?;
+                fs::rename(&tmp, &dst)?;
                 sync_repository(&r, &d, &reg)?;
             }
             Ok(())

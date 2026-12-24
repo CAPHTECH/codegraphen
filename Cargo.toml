@@ -6,7 +6,6 @@ description = "Incremental multi-language code graph indexer, CLI, and MCP serve
 authors = ["CAPH TECH Inc."]
 readme = "README.md"
 repository = "https://github.com/CAPHTECH/codegraphen"
-homepage = "https://github.com/CAPHTECH/codegraphen"
 license = "Apache-2.0"
 keywords = ["code-graph", "mcp", "tree-sitter", "cli", "graph"]
 categories = ["development-tools", "command-line-utilities", "parsing"]
