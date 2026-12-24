@@ -1,5 +1,35 @@
 # Release Notes
 
+## v0.4.1
+
+Hardens multi-agent / multi-process concurrency when multiple MCP servers,
+subagents, or hooks share the same `.codegraphen/index.db` directory:
+
+- **Adopts `higher-graphen-store-sqlite 0.10.1`**:
+  - Write transactions use `BEGIN IMMEDIATE` with `PRAGMA busy_timeout = 15000`
+    so read-then-write upgrades wait cleanly instead of failing immediately
+    with `SQLITE_BUSY`.
+  - Opening an initialized schema v2 database performs zero DDL and acquires
+    zero SQLite write locks.
+- **Zero-write `open()` & no-op `--auto-sync` fast path**:
+  - `CodeGraphDb::open` skips sidecar DDL and `.gitignore` writes once the
+    database is initialized (double-checked inside `BEGIN IMMEDIATE` if missing).
+  - `sync` performs a lock-free read-only fast path when disk files and sync
+    metadata (`unindexed_extensions`, `skipped_files`) already match the index,
+    and `save_sync_metadata` skips writes when unchanged.
+- **Advisory sync lock (`.sync.lock`)**:
+  - Mutating syncs, cold indexes, and schema rebuilds acquire an OS advisory
+    file lock at `<db_path>.sync.lock` (using safe `std::fs::File::lock()`)
+    and re-check disk/DB state under the lock, preventing duplicate concurrent
+    full rebuilds across agents.
+- **Worktree seeding timeout**:
+  - Raised `seed_worktree_db_if_needed` SQLite `busy_timeout` to `15000` ms.
+- **Concurrency tests (`tests/concurrency.rs`)**:
+  - Added integration tests covering 8-thread concurrent cold indexing,
+    concurrent readers/no-op `--auto-sync` alongside active file-edit &
+    resolution writers, and lock-free no-op `sync` + reads while an external
+    writer holds an `IMMEDIATE` lock.
+
 ## v0.4.0
 
 Integrates `higher-graphen v0.10.0` (`core`, `structure`, `projection`,

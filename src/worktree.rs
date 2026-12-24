@@ -155,7 +155,7 @@ pub fn seed_worktree_db_if_needed(repo_root: &Path, target_db_path: &Path) -> bo
             &main_db,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        conn.busy_timeout(std::time::Duration::from_millis(15000))?;
         let stored_version: Option<String> = conn
             .query_row(
                 "SELECT value FROM hg_meta WHERE key = 'extractor_version'",

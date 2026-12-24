@@ -134,7 +134,7 @@ cargo binstall codegraphen
 cargo install codegraphen
 
 # From GitHub
-cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.4.0
+cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.4.1
 ```
 
 ## Upgrading
@@ -180,12 +180,19 @@ cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.4.0
 cargo build --release
 ```
 
-## Storage Layout & Exclusions
+## Storage Layout, Exclusions & Concurrency
 
 By default, `codegraphen` stores its SQLite index at `<repo>/.codegraphen/index.db`
 and automatically writes `.codegraphen/.gitignore` containing `*` so local index
 artifacts stay untracked even if a repository forgets to add `.codegraphen/` to
 its root `.gitignore`. Override the location anytime with `--db <path>`.
+
+Multiple agents and subagents can share the same repository concurrently:
+SQLite runs in WAL mode with `BEGIN IMMEDIATE` transactions and a 15-second
+`busy_timeout`, opening initialized indexes and no-op `--auto-sync` checks take
+a zero-write lock-free read-only fast path, and mutating syncs/rebuilds
+serialize via an advisory `<db_path>.sync.lock` file with double-checked
+locking. Linked git worktrees continue to use isolated per-worktree indexes.
 
 File discovery respects `.gitignore` rules (including nested `.gitignore` and
 `.git/info/exclude`) and automatically skips hidden dot-directories (such as

@@ -9,8 +9,8 @@ use crate::model::{
     SymbolRefTarget, SyncReport,
 };
 use crate::storage::{
-    accepted_incidence_id, build_accepted_incidence, is_test_rel_path, CodeGraphDb,
-    IndexedFileRecord, SyncCommit,
+    accepted_incidence_id, build_accepted_incidence, ensure_self_gitignore, is_test_rel_path,
+    CodeGraphDb, IndexedFileRecord, SyncCommit,
 };
 use higher_graphen_core::{Confidence, Id, Provenance, SourceKind, SourceRef};
 use higher_graphen_structure::space::{
@@ -20,7 +20,36 @@ use higher_graphen_structure::space::{
 use ignore::{DirEntry, WalkBuilder};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::fs::{File, OpenOptions};
 use std::path::Path;
+
+struct SyncLockGuard {
+    _file: File,
+}
+
+fn acquire_sync_lock(db_path: &Path) -> Result<SyncLockGuard> {
+    if let Some(parent) = db_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if !parent.exists() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if !parent.join(".gitignore").exists() {
+                ensure_self_gitignore(parent)?;
+            }
+        }
+    }
+    let mut lock_os: OsString = db_path.as_os_str().to_os_string();
+    lock_os.push(".sync.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_os)?;
+    file.lock()?;
+    Ok(SyncLockGuard { _file: file })
+}
 
 /// Stable HigherGraphen `Space` identifier used by `codegraphen`.
 pub const CODE_SPACE_ID: &str = "space:codegraphen";
@@ -83,6 +112,35 @@ pub fn sync_repository_with_options(
         registry
     };
 
+    let (scanned_initial, unindexed_initial) = scan_files(repo_root, effective_registry)?;
+
+    // Lock-free read-only fast path: skip advisory lock and SQLite writes completely
+    // when an initialized DB is already up to date with disk and metadata.
+    if db_path.is_file() {
+        let db = CodeGraphDb::open(db_path)?;
+        let had_snapshot = db.has_snapshot()?;
+        let stored_version = db.load_extractor_version()?;
+        if had_snapshot && stored_version.as_deref() == Some(EXTRACTOR_VERSION) {
+            let existing_files = db.load_indexed_files()?;
+            let (added, modified, deleted, unchanged) =
+                classify_changes(&existing_files, &scanned_initial);
+            if added.is_empty()
+                && modified.is_empty()
+                && deleted.is_empty()
+                && db.sync_metadata_matches(&unindexed_initial, &[])?
+            {
+                let (_, unresolved_cells) = db.count_cells()?;
+                return Ok(SyncReport {
+                    files_unchanged: unchanged,
+                    unresolved_cells,
+                    ..SyncReport::default()
+                });
+            }
+        }
+    }
+
+    // Serialize mutating syncs and cold/upgrade rebuilds across concurrent agents.
+    let _sync_lock = acquire_sync_lock(db_path)?;
     let seeded_from_main = crate::worktree::seed_worktree_db_if_needed(repo_root, db_path);
     let mut db = CodeGraphDb::open(db_path)?;
     let had_snapshot = db.has_snapshot()?;
@@ -97,7 +155,7 @@ pub fn sync_repository_with_options(
     let (scanned, unindexed_extensions) = scan_files(repo_root, effective_registry)?;
     let (added, modified, deleted, unchanged) = classify_changes(&existing_files, &scanned);
 
-    // Fast path: skip loading the graph completely on no-op sync.
+    // Double-checked no-op fast path after acquiring the advisory lock.
     if !version_mismatch
         && added.is_empty()
         && modified.is_empty()

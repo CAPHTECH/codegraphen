@@ -103,46 +103,67 @@ pub struct CodeGraphDb {
     store: SqliteSpaceStore,
 }
 
+const SIDECAR_SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS indexed_files (
+    rel_path TEXT PRIMARY KEY,
+    sha256 TEXT NOT NULL,
+    language TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS symbol_payloads (
+    cell_id TEXT PRIMARY KEY,
+    rel_path TEXT NOT NULL,
+    language TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    qualified_name TEXT NOT NULL,
+    start_line INTEGER NOT NULL,
+    end_line INTEGER NOT NULL,
+    signature TEXT NOT NULL,
+    snippet TEXT NOT NULL,
+    is_test INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_symbol_payloads_rel_path ON symbol_payloads(rel_path);
+";
+
 impl CodeGraphDb {
     /// Opens or creates the SQLite database at `path` and ensures both `hg_*`
-    /// and `codegraphen` sidecar tables exist.
+    /// and `codegraphen` sidecar tables exist without acquiring write locks when
+    /// the database is already initialized.
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-                ensure_self_gitignore(parent)?;
+                if !parent.exists() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                if !parent.join(".gitignore").exists() {
+                    ensure_self_gitignore(parent)?;
+                }
             }
         }
-        let store = SqliteSpaceStore::open(path)?;
-        store.connection().execute_batch(
-            "
-            CREATE TABLE IF NOT EXISTS indexed_files (
-                rel_path TEXT PRIMARY KEY,
-                sha256 TEXT NOT NULL,
-                language TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS symbol_payloads (
-                cell_id TEXT PRIMARY KEY,
-                rel_path TEXT NOT NULL,
-                language TEXT NOT NULL,
-                kind TEXT NOT NULL,
-                name TEXT NOT NULL,
-                qualified_name TEXT NOT NULL,
-                start_line INTEGER NOT NULL,
-                end_line INTEGER NOT NULL,
-                signature TEXT NOT NULL,
-                snippet TEXT NOT NULL,
-                is_test INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE INDEX IF NOT EXISTS idx_symbol_payloads_rel_path ON symbol_payloads(rel_path);
-            ",
-        )?;
-        ensure_column(
-            store.connection(),
-            "symbol_payloads",
-            "is_test",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
+        let mut store = SqliteSpaceStore::open(path)?;
+        if !sidecar_schema_ready(store.connection())? {
+            store.with_transaction(|tx| {
+                if sidecar_schema_ready(tx.connection()).map_err(to_storage_err)? {
+                    return Ok(());
+                }
+                tx.connection()
+                    .execute_batch(SIDECAR_SCHEMA_SQL)
+                    .map_err(|err| {
+                        higher_graphen_core::CoreError::storage_failure(
+                            "sidecar_schema",
+                            err.to_string(),
+                        )
+                    })?;
+                ensure_column(
+                    tx.connection(),
+                    "symbol_payloads",
+                    "is_test",
+                    "INTEGER NOT NULL DEFAULT 0",
+                )
+                .map_err(to_storage_err)?;
+                Ok(())
+            })?;
+        }
         Ok(Self { store })
     }
 
@@ -1471,7 +1492,23 @@ impl CodeGraphDb {
         Ok((cells, incs))
     }
 
-    /// Saves repository metadata (unindexed extensions + skipped files) outside `commit_sync`.
+    /// Returns true when stored sync metadata already matches the given values.
+    pub fn sync_metadata_matches(
+        &self,
+        unindexed_extensions: &BTreeMap<String, usize>,
+        skipped_files: &[String],
+    ) -> Result<bool> {
+        let unindexed_json = serde_json::to_string(unindexed_extensions)?;
+        let skipped_json = serde_json::to_string(skipped_files)?;
+        Ok(
+            self.store.get_meta("unindexed_extensions")?.as_deref()
+                == Some(unindexed_json.as_str())
+                && self.store.get_meta("skipped_files")?.as_deref() == Some(skipped_json.as_str()),
+        )
+    }
+
+    /// Saves repository metadata (unindexed extensions + skipped files) outside `commit_sync`,
+    /// skipping the write transaction completely when values are unchanged.
     pub fn save_sync_metadata(
         &mut self,
         unindexed_extensions: &BTreeMap<String, usize>,
@@ -1479,9 +1516,16 @@ impl CodeGraphDb {
     ) -> Result<()> {
         let unindexed_json = serde_json::to_string(unindexed_extensions)?;
         let skipped_json = serde_json::to_string(skipped_files)?;
-        self.store
-            .set_meta("unindexed_extensions", &unindexed_json)?;
-        self.store.set_meta("skipped_files", &skipped_json)?;
+        if self.store.get_meta("unindexed_extensions")?.as_deref() == Some(unindexed_json.as_str())
+            && self.store.get_meta("skipped_files")?.as_deref() == Some(skipped_json.as_str())
+        {
+            return Ok(());
+        }
+        self.store.with_transaction(|tx| {
+            tx.set_meta("unindexed_extensions", &unindexed_json)?;
+            tx.set_meta("skipped_files", &skipped_json)?;
+            Ok(())
+        })?;
         Ok(())
     }
 }
@@ -1646,6 +1690,28 @@ pub(crate) fn ensure_self_gitignore(parent: &Path) -> Result<()> {
         std::fs::write(ignore_path, "*\n")?;
     }
     Ok(())
+}
+
+fn to_storage_err(err: CodeGraphenError) -> higher_graphen_core::CoreError {
+    higher_graphen_core::CoreError::storage_failure("sidecar_schema", err.to_string())
+}
+
+fn sidecar_schema_ready(conn: &rusqlite::Connection) -> Result<bool> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master
+         WHERE (type = 'table' AND name IN ('indexed_files', 'symbol_payloads'))
+            OR (type = 'index' AND name = 'idx_symbol_payloads_rel_path')",
+        [],
+        |row| row.get(0),
+    )?;
+    if count < 3 {
+        return Ok(false);
+    }
+    let mut stmt = conn.prepare("PRAGMA table_info(symbol_payloads)")?;
+    let has_is_test = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .any(|name| name.is_ok_and(|n| n == "is_test"));
+    Ok(has_is_test)
 }
 
 fn ensure_column(conn: &rusqlite::Connection, table: &str, col: &str, decl: &str) -> Result<()> {

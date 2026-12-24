@@ -163,7 +163,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "codegraphen"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "clap",
  "higher-graphen-core",
@@ -379,9 +379,9 @@ dependencies = [
 
 [[package]]
 name = "higher-graphen-store-sqlite"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf9702f1913379f78d3cf668fe61a0b3fd7cd37c3a2452725f1b526b5f010c65"
+checksum = "98f7d4158af619cd1e1a0eeca174c9caac237b05fbf4f4f32f1ebaccce9e2131"
 dependencies = [
  "higher-graphen-core",
  "higher-graphen-structure",
