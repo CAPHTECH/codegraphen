@@ -1080,7 +1080,7 @@ fn build_suggested_test_commands(selected: &[SelectedTest]) -> Vec<String> {
     cmds
 }
 
-/// Uses HigherGraphen's [`EGraph`] congruence closure to group `target_id` with its
+/// Uses HigherGraphen's `EGraph` congruence closure to group `target_id` with its
 /// trait methods and thin single-callee wrappers, lifting transitive trait callers so
 /// private helpers like `apply_patch_conn` do not falsely report `status: closed`.
 pub fn compute_behavioral_equiv_class(
@@ -2460,7 +2460,9 @@ fn build_condensed_st_dag(
         if paths.len() >= 10 || path.len() > 10 {
             continue;
         }
-        let cur = path.last().unwrap();
+        let Some(cur) = path.last() else {
+            continue;
+        };
         if cur == to_id {
             paths.push(path);
             continue;

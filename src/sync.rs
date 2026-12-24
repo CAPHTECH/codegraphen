@@ -463,6 +463,8 @@ pub fn sync_repository_with_options(
     for file in &parsed_files {
         live_files.insert(file.rel_path.clone());
     }
+    let code_ctx_id = Id::new("context:code")?;
+    let crates_source_ref = SourceRef::new(SourceKind::Code).with_uri(CRATES_SOURCE_URI)?;
     let mut crate_cells: BTreeMap<Id, Cell> = BTreeMap::new();
     let mut live_crate_ids: BTreeSet<Id> = BTreeSet::new();
     for rel_path in &live_files {
@@ -472,13 +474,8 @@ pub fn sync_repository_with_options(
         crate_cells.entry(crate_id.clone()).or_insert_with(|| {
             Cell::new(crate_id, space_id.clone(), 2, "code.crate")
                 .with_label(group.clone())
-                .with_context(Id::new("context:code").expect("valid context"))
-                .with_provenance(Provenance::new(
-                    SourceRef::new(SourceKind::Code)
-                        .with_uri(CRATES_SOURCE_URI)
-                        .expect("uri"),
-                    Confidence::ONE,
-                ))
+                .with_context(code_ctx_id.clone())
+                .with_provenance(Provenance::new(crates_source_ref.clone(), Confidence::ONE))
         });
     }
     for file in &parsed_files {
@@ -607,11 +604,14 @@ pub fn sync_repository_with_options(
     // Reconcile compact Dimension(2) module faces (`code.module_face`) binding file-level symbols.
     let mut face_cells: Vec<Cell> = Vec::new();
     for extracted in &parsed_files {
+        let face_id = Id::new(format!("face:mod:{}", extracted.rel_path))?;
         if extracted.symbols.len() < 3 {
+            if !needs_full_reindex && db.space_store().get_cell(&face_id)?.is_some() {
+                doomed_cell_ids.insert(face_id);
+            }
             continue;
         }
         let file_id = Id::new(format!("file:{}", extracted.rel_path))?;
-        let face_id = Id::new(format!("face:mod:{}", extracted.rel_path))?;
         let mut face = Cell::new(face_id, space_id.clone(), 2, "code.module_face")
             .with_label(extracted.rel_path.clone())
             .with_context(Id::new("context:code")?)

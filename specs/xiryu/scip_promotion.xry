@@ -1,0 +1,44 @@
+# Formal safety model of SCIP evidence promotion in codegraphen:
+# 1. SCIP promotion never forges ReviewStatus::Accepted.
+# 2. Promoting SCIP `calls` removes redundant `possible_calls` atomically.
+# 3. Accepted status requires an explicit user resolution ledger entry.
+
+mode induction
+steps 3
+
+var has_possible
+var has_scip_evidence
+var has_calls_scip
+var source_is_scip
+var status_accepted
+var review_ledger_entry
+
+init not has_possible and not has_scip_evidence and not has_calls_scip
+init not source_is_scip and not status_accepted and not review_ledger_entry
+
+# Parser discovers an ambiguous possible_calls edge (only when not already SCIP-promoted).
+action add_possible: not has_calls_scip => next.has_possible
+
+# SCIP decoder ingests evidence records without mutating review status.
+action ingest_scip_evidence: not has_scip_evidence => next.has_scip_evidence
+
+# Promote SCIP evidence into `calls` (source_kind=scip, ReviewStatus::Unreviewed), clearing possible_calls.
+action promote_scip_call: has_scip_evidence and not status_accepted => next.has_calls_scip and not next.has_possible and next.source_is_scip
+
+# Explicit human/workflow resolution creates a ledger entry.
+action record_review_ledger: not review_ledger_entry => next.review_ledger_entry
+
+# Mark accepted only when backed by the explicit ledger and not a raw SCIP edge.
+action accept_from_ledger: review_ledger_entry and not source_is_scip => next.status_accepted
+
+# Remove SCIP call edge (e.g. file deleted/re-synced).
+action remove_scip_call: has_calls_scip => not next.has_calls_scip and not next.source_is_scip
+
+# Invariant 1: SCIP-promoted edges never carry ReviewStatus::Accepted.
+invariant source_is_scip -> not status_accepted
+
+# Invariant 2: Accepted edges always originate from an explicit review ledger entry.
+invariant status_accepted -> review_ledger_entry
+
+# Invariant 3: Promoting SCIP calls atomically clears redundant possible_calls.
+invariant has_calls_scip -> not has_possible

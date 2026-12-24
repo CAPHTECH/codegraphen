@@ -1,0 +1,36 @@
+# Formal safety model of codegraphen incremental `dbsp_test_reach` delta maintenance:
+# Incremental delta updates remain equivalent to a full rebuild across add,
+# alternate-path removal, last-path removal, and full reset.
+
+mode induction
+steps 3
+
+var path_direct
+var path_alt
+var reach_inc
+var reach_ref
+var sync_dirty
+
+init not path_direct and not path_alt and not reach_inc and not reach_ref and not sync_dirty
+
+# Add direct or alternate call edge (atomically updates both incremental table and reference).
+action add_direct: not path_direct and not sync_dirty => next.path_direct and next.reach_inc and next.reach_ref
+action add_alt: not path_alt and not sync_dirty => next.path_alt and next.reach_inc and next.reach_ref
+
+# Delete one edge while the alternate path still exists: reachability must stay true.
+action del_direct_keep_alt: path_direct and path_alt and not sync_dirty => not next.path_direct
+action del_alt_keep_direct: path_alt and path_direct and not sync_dirty => not next.path_alt
+
+# Delete the last remaining edge: reachability drops in both incremental and reference tables.
+action del_direct_last: path_direct and not path_alt and not sync_dirty => not next.path_direct and not next.reach_inc and not next.reach_ref
+action del_alt_last: path_alt and not path_direct and not sync_dirty => not next.path_alt and not next.reach_inc and not next.reach_ref
+
+# Reset / full rebuild clears dirty flag and recomputes exact reachability.
+action mark_dirty: not sync_dirty => next.sync_dirty
+action full_rebuild: sync_dirty => not next.sync_dirty and ((path_direct or path_alt) -> (next.reach_inc and next.reach_ref)) and ((not path_direct and not path_alt) -> (not next.reach_inc and not next.reach_ref))
+
+# Invariant 1: When clean, incremental reach agrees with exact edge support.
+invariant not sync_dirty -> ((path_direct or path_alt) <-> reach_inc)
+
+# Invariant 2: When clean, incremental reach equals full rebuild reference.
+invariant not sync_dirty -> (reach_inc <-> reach_ref)

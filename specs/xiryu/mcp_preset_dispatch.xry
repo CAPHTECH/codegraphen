@@ -1,0 +1,53 @@
+# Formal safety model of codegraphen MCP preset dispatch (`core` = 6 tools, `full` = 20 tools):
+# Read-only tools and `codegraph_resolve(action="list")` never mutate index or ledger state;
+# ledger writes occur only on `resolve accept/remove`; index writes occur only on `sync`.
+
+mode induction
+steps 2
+
+enum req_kind = idle | read_only | resolve_list | resolve_write | sync_cmd
+var preset_core
+var dispatch_mutates
+var ledger_mutated
+var index_mutated
+var mapped_to_full
+
+init req_kind == idle and preset_core and not dispatch_mutates and not ledger_mutated and not index_mutated and mapped_to_full
+
+# Toggle between `core` (6 tools) and `full` (20 tools) presets when idle.
+action switch_to_full: req_kind == idle and preset_core => not next.preset_core
+action switch_to_core: req_kind == idle and not preset_core => next.preset_core
+
+# Read-only dispatch (`inspect`/`impact`/`flow`/`diff_impact`/`analyze` or full equivalents).
+action dispatch_read: not dispatch_mutates and not ledger_mutated and not index_mutated => next.req_kind == read_only and not next.dispatch_mutates and not next.ledger_mutated and not next.index_mutated and next.mapped_to_full
+
+# `codegraph_resolve(action="list")` is strictly read-only.
+action dispatch_resolve_list: not dispatch_mutates and not ledger_mutated and not index_mutated => next.req_kind == resolve_list and not next.dispatch_mutates and not next.ledger_mutated and not next.index_mutated and next.mapped_to_full
+
+# `codegraph_resolve(action="accept"|"remove")` enters resolve_write mode.
+action dispatch_resolve_write: req_kind == idle and not dispatch_mutates => next.req_kind == resolve_write and next.dispatch_mutates
+
+# Apply ledger write strictly while in resolve_write mode (load-bearing guard).
+action apply_ledger_write: req_kind == resolve_write => next.ledger_mutated
+
+# `codegraph_sync` / `codegraph_resolve(action="sync")` enters sync_cmd mode.
+action dispatch_sync: req_kind == idle and not dispatch_mutates => next.req_kind == sync_cmd and next.dispatch_mutates
+
+# Apply index write strictly while in sync_cmd mode (load-bearing guard).
+action apply_index_write: req_kind == sync_cmd => next.index_mutated
+
+# Complete current request and return to idle state.
+action complete_request: req_kind != idle => next.req_kind == idle and not next.dispatch_mutates and not next.ledger_mutated and not next.index_mutated
+
+# Invariant 1: Read-only calls and resolve(list) never mutate state.
+invariant req_kind == read_only -> (not dispatch_mutates and not ledger_mutated and not index_mutated)
+invariant req_kind == resolve_list -> (not dispatch_mutates and not ledger_mutated and not index_mutated)
+
+# Invariant 2: Ledger mutations occur strictly under resolve_write.
+invariant ledger_mutated -> req_kind == resolve_write
+
+# Invariant 3: Index mutations occur strictly under sync_cmd.
+invariant index_mutated -> req_kind == sync_cmd
+
+# Invariant 4: Every core tool dispatches to a valid full tool target.
+invariant mapped_to_full
