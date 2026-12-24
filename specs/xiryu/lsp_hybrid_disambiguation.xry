@@ -1,0 +1,55 @@
+# Formal safety model of on-demand hybrid LSP disambiguation in codegraphen:
+# 1. LSP-confirmed edges never forge ReviewStatus::Accepted.
+# 2. Accepted edges always originate from an explicit review ledger entry.
+# 3. Promoting LSP `calls` atomically removes redundant `possible_calls`.
+# 4. Ephemeral LSP sessions tear down cleanly (no confirmed state survives without active session).
+
+mode induction
+steps 3
+
+var has_possible
+var lsp_running
+var lsp_confirmed
+var has_calls_lsp
+var source_is_lsp
+var status_accepted
+var review_ledger_entry
+
+init not has_possible and not lsp_running and not lsp_confirmed
+init not has_calls_lsp and not source_is_lsp and not status_accepted and not review_ledger_entry
+
+# Parser discovers an ambiguous possible_calls edge (when not already LSP-promoted).
+action add_possible: not has_calls_lsp => next.has_possible
+
+# Spawn ephemeral stdio LSP client strictly on demand for ambiguous calls.
+action spawn_lsp: has_possible and not lsp_running => next.lsp_running
+
+# Query textDocument/definition inside an active LSP session.
+action lsp_confirm_def: lsp_running and has_possible and not status_accepted => next.lsp_confirmed
+
+# Promote confirmed LSP edge into `calls` (source_kind=custom:lsp, ReviewStatus::Unreviewed), clearing possible_calls.
+action promote_lsp_call: lsp_confirmed and not status_accepted => next.has_calls_lsp and not next.has_possible and next.source_is_lsp
+
+# Tear down ephemeral LSP client (shutdown + exit + kill/wait).
+action shutdown_lsp: lsp_running => not next.lsp_running and not next.lsp_confirmed
+
+# Explicit human/workflow resolution creates a ledger entry.
+action record_review_ledger: not review_ledger_entry => next.review_ledger_entry
+
+# Mark accepted only when backed by the explicit ledger and not a raw LSP edge.
+action accept_from_ledger: review_ledger_entry and not source_is_lsp => next.status_accepted
+
+# Remove LSP call edge (e.g. file deleted/re-synced).
+action remove_lsp_call: has_calls_lsp => not next.has_calls_lsp and not next.source_is_lsp
+
+# Invariant 1: LSP-promoted edges never carry ReviewStatus::Accepted.
+invariant source_is_lsp -> not status_accepted
+
+# Invariant 2: Accepted edges always originate from an explicit review ledger entry.
+invariant status_accepted -> review_ledger_entry
+
+# Invariant 3: Promoting LSP calls atomically clears redundant possible_calls.
+invariant has_calls_lsp -> not has_possible
+
+# Invariant 4: Confirmed ephemeral LSP session state never lingers after shutdown.
+invariant lsp_confirmed -> lsp_running

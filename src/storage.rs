@@ -2794,18 +2794,56 @@ impl CodeGraphDb {
         Ok(Some(out))
     }
 
-    /// Promotes high-confidence SCIP evidence records (`confidence >= 0.90`) into primary
-    /// `hg_incidences` via one atomic `SpacePatch`, clearing redundant `possible_calls`
-    /// edges while preserving `ReviewStatus::Unreviewed` and `source_kind: scip`.
+    /// Promotes high-confidence SCIP evidence records into `hg_incidences`
+    /// (`source_kind: custom:scip`, `ReviewStatus::Unreviewed`).
     pub fn promote_scip_edges(
         &mut self,
         space_id: &Id,
         records: &[crate::model::EvidenceRecord],
     ) -> Result<(usize, usize)> {
+        self.promote_verified_edges(space_id, "scip", "codegraphen://scip", records)
+    }
+
+    /// Loads distinct `(from_cell_id, to_cell_id, to_label)` pairs for ambiguous `possible_calls` edges.
+    pub fn load_possible_call_pairs(
+        &self,
+        target_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, String, String)>> {
+        let mut stmt = self.store.connection().prepare(
+            "SELECT cf.cell_id, ct.cell_id, COALESCE(ct.label, ct.cell_id)
+             FROM hg_incidences i
+             JOIN hg_cells cf ON cf.cell_pk = i.from_pk
+             JOIN hg_cells ct ON ct.cell_pk = i.to_pk
+             WHERE i.relation_type = 'possible_calls'
+               AND (?1 IS NULL OR ct.cell_id = ?1)
+             ORDER BY cf.cell_id, ct.cell_id
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![target_filter, limit.max(1) as i64], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Promotes high-confidence evidence records (`confidence >= 0.90`, matching `kind`) into
+    /// primary `hg_incidences` via one atomic `SpacePatch`, clearing redundant `possible_calls`
+    /// edges while preserving `ReviewStatus::Unreviewed` and `source_kind: custom:<kind>`.
+    pub fn promote_verified_edges(
+        &mut self,
+        space_id: &Id,
+        kind: &str,
+        source_uri: &str,
+        records: &[crate::model::EvidenceRecord],
+    ) -> Result<(usize, usize)> {
         let mut candidates: Vec<(String, String, &'static str)> = Vec::new();
         let mut seen = BTreeSet::new();
         for rec in records {
-            if rec.kind != "scip" || rec.confidence < 0.90 {
+            if rec.kind != kind || rec.confidence < 0.90 {
                 continue;
             }
             let Some(ref dst) = rec.target_cell_id else {
@@ -2827,10 +2865,10 @@ impl CodeGraphDb {
             return Ok((0, 0));
         }
 
-        let scip_kind = SourceKind::custom("scip")?;
-        let scip_prov = Provenance::new(
-            SourceRef::new(scip_kind).with_uri("codegraphen://scip")?,
-            Confidence::new(0.99)?,
+        let ev_kind = SourceKind::custom(kind)?;
+        let ev_prov = Provenance::new(
+            SourceRef::new(ev_kind).with_uri(source_uri)?,
+            Confidence::new(if kind == "lsp" { 0.98 } else { 0.99 })?,
         )
         .with_review_status(ReviewStatus::Unreviewed);
 
@@ -2874,10 +2912,10 @@ impl CodeGraphDb {
                         patch = patch.remove_incidence(pid);
                     }
                 }
-                let inc_id = crate::sync::compact_inc_id(&format!("scip:{rel}:{src}->{dst}"))
+                let inc_id = crate::sync::compact_inc_id(&format!("{kind}:{rel}:{src}->{dst}"))
                     .map_err(|e| {
                         higher_graphen_core::CoreError::storage_failure(
-                            "scip_inc_id",
+                            "verified_inc_id",
                             e.to_string(),
                         )
                     })?;
@@ -2890,7 +2928,7 @@ impl CodeGraphDb {
                         (*rel).to_owned(),
                         IncidenceOrientation::Directed,
                     )
-                    .with_provenance(scip_prov.clone()),
+                    .with_provenance(ev_prov.clone()),
                 );
                 promoted += 1;
             }
@@ -3154,20 +3192,23 @@ pub(crate) fn is_test_rel_path(rel_path: &str) -> bool {
     {
         return true;
     }
-    if basename.ends_with("_test.go") {
-        return true;
-    }
-    if basename.ends_with("Test.kt")
-        || basename.ends_with("Tests.kt")
-        || basename.ends_with("Spec.kt")
-    {
-        return true;
-    }
-    if basename.ends_with("Tests.swift") || basename.ends_with("Test.swift") {
-        return true;
-    }
-    if basename.ends_with("Test.php") || basename.ends_with("Tests.php") {
-        return true;
-    }
-    false
+    let test_suffixes = [
+        "_test.go",
+        "Test.kt",
+        "Tests.kt",
+        "Spec.kt",
+        "Tests.swift",
+        "Test.swift",
+        "Test.php",
+        "Tests.php",
+        "Test.java",
+        "Tests.java",
+        "_test.c",
+        "_test.cpp",
+        "_test.cc",
+        "Test.cpp",
+        "Tests.cs",
+        "Test.cs",
+    ];
+    test_suffixes.iter().any(|s| basename.ends_with(s))
 }

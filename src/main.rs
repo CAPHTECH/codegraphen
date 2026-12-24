@@ -365,9 +365,9 @@ enum Command {
         #[arg(long, default_value_t = 24)]
         limit: usize,
     },
-    /// Ingest LCOV/SCIP/witness evidence or summarize persisted evidence records.
+    /// Ingest LCOV/SCIP/witness evidence, run on-demand LSP disambiguation, or summarize records.
     Evidence {
-        /// Action: `ingest` or `summary`.
+        /// Action: `ingest`, `summary`, or `lsp-resolve`.
         #[arg(long, default_value = "summary")]
         action: String,
         /// Format for `ingest`: `lcov`, `scip`, `scip-json`, `lsp-calls`, or `witness`.
@@ -376,6 +376,12 @@ enum Command {
         /// Input file path for `ingest`.
         #[arg(long)]
         path: Option<PathBuf>,
+        /// Optional target symbol filter for `lsp-resolve`.
+        #[arg(long)]
+        target: Option<String>,
+        /// Optional explicit LSP server command override for `lsp-resolve`.
+        #[arg(long = "lsp-cmd")]
+        lsp_cmd: Option<String>,
         /// Maximum items shown in summary.
         #[arg(long, default_value_t = 20)]
         limit: usize,
@@ -821,11 +827,18 @@ fn run() -> Result<()> {
             action,
             format,
             path,
+            target,
+            lsp_cmd,
             limit,
         } => {
             let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
             let mut query = CodeGraphQuery::open(&db_path)?;
-            let report = query.evidence_mut(&action, format.as_deref(), path.as_deref(), limit)?;
+            let report = if action == "lsp-resolve" {
+                let repo_root = resolve_sync_repo(cli.repo.clone());
+                query.lsp_disambiguate(&repo_root, target.as_deref(), lsp_cmd.as_deref(), limit)?
+            } else {
+                query.evidence_mut(&action, format.as_deref(), path.as_deref(), limit)?
+            };
             if cli.json {
                 print_json(&report)?;
             } else {

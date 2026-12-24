@@ -318,9 +318,10 @@ fn nine_languages_survive_adversarial_inputs_in_lenient_mode() {
 
     // Healthy Rust file that must still index cleanly
     fs::write(dir.join("healthy.rs"), "pub fn ok() -> i32 { 42 }\n").expect("write healthy");
-    // Empty files across languages
+    // Empty files across all 13 languages + spec/doc formats
     for ext in [
-        "rs", "py", "ts", "js", "go", "kt", "php", "swift", "md", "xry",
+        "rs", "py", "ts", "js", "go", "kt", "php", "swift", "java", "c", "h", "cpp", "hpp", "cs",
+        "md", "xry",
     ] {
         fs::write(dir.join(format!("empty.{ext}")), "").expect("write empty");
     }
@@ -341,6 +342,10 @@ fn nine_languages_survive_adversarial_inputs_in_lenient_mode() {
         ("bad.kt", "fun broken( { { class {"),
         ("bad.php", "<?php function broken( { {"),
         ("bad.swift", "func broken( -> {{{ {"),
+        ("bad.java", "public class Broken { void f( {{{ "),
+        ("bad.c", "int broken( { { ((("),
+        ("bad.cpp", "namespace N { class Broken { void f( {{{ "),
+        ("bad.cs", "namespace N; public class Broken { void f( {{{ "),
         ("bad.md", "# Title\n```rust\nunclosed fence"),
     ];
     for (name, body) in broken_files {

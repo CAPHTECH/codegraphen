@@ -777,6 +777,30 @@ impl CodeGraphQuery {
 
     /// Mutable variant of [`Self::evidence`] that promotes verified SCIP edges into
     /// primary `hg_incidences` when ingesting `format: "scip"`.
+    /// Returns the persisted repository root path when recorded.
+    pub fn repo_root(&self) -> Result<Option<String>> {
+        self.db.load_repo_root()
+    }
+
+    /// Disambiguates ambiguous `possible_calls` edges on demand via an LSP server.
+    pub fn lsp_disambiguate(
+        &mut self,
+        repo_root: &Path,
+        target: Option<&str>,
+        lsp_cmd: Option<&str>,
+        limit: usize,
+    ) -> Result<crate::model::EvidenceSummaryReport> {
+        crate::lsp::run_lsp_disambiguation(
+            &mut self.db,
+            &self.space_id,
+            repo_root,
+            target,
+            lsp_cmd,
+            limit,
+        )
+    }
+
+    /// Runs `evidence` mutations (`ingest` or `lsp-resolve`).
     pub fn evidence_mut(
         &mut self,
         action: &str,

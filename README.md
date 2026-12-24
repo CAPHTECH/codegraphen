@@ -20,10 +20,29 @@ windowed-read workflow, while keeping queries in the millisecond range.
 | Kotlin | `.kt`, `.kts` |
 | Swift | `.swift` |
 | PHP | `.php` |
+| Java | `.java` |
+| C | `.c`, `.h` |
+| C++ | `.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx` |
+| C# | `.cs` |
 
 Cross-file call resolution is isolated by language family (e.g., `.tsx` resolves
-`.ts` and `.js`, while Go/Python/Rust/Kotlin/Swift/PHP do not cross-link into
-unrelated languages).
+`.ts` and `.js`, `.h` headers resolve cleanly across C and C++, while unrelated
+language families do not cross-link).
+
+### Hybrid On-Demand LSP Disambiguation
+
+When static AST analysis leaves ambiguous `possible_calls` edges, run an
+ephemeral stdio LSP server on demand (no daemon required) to verify and promote
+confirmed targets (`source_kind: custom:lsp`, strictly
+`ReviewStatus::Unreviewed`, atomically clearing redundant `possible_calls`):
+
+```sh
+# Auto-detect installed LSP server (rust-analyzer, clangd, gopls, jdtls, etc.)
+codegraphen evidence --action lsp-resolve [--target <SYMBOL>]
+
+# Or specify an explicit LSP command
+codegraphen evidence --action lsp-resolve --lsp-cmd "rust-analyzer"
+```
 
 ## Performance
 

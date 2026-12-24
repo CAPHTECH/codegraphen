@@ -1,7 +1,11 @@
 //! Multi-language analyzer trait and registry.
 
+pub mod c;
 pub mod common;
+pub mod cpp;
+pub mod csharp;
 pub mod go;
+pub mod java;
 pub mod kotlin;
 pub mod php;
 pub mod python;
@@ -70,6 +74,10 @@ impl AnalyzerRegistry {
         registry.register(Box::new(kotlin::KotlinAnalyzer::new()));
         registry.register(Box::new(swift::SwiftAnalyzer::new()));
         registry.register(Box::new(php::PhpAnalyzer::new()));
+        registry.register(Box::new(java::JavaAnalyzer::new()));
+        registry.register(Box::new(c::CAnalyzer::new()));
+        registry.register(Box::new(cpp::CppAnalyzer::new()));
+        registry.register(Box::new(csharp::CSharpAnalyzer::new()));
         registry.register(Box::new(spec::MarkdownAnalyzer::new()));
         let non_md: Vec<String> = spec_extensions
             .iter()

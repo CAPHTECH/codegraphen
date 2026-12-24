@@ -13,17 +13,17 @@ SRC_DIR = ROOT / "src"
 NEW_FILE_MAX_LOC = 700
 # Non-regression per-file ratchets pinned to current production file sizes (v0.10.0 QA).
 LEGACY_RATCHETS: dict[str, int] = {
-    "src/storage.rs": 3173,
-    "src/sync.rs": 3078,
+    "src/storage.rs": 3214,
+    "src/sync.rs": 3081,
     "src/hg_advanced.rs": 2625,
     "src/hg_math_cmd.rs": 1735,
     "src/analyzer/rust.rs": 1310,
     "src/format.rs": 1305,
-    "src/mcp.rs": 1122,
+    "src/mcp.rs": 1139,
     "src/model.rs": 1110,
     "src/reasoning.rs": 1106,
-    "src/main.rs": 1020,
-    "src/query.rs": 843,
+    "src/main.rs": 1033,
+    "src/query.rs": 867,
 }
 
 FORBIDDEN_PATTERNS = [

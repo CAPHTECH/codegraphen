@@ -977,6 +977,9 @@ fn language_family(lang: &str) -> &'static str {
         "kotlin" => "kotlin",
         "swift" => "swift",
         "php" => "php",
+        "java" => "java",
+        "c" | "cpp" => "c_cpp",
+        "csharp" => "csharp",
         "markdown" | "spec" => "spec",
         _ => "other",
     }

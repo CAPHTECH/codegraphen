@@ -8,6 +8,7 @@ pub mod federation;
 pub mod format;
 pub mod hg_advanced;
 pub mod hg_math_cmd;
+pub mod lsp;
 pub mod mcp;
 pub mod model;
 pub mod query;

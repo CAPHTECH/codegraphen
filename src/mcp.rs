@@ -425,8 +425,22 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
         let action = opt_str(args, "action").unwrap_or("summary");
         let fmt = opt_str(args, "format");
         let path = opt_str(args, "path").map(Path::new);
+        let target = opt_str(args, "target");
+        let lsp_cmd = opt_str(args, "lsp_cmd");
         let limit = opt_usize(args, "limit", 20);
-        let report = if action == "ingest" {
+        let report = if action == "lsp-resolve" {
+            let repo_root = target_repo
+                .clone()
+                .or_else(|| {
+                    query_for(state, &target_db)
+                        .ok()
+                        .and_then(|q| q.repo_root().ok().flatten())
+                        .map(PathBuf::from)
+                })
+                .unwrap_or_else(|| PathBuf::from("."));
+            let query = query_for_mut(state, &target_db)?;
+            query.lsp_disambiguate(&repo_root, target, lsp_cmd, limit)?
+        } else if action == "ingest" {
             let query = query_for_mut(state, &target_db)?;
             query.evidence_mut(action, fmt, path, limit)?
         } else {
@@ -799,6 +813,7 @@ fn core_tool_definitions() -> Value {
                     "target": { "type": "string" },
                     "action": { "type": "string" },
                     "format": { "type": "string" },
+                    "lsp_cmd": { "type": "string" },
                     "path": { "type": "string" },
                     "limit": { "type": "integer" }
                 }
@@ -1106,13 +1121,15 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "codegraph_evidence",
-            "description": "Ingest LCOV/SCIP/witness evidence or summarize confidence.",
+            "description": "Ingest LCOV/SCIP/witness evidence, run on-demand LSP disambiguation, or summarize confidence.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "repo": repo_prop(),
-                    "action": { "type": "string", "enum": ["ingest", "summary"] },
+                    "action": { "type": "string", "enum": ["ingest", "summary", "lsp-resolve"] },
                     "format": { "type": "string", "enum": ["lcov", "scip", "scip-json", "lsp-calls", "witness"] },
+                    "target": { "type": "string" },
+                    "lsp_cmd": { "type": "string" },
                     "path": { "type": "string" },
                     "limit": { "type": "integer" }
                 }
