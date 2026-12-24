@@ -184,6 +184,9 @@ enum Command {
         /// Force weighted set-cover minimal test plan even when test fan-in is small.
         #[arg(long)]
         tests_minimal: bool,
+        /// Optional linked repository path for federated downstream caller lookup.
+        #[arg(long = "link-repo")]
+        link_repos: Vec<String>,
     },
     /// Unified change-set impact across explicit targets or `git diff` using all 5 HigherGraphen engines.
     DiffImpact {
@@ -193,6 +196,9 @@ enum Command {
         /// Optional git ref for `git diff <REF>` when `--targets` is empty (omit value for staged+unstaged diff).
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         git_diff: Option<String>,
+        /// Optional commit SHA or `A..B` range for structural commit blast-radius analysis.
+        #[arg(long)]
+        commit: Option<String>,
         /// Maximum traversal depth.
         #[arg(long, default_value_t = 3)]
         depth: usize,
@@ -202,6 +208,9 @@ enum Command {
         /// Include finite homology and persistence drift summary.
         #[arg(long)]
         topology: bool,
+        /// Optional linked repository path for federated downstream caller lookup.
+        #[arg(long = "link-repo")]
+        link_repos: Vec<String>,
     },
     /// Compute bounded minimum vertex-cut sets and articulation points separating two symbols.
     Cut {
@@ -632,23 +641,7 @@ fn run() -> Result<()> {
             max_callers,
             summary,
             tests_minimal,
-        } => {
-            let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
-            let query = CodeGraphQuery::open(&db_path)?;
-            let report =
-                query.impact_full(&target, depth, Some(max_callers), summary, tests_minimal)?;
-            if cli.json {
-                print_json(&report)?;
-            } else {
-                println!("{}", format::format_impact(&report));
-            }
-        }
-        Command::DiffImpact {
-            targets,
-            git_diff,
-            depth,
-            max_tests,
-            topology,
+            link_repos,
         } => {
             let repo_root = cli
                 .repo
@@ -661,13 +654,50 @@ fn run() -> Result<()> {
                 });
             let db_path = resolve_db_path(cli.db.as_deref(), repo_root.as_deref());
             let query = CodeGraphQuery::open(&db_path)?;
-            let report = query.diff_impact_with_topology(
+            let report = query.impact_with_federation(
+                &target,
+                depth,
+                Some(max_callers),
+                summary,
+                tests_minimal,
+                repo_root.as_deref(),
+                &link_repos,
+            )?;
+            if cli.json {
+                print_json(&report)?;
+            } else {
+                println!("{}", format::format_impact(&report));
+            }
+        }
+        Command::DiffImpact {
+            targets,
+            git_diff,
+            commit,
+            depth,
+            max_tests,
+            topology,
+            link_repos,
+        } => {
+            let repo_root = cli
+                .repo
+                .clone()
+                .map(|r| worktree::resolve_repo_root(&r))
+                .or_else(|| {
+                    std::env::current_dir()
+                        .ok()
+                        .and_then(|cwd| worktree::find_repo_root(&cwd))
+                });
+            let db_path = resolve_db_path(cli.db.as_deref(), repo_root.as_deref());
+            let query = CodeGraphQuery::open(&db_path)?;
+            let report = query.diff_impact_full(
                 repo_root.as_deref(),
                 &targets,
                 git_diff.as_deref(),
+                commit.as_deref(),
                 depth,
                 max_tests,
                 topology,
+                &link_repos,
             )?;
             if cli.json {
                 print_json(&report)?;
@@ -780,8 +810,8 @@ fn run() -> Result<()> {
             limit,
         } => {
             let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
-            let query = CodeGraphQuery::open(&db_path)?;
-            let report = query.evidence(&action, format.as_deref(), path.as_deref(), limit)?;
+            let mut query = CodeGraphQuery::open(&db_path)?;
+            let report = query.evidence_mut(&action, format.as_deref(), path.as_deref(), limit)?;
             if cli.json {
                 print_json(&report)?;
             } else {

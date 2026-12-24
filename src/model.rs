@@ -506,6 +506,29 @@ pub struct ImpactReport {
     /// Compact closure/soundness certificate listing exact indirect dispatch sites.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub soundness_certificate: Option<SoundnessCertificate>,
+    /// E-Graph behavioral equivalence class members (trait methods & thin wrappers).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub behavioral_equiv_members: Vec<String>,
+    /// Downstream callers found in linked repositories via federated `Morphism`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub federated_callers: Vec<FederatedCaller>,
+}
+
+/// Caller discovered across a linked repository index via a HigherGraphen `Morphism`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct FederatedCaller {
+    /// Linked repository display name.
+    pub repo_name: String,
+    /// Calling symbol label.
+    pub label: String,
+    /// Repository-relative file path inside the linked repository.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rel_path: Option<String>,
+    /// 1-based starting line inside the linked repository.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<usize>,
+    /// Observed cross-repo relation tag (e.g. `"federated_ref:apply_patch"`).
+    pub relation_type: String,
 }
 
 /// Compact closure certificate enumerating indirect dispatch sites so agents skip full file reads.
@@ -793,6 +816,9 @@ pub struct MinimalTestPlan {
     /// True when uncovered targets triggered automatic deepening past the initial depth.
     #[serde(default)]
     pub auto_deepened: bool,
+    /// Runnable `cargo test` commands covering the selected minimal tests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggested_test_commands: Vec<String>,
 }
 
 /// Architecture invariant violation from `.codegraphen.toml` `[[invariants]]`.
@@ -877,6 +903,15 @@ pub struct DiffImpactReport {
     /// Compact inline contract delta lines (signatures, structs, DDL) extracted from git diff.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contract_deltas: Vec<String>,
+    /// Per-file structural symbol delta summaries (`+added ~sig ~body -removed`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_summaries: Vec<String>,
+    /// Changed crates and 1-hop reverse workspace dependents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub impacted_crates: Vec<String>,
+    /// Downstream callers found in linked repositories via federated `Morphism`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub federated_callers: Vec<FederatedCaller>,
 }
 
 /// Two-endpoint bounded min-cut & bottleneck report powered by `analyze_subgraph_in`.
@@ -904,6 +939,12 @@ pub struct CutReport {
     /// Optional closure/soundness certificate listing indirect sites touching the cone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub soundness_certificate: Option<SoundnessCertificate>,
+    /// Compressed `s-t` DAG chains collapsing degree-2 pass-through nodes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub condensed_dag: Vec<String>,
+    /// Summary of indirect edges touching the `s-t` cone even when `include_indirect = false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indirect_cone_summary: Option<String>,
 }
 
 /// Compact why-provenance witness chain explaining why a caller is impacted.
@@ -1051,4 +1092,10 @@ pub struct EvidenceSummaryReport {
     /// Top causal/evidence hotspot lines.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hotspots: Vec<String>,
+    /// Count of verified SCIP edges promoted into primary `hg_incidences`.
+    #[serde(default)]
+    pub promoted_edges: usize,
+    /// Count of ambiguous `possible_calls` edges cleared by SCIP promotion.
+    #[serde(default)]
+    pub cleared_possible_edges: usize,
 }

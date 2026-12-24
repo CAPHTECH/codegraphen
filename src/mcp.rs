@@ -353,6 +353,21 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
         };
     }
 
+    if name == "codegraph_evidence" {
+        let action = opt_str(args, "action").unwrap_or("summary");
+        let fmt = opt_str(args, "format");
+        let path = opt_str(args, "path").map(Path::new);
+        let limit = opt_usize(args, "limit", 20);
+        let report = if action == "ingest" {
+            let query = query_for_mut(state, &target_db)?;
+            query.evidence_mut(action, fmt, path, limit)?
+        } else {
+            let query = query_for(state, &target_db)?;
+            query.evidence(action, fmt, path, limit)?
+        };
+        return Ok(format::format_evidence(&report));
+    }
+
     let query = query_for(state, &target_db)?;
 
     match name {
@@ -454,8 +469,16 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
             let max_callers = opt_usize(args, "max_callers", DEFAULT_IMPACT_MAX_CALLERS);
             let summary = opt_bool(args, "summary", false);
             let tests_minimal = opt_bool(args, "tests_minimal", false);
-            let report =
-                query.impact_full(target, depth, Some(max_callers), summary, tests_minimal)?;
+            let linked_repos = opt_str_vec(args, "linked_repos");
+            let report = query.impact_with_federation(
+                target,
+                depth,
+                Some(max_callers),
+                summary,
+                tests_minimal,
+                target_repo.as_deref(),
+                &linked_repos,
+            )?;
             Ok(format::format_impact(&report))
         }
         "codegraph_diff_impact" => {
@@ -470,13 +493,23 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
                 })
                 .unwrap_or_default();
             let git_ref = opt_str(args, "git_diff");
+            let commit = opt_str(args, "commit");
             let depth = opt_usize(args, "depth", 3);
             let max_tests = args
                 .get("max_tests")
                 .and_then(Value::as_u64)
                 .map(|v| v as usize);
-            let report =
-                query.diff_impact(target_repo.as_deref(), &targets, git_ref, depth, max_tests)?;
+            let linked_repos = opt_str_vec(args, "linked_repos");
+            let report = query.diff_impact_full(
+                target_repo.as_deref(),
+                &targets,
+                git_ref,
+                commit,
+                depth,
+                max_tests,
+                false,
+                &linked_repos,
+            )?;
             Ok(format::format_diff_impact(&report))
         }
         "codegraph_cut" => {
@@ -530,14 +563,7 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
             let report = query.topology(analysis, target, base_ref, &hs, &ls, &san, limit)?;
             Ok(format::format_topology(&report))
         }
-        "codegraph_evidence" => {
-            let action = opt_str(args, "action").unwrap_or("summary");
-            let fmt = opt_str(args, "format");
-            let path = opt_str(args, "path").map(Path::new);
-            let limit = opt_usize(args, "limit", 20);
-            let report = query.evidence(action, fmt, path, limit)?;
-            Ok(format::format_evidence(&report))
-        }
+
         other => Err(CodeGraphenError::InvalidInput(format!(
             "unknown tool: {other}"
         ))),
@@ -761,22 +787,25 @@ fn tool_definitions() -> Value {
                     "depth": { "type": "integer" },
                     "max_callers": { "type": "integer" },
                     "summary": { "type": "boolean" },
-                    "tests_minimal": { "type": "boolean" }
+                    "tests_minimal": { "type": "boolean" },
+                    "linked_repos": { "type": "array", "items": { "type": "string" } }
                 },
                 "required": ["target"]
             }
         },
         {
             "name": "codegraph_diff_impact",
-            "description": "Change-set impact (targets or git_diff) with minimal tests, VOI, invariants.",
+            "description": "Change-set impact (targets/git_diff/commit) with file deltas, tests, VOI.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "repo": repo_prop(),
                     "targets": { "type": "array", "items": { "type": "string" } },
                     "git_diff": { "type": "string" },
+                    "commit": { "type": "string" },
                     "depth": { "type": "integer" },
-                    "max_tests": { "type": "integer" }
+                    "max_tests": { "type": "integer" },
+                    "linked_repos": { "type": "array", "items": { "type": "string" } }
                 }
             }
         },

@@ -8,7 +8,7 @@
 use crate::config::InvariantRuleConfig;
 use crate::error::Result;
 use crate::model::{
-    CandidateCaller, CorrespondenceFinding, CutReport, DiffImpactReport, HopNode,
+    CandidateCaller, CorrespondenceFinding, CutReport, DiffImpactReport, FederatedCaller, HopNode,
     InvariantViolation, MinimalTestPlan, RecommendedObservation, SelectedTest,
     SoundnessCertificate,
 };
@@ -682,6 +682,7 @@ pub fn select_minimal_tests_with_graph(
             direct_targets_total: 0,
             searched_depth: 0,
             auto_deepened: false,
+            suggested_test_commands: Vec::new(),
         });
     }
 
@@ -707,22 +708,39 @@ pub fn select_minimal_tests_with_graph(
     let mut test_reach: BTreeMap<String, BTreeMap<String, ReachInfo>> = BTreeMap::new();
     let mut covered_at_initial: BTreeSet<String> = BTreeSet::new();
 
-    for uid in universe_weights.keys() {
-        let reached = bfs_reach_tests(uid, rev_adj, &test_ids, initial_depth, max_nodes);
-        if !reached.is_empty() {
-            covered_at_initial.insert(uid.clone());
+    let universe_keys: Vec<String> = universe_weights.keys().cloned().collect();
+    if let Some(cached) = db.load_cached_test_reach(&universe_keys, initial_depth)? {
+        for (tid, tmap) in cached {
+            for (uid, (hops, is_def)) in tmap {
+                covered_at_initial.insert(uid.clone());
+                test_reach.entry(tid.clone()).or_default().insert(
+                    uid,
+                    ReachInfo {
+                        min_hops: hops,
+                        min_cost: hops,
+                        has_definite: is_def,
+                    },
+                );
+            }
         }
-        for (tid, info) in reached {
-            test_reach
-                .entry(tid)
-                .or_default()
-                .entry(uid.clone())
-                .and_modify(|cur| {
-                    cur.min_hops = cur.min_hops.min(info.min_hops);
-                    cur.min_cost = cur.min_cost.min(info.min_cost);
-                    cur.has_definite = cur.has_definite || info.has_definite;
-                })
-                .or_insert(info);
+    } else {
+        for uid in &universe_keys {
+            let reached = bfs_reach_tests(uid, rev_adj, &test_ids, initial_depth, max_nodes);
+            if !reached.is_empty() {
+                covered_at_initial.insert(uid.clone());
+            }
+            for (tid, info) in reached {
+                test_reach
+                    .entry(tid)
+                    .or_default()
+                    .entry(uid.clone())
+                    .and_modify(|cur| {
+                        cur.min_hops = cur.min_hops.min(info.min_hops);
+                        cur.min_cost = cur.min_cost.min(info.min_cost);
+                        cur.has_definite = cur.has_definite || info.has_definite;
+                    })
+                    .or_insert(info);
+            }
         }
     }
 
@@ -1000,6 +1018,7 @@ pub fn select_minimal_tests_with_graph(
     covered_targets.sort();
     uncovered_targets.sort();
 
+    let suggested_test_commands = build_suggested_test_commands(&selected_tests);
     Ok(MinimalTestPlan {
         selected_tests,
         total_reachable_tests,
@@ -1011,7 +1030,151 @@ pub fn select_minimal_tests_with_graph(
         direct_targets_total,
         searched_depth,
         auto_deepened,
+        suggested_test_commands,
     })
+}
+
+fn build_suggested_test_commands(selected: &[SelectedTest]) -> Vec<String> {
+    let mut by_scope: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for t in selected {
+        let short = t.label.rsplit("::").next().unwrap_or(&t.label).to_owned();
+        let scope = if let Some(p) = t.rel_path.as_deref() {
+            if let Some(rest) = p.strip_prefix("crates/") {
+                if let Some((pkg, _)) = rest.split_once('/') {
+                    format!("-p {pkg}")
+                } else {
+                    String::new()
+                }
+            } else if let Some(rest) = p.strip_prefix("tests/") {
+                let stem = rest.strip_suffix(".rs").unwrap_or(rest);
+                format!("--test {stem}")
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        let list = by_scope.entry(scope).or_default();
+        if !list.contains(&short) {
+            list.push(short);
+        }
+    }
+    let mut cmds = Vec::new();
+    for (scope, names) in by_scope {
+        if cmds.len() >= 4 {
+            break;
+        }
+        let cmd = if names.len() == 1 {
+            if scope.is_empty() {
+                format!("cargo test {}", names[0])
+            } else {
+                format!("cargo test {scope} {}", names[0])
+            }
+        } else if scope.is_empty() {
+            format!("cargo test {}", names[..names.len().min(3)].join(" "))
+        } else {
+            format!("cargo test {scope}")
+        };
+        cmds.push(cmd);
+    }
+    cmds
+}
+
+/// Uses HigherGraphen's [`EGraph`] congruence closure to group `target_id` with its
+/// trait methods and thin single-callee wrappers, lifting transitive trait callers so
+/// private helpers like `apply_patch_conn` do not falsely report `status: closed`.
+pub fn compute_behavioral_equiv_class(
+    db: &CodeGraphDb,
+    rev_graph: &ReverseCallGraph,
+    target_id: &str,
+    definite_prod_callers: &[HopNode],
+) -> Result<(Vec<String>, Vec<CandidateCaller>)> {
+    use higher_graphen_structure::space::{EClassId, EGraph};
+
+    let mut eg = EGraph::new();
+    let mut id_to_class: BTreeMap<String, EClassId> = BTreeMap::new();
+    let mut ensure_node = |eg: &mut EGraph, s: &str| -> EClassId {
+        if let Some(&c) = id_to_class.get(s) {
+            c
+        } else {
+            let c = eg.add_enode(s.to_owned(), Vec::new());
+            id_to_class.insert(s.to_owned(), c);
+            c
+        }
+    };
+
+    let target_c = ensure_node(&mut eg, target_id);
+    if let Some(traits) = rev_graph.implements_outgoing.get(target_id) {
+        for tm in traits {
+            let tm_c = ensure_node(&mut eg, tm);
+            eg.union(target_c, tm_c);
+        }
+    }
+    let sole_d1 = definite_prod_callers
+        .iter()
+        .filter(|n| n.depth == 1)
+        .count()
+        == 1;
+    let mut trait_methods_in_class: BTreeSet<String> = rev_graph
+        .implements_outgoing
+        .get(target_id)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    for caller in definite_prod_callers
+        .iter()
+        .filter(|n| n.depth <= 2)
+        .take(6)
+    {
+        let impls = rev_graph.implements_outgoing.get(&caller.id);
+        if impls.is_some() || (caller.depth == 1 && sole_d1) {
+            let cc = ensure_node(&mut eg, &caller.id);
+            eg.union(target_c, cc);
+            if let Some(tms) = impls {
+                for tm in tms {
+                    let tm_c = ensure_node(&mut eg, tm);
+                    eg.union(target_c, tm_c);
+                    trait_methods_in_class.insert(tm.clone());
+                }
+            }
+        }
+    }
+    eg.rebuild();
+
+    let target_root = eg.find(target_c);
+    let mut members = Vec::new();
+    for (id_str, cid) in &id_to_class {
+        if id_str != target_id && eg.find(*cid) == target_root {
+            if let Ok(meta) = db.load_hop_node_meta(id_str, 0, "equiv".to_owned()) {
+                members.push(meta.label);
+            }
+        }
+    }
+    members.sort();
+    members.dedup();
+
+    let mut candidates = Vec::new();
+    let mut seen = BTreeSet::new();
+    for tm in &trait_methods_in_class {
+        for (cid, _kind, label, _rel, rel_path, start_line, conf, is_test, _ctx) in
+            db.load_typed_incoming(tm, &["calls", "possible_calls", "references"])?
+        {
+            if cid != target_id && seen.insert(cid.clone()) {
+                candidates.push(CandidateCaller {
+                    id: cid,
+                    label,
+                    rel_path,
+                    start_line,
+                    relation_type: "transitive_trait_dispatch".to_owned(),
+                    confidence_pct: (conf.clamp(0.0, 1.0) * 50.0).round() as u8,
+                    is_test,
+                });
+            }
+        }
+    }
+    candidates.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.id.cmp(&b.id)));
+    Ok((members, candidates))
 }
 
 /// Evaluates `.codegraphen.toml` `[[invariants]]` rules using HigherGraphen's
@@ -1470,6 +1633,60 @@ pub fn compute_diff_impact(
     max_tests: Option<usize>,
     invariants: &[InvariantRuleConfig],
 ) -> Result<DiffImpactReport> {
+    compute_diff_impact_full(
+        db,
+        space_id,
+        repo_root,
+        explicit_targets,
+        git_ref,
+        None,
+        max_depth,
+        max_tests,
+        invariants,
+        &[],
+    )
+}
+
+/// Full `diff-impact` supporting `--commit <SHA>` structural blob diffs,
+/// impacted crate expansion, and cross-repo federation.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_diff_impact_full(
+    db: &CodeGraphDb,
+    space_id: &Id,
+    repo_root: Option<&Path>,
+    explicit_targets: &[String],
+    git_ref: Option<&str>,
+    commit: Option<&str>,
+    max_depth: usize,
+    max_tests: Option<usize>,
+    invariants: &[InvariantRuleConfig],
+    linked_repos: &[String],
+) -> Result<DiffImpactReport> {
+    let normalized_range: Option<String> = commit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|sha| {
+            if sha.contains("..") {
+                sha.to_owned()
+            } else {
+                format!("{sha}~1..{sha}")
+            }
+        })
+        .or_else(|| {
+            git_ref
+                .map(str::trim)
+                .filter(|s| s.contains(".."))
+                .map(str::to_owned)
+        });
+    let effective_ref = normalized_range.as_deref().or(git_ref);
+
+    let (file_summaries, structural_ids, changed_crates) =
+        if let (Some(root), Some(range)) = (repo_root, normalized_range.as_deref()) {
+            compute_structural_commit_diff(db, root, range)
+        } else {
+            (Vec::new(), Vec::new(), BTreeSet::new())
+        };
+
     let (target_ids, co_changed_test_ids, source) = if !explicit_targets.is_empty() {
         let mut ids = Vec::new();
         for t in explicit_targets {
@@ -1480,8 +1697,18 @@ pub fn compute_diff_impact(
         }
         (ids, BTreeSet::new(), "explicit".to_owned())
     } else if let Some(root) = repo_root {
-        let (ids, changed_tests) = resolve_git_diff_breakdown(db, root, git_ref)?;
-        (ids, changed_tests, "git_diff".to_owned())
+        let (mut ids, changed_tests) = resolve_git_diff_breakdown(db, root, effective_ref)?;
+        for sid in structural_ids {
+            if !ids.contains(&sid) {
+                ids.push(sid);
+            }
+        }
+        let src = if commit.is_some() {
+            format!("commit:{}", commit.unwrap_or_default())
+        } else {
+            "git_diff".to_owned()
+        };
+        (ids, changed_tests, src)
     } else {
         (Vec::new(), BTreeSet::new(), "git_diff".to_owned())
     };
@@ -1504,6 +1731,7 @@ pub fn compute_diff_impact(
                 direct_targets_total: 0,
                 searched_depth: 0,
                 auto_deepened: false,
+                suggested_test_commands: Vec::new(),
             },
             candidate_callers: Vec::new(),
             propagated_possible_callers: Vec::new(),
@@ -1516,6 +1744,9 @@ pub fn compute_diff_impact(
             pareto_note: None,
             topology_drift: None,
             contract_deltas: Vec::new(),
+            file_summaries,
+            impacted_crates: changed_crates.into_iter().collect(),
+            federated_callers: Vec::new(),
         });
     }
 
@@ -1686,6 +1917,27 @@ pub fn compute_diff_impact(
     .ok()
     .map(|(_, note)| note);
 
+    let mut crate_set = changed_crates;
+    for t in &targets {
+        if let Some(c) = t
+            .rel_path
+            .as_deref()
+            .and_then(|p| p.strip_prefix("crates/"))
+            .and_then(|r| r.split('/').next())
+        {
+            crate_set.insert(c.to_owned());
+        }
+    }
+    let impacted_crates = expand_impacted_crates(db, repo_root, &crate_set, &prod_callers);
+    let target_labels: Vec<String> = targets.iter().map(|t| t.label.clone()).collect();
+    let federated_callers: Vec<FederatedCaller> = crate::federation::find_federated_callers(
+        space_id,
+        repo_root,
+        linked_repos,
+        &target_labels,
+        &impacted_crates,
+    );
+
     Ok(DiffImpactReport {
         targets,
         source,
@@ -1704,9 +1956,188 @@ pub fn compute_diff_impact(
         pareto_note,
         topology_drift: None,
         contract_deltas: repo_root
-            .map(|r| extract_contract_deltas(r, git_ref))
+            .map(|r| extract_contract_deltas(r, effective_ref))
             .unwrap_or_default(),
+        file_summaries,
+        impacted_crates,
+        federated_callers,
     })
+}
+
+fn expand_impacted_crates(
+    db: &CodeGraphDb,
+    repo_root: Option<&Path>,
+    direct_crates: &BTreeSet<String>,
+    prod_callers: &[HopNode],
+) -> Vec<String> {
+    let mut out = direct_crates.clone();
+    for caller in prod_callers {
+        if let Some(c) = caller
+            .rel_path
+            .as_deref()
+            .and_then(|p| p.strip_prefix("crates/"))
+            .and_then(|r| r.split('/').next())
+        {
+            out.insert(c.to_owned());
+        }
+    }
+    if let Ok(deps) = db.load_typed_edges_by_types(&["depends_on"]) {
+        for (from, to, _, _) in deps {
+            if let (Some(fc), Some(tc)) = (from.strip_prefix("crate:"), to.strip_prefix("crate:")) {
+                if direct_crates.contains(tc) {
+                    out.insert(fc.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(root) = repo_root {
+        if let Ok(entries) = std::fs::read_dir(root.join("crates")) {
+            for entry in entries.flatten() {
+                let pkg = entry.file_name().to_string_lossy().to_string();
+                if out.contains(&pkg) {
+                    continue;
+                }
+                let toml_path = entry.path().join("Cargo.toml");
+                if let Ok(content) = std::fs::read_to_string(toml_path) {
+                    if direct_crates.iter().any(|dc| {
+                        content.contains(&format!("{dc} ="))
+                            || content.contains(&format!("{dc}.workspace"))
+                    }) {
+                        out.insert(pkg);
+                    }
+                }
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn compute_structural_commit_diff(
+    db: &CodeGraphDb,
+    repo_root: &Path,
+    range: &str,
+) -> (Vec<String>, Vec<String>, BTreeSet<String>) {
+    let Some((base_ref, head_ref)) = range.split_once("..") else {
+        return (Vec::new(), Vec::new(), BTreeSet::new());
+    };
+    let head_ref = head_ref.trim_start_matches('.');
+    let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["diff", "--name-status", base_ref, head_ref])
+        .output()
+    else {
+        return (Vec::new(), Vec::new(), BTreeSet::new());
+    };
+    if !out.status.success() {
+        return (Vec::new(), Vec::new(), BTreeSet::new());
+    }
+    let reg = crate::analyzer::AnalyzerRegistry::with_defaults();
+    let mut summaries = Vec::new();
+    let mut matched_ids = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    let mut crates = BTreeSet::new();
+
+    for line in String::from_utf8_lossy(&out.stdout).lines().take(40) {
+        let mut cols = line.split('\t');
+        let Some(status) = cols.next() else {
+            continue;
+        };
+        let Some(rel_raw) = cols.next() else {
+            continue;
+        };
+        let rel = if status.starts_with('R') {
+            cols.next().unwrap_or(rel_raw)
+        } else {
+            rel_raw
+        }
+        .replace('\\', "/");
+        if let Some(c) = rel
+            .strip_prefix("crates/")
+            .and_then(|r| r.split('/').next())
+        {
+            crates.insert(c.to_owned());
+        }
+        let Some(analyzer) = reg.analyzer_for_path(Path::new(&rel)) else {
+            continue;
+        };
+        let before_src = git_show_blob(repo_root, base_ref, &rel);
+        let after_src = git_show_blob(repo_root, head_ref, &rel);
+        let before_syms = before_src
+            .as_deref()
+            .and_then(|s| analyzer.extract_file(&rel, s).ok())
+            .map(|f| {
+                f.symbols
+                    .into_iter()
+                    .filter(|sy| sy.kind != crate::model::SymbolKind::File)
+                    .map(|sy| (sy.qualified_name, (sy.signature, sy.snippet)))
+                    .collect::<BTreeMap<_, _>>()
+            })
+            .unwrap_or_default();
+        let after_syms = after_src
+            .as_deref()
+            .and_then(|s| analyzer.extract_file(&rel, s).ok())
+            .map(|f| {
+                f.symbols
+                    .into_iter()
+                    .filter(|sy| sy.kind != crate::model::SymbolKind::File)
+                    .map(|sy| (sy.qualified_name, (sy.signature, sy.snippet)))
+                    .collect::<BTreeMap<_, _>>()
+            })
+            .unwrap_or_default();
+
+        let (mut added, mut sig_chg, mut body_chg, mut removed) = (0usize, 0usize, 0usize, 0usize);
+        let mut changed_names = Vec::new();
+        for (qname, (asig, asnip)) in &after_syms {
+            match before_syms.get(qname) {
+                None => {
+                    added += 1;
+                    changed_names.push(qname.clone());
+                }
+                Some((bsig, bsnip)) if bsig != asig => {
+                    sig_chg += 1;
+                    changed_names.push(qname.clone());
+                }
+                Some((_, bsnip)) if bsnip != asnip => {
+                    body_chg += 1;
+                    changed_names.push(qname.clone());
+                }
+                _ => {}
+            }
+        }
+        for qname in before_syms.keys() {
+            if !after_syms.contains_key(qname) {
+                removed += 1;
+            }
+        }
+        if added + sig_chg + body_chg + removed > 0 {
+            let short = rel.rsplit('/').next().unwrap_or(&rel);
+            summaries.push(format!(
+                "{short}: +{added} ~sig:{sig_chg} ~body:{body_chg} -{removed}"
+            ));
+        }
+        for qname in changed_names.into_iter().take(12) {
+            if let Ok(cid) = db.resolve_target_cell(&qname) {
+                if seen_ids.insert(cid.clone()) {
+                    matched_ids.push(cid);
+                }
+            }
+        }
+    }
+    (summaries, matched_ids, crates)
+}
+
+fn git_show_blob(repo_root: &Path, git_ref: &str, rel_path: &str) -> Option<String> {
+    let spec = format!("{git_ref}:{rel_path}");
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["show", &spec])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Computes bounded minimum vertex-cut sets and articulation points separating `from` and `to`.
@@ -1789,29 +2220,61 @@ pub fn compute_cut_with_options(
 
     let mut indirect_candidates = Vec::new();
     let mut seen_cand = BTreeSet::new();
-    for (cid, _kind, label, rel, rel_path, start_line, conf, is_test, _ctx) in db
-        .load_typed_incoming(
-            &to_id_str,
-            &["possible_calls", "references", "implements_method"],
-        )?
-    {
-        if seen_cand.insert((cid.clone(), rel.clone())) {
-            indirect_candidates.push(CandidateCaller {
-                id: cid,
-                label,
-                rel_path,
-                start_line,
-                relation_type: rel,
-                confidence_pct: (conf.clamp(0.0, 1.0) * 100.0).round() as u8,
-                is_test,
-            });
+    let mut cone_ids: BTreeSet<String> = subgraph
+        .impact_cone_cell_ids
+        .iter()
+        .map(|id| id.as_str().to_owned())
+        .collect();
+    cone_ids.insert(from_id_str.clone());
+    cone_ids.insert(to_id_str.clone());
+
+    for node_id in &cone_ids {
+        for (cid, _kind, label, rel, rel_path, start_line, conf, is_test, _ctx) in db
+            .load_typed_incoming(
+                node_id,
+                &["possible_calls", "references", "implements_method"],
+            )?
+        {
+            if seen_cand.insert((cid.clone(), rel.clone())) {
+                indirect_candidates.push(CandidateCaller {
+                    id: cid,
+                    label,
+                    rel_path,
+                    start_line,
+                    relation_type: rel,
+                    confidence_pct: (conf.clamp(0.0, 1.0) * 100.0).round() as u8,
+                    is_test,
+                });
+            }
         }
     }
+    let indirect_cone_summary = if indirect_candidates.is_empty() {
+        Some("indirect_in_cone: 0".to_owned())
+    } else {
+        let preview: Vec<String> = indirect_candidates
+            .iter()
+            .take(3)
+            .map(|c| match (&c.rel_path, c.start_line) {
+                (Some(p), Some(l)) => {
+                    let b = p.rsplit('/').next().unwrap_or(p);
+                    format!("{b}:{l}")
+                }
+                _ => c.label.clone(),
+            })
+            .collect();
+        Some(format!(
+            "indirect_in_cone: {} ({})",
+            indirect_candidates.len(),
+            preview.join(", ")
+        ))
+    };
     let soundness_certificate = if indirect_candidates.is_empty() {
         None
     } else {
         Some(build_soundness_certificate(db, &indirect_candidates, false))
     };
+    let condensed_dag =
+        build_condensed_st_dag(db, &from_id_str, &to_id_str, &cone_ids, include_indirect);
 
     Ok(CutReport {
         from: db.load_hop_node_meta(&from_id_str, 0, "source".to_owned())?,
@@ -1823,7 +2286,88 @@ pub fn compute_cut_with_options(
         subgraph_cells: subgraph.impact_cone_cell_ids.len(),
         truncated: subgraph.truncated,
         soundness_certificate,
+        condensed_dag,
+        indirect_cone_summary,
     })
+}
+
+fn build_condensed_st_dag(
+    db: &CodeGraphDb,
+    from_id: &str,
+    to_id: &str,
+    cone_ids: &BTreeSet<String>,
+    include_indirect: bool,
+) -> Vec<String> {
+    if cone_ids.len() < 2 {
+        return Vec::new();
+    }
+    let rels: &[&str] = if include_indirect {
+        &["calls", "possible_calls", "implements_method"]
+    } else {
+        &["calls"]
+    };
+    let Ok(all_edges) = db.load_typed_edges_by_types(rels) else {
+        return Vec::new();
+    };
+    let mut adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (u, v, _, _) in all_edges {
+        if u != v && cone_ids.contains(&u) && cone_ids.contains(&v) {
+            adj.entry(u).or_default().push(v);
+        }
+    }
+    for list in adj.values_mut() {
+        list.sort();
+        list.dedup();
+    }
+    let label_of = |id: &str| -> String {
+        if let Ok(m) = db.load_hop_node_meta(id, 0, "dag".to_owned()) {
+            match (m.rel_path.as_deref(), m.start_line) {
+                (Some(p), Some(line)) if m.label.len() <= 3 => {
+                    let base = p.rsplit('/').next().unwrap_or(p);
+                    format!("{} ({base}:{line})", m.label)
+                }
+                _ => m.label,
+            }
+        } else {
+            id.to_owned()
+        }
+    };
+    let mut paths: Vec<Vec<String>> = Vec::new();
+    let mut queue: VecDeque<Vec<String>> = VecDeque::from([vec![from_id.to_owned()]]);
+    let mut seen_states: BTreeSet<String> = BTreeSet::new();
+    while let Some(path) = queue.pop_front() {
+        if paths.len() >= 10 || path.len() > 10 {
+            continue;
+        }
+        let cur = path.last().unwrap();
+        if cur == to_id {
+            paths.push(path);
+            continue;
+        }
+        let Some(nexts) = adj.get(cur) else {
+            continue;
+        };
+        for nx in nexts.iter().take(4) {
+            if path.contains(nx) {
+                continue;
+            }
+            let key = format!("{cur}->{nx}:{}", path.len());
+            if seen_states.insert(key) {
+                let mut np = path.clone();
+                np.push(nx.clone());
+                queue.push_back(np);
+            }
+        }
+    }
+    paths
+        .into_iter()
+        .map(|p| {
+            p.iter()
+                .map(|id| label_of(id))
+                .collect::<Vec<_>>()
+                .join(" -> ")
+        })
+        .collect()
 }
 
 /// Parses `git diff --unified=0` into changed symbol IDs via `load_symbols_in_line_ranges`.

@@ -63,7 +63,7 @@ const DEPENDS_SOURCE_URI: &str = "codegraphen://depends";
 /// Bump whenever AST extraction, symbol IDs, edge semantics, context mapping, or
 /// storage schema change so existing `.codegraphen/index.db` files rebuild cleanly
 /// on the next sync.
-pub const EXTRACTOR_VERSION: &str = "12";
+pub const EXTRACTOR_VERSION: &str = "13";
 
 struct DiskFile {
     rel_path: String,
@@ -680,10 +680,17 @@ pub fn sync_repository_with_options(
         zset_delta: zset_delta.as_ref(),
     })?;
 
-    // Auto-ingest `.codegraphen/index.scip` when present.
+    // Auto-ingest `.codegraphen/index.scip` when present and promote verified edges.
     let scip_path = repo_root.join(".codegraphen/index.scip");
     if scip_path.is_file() {
-        let _ = crate::hg_math_cmd::run_evidence(&db, "ingest", Some("scip"), Some(&scip_path), 20);
+        let _ = crate::hg_math_cmd::run_evidence_mut(
+            &mut db,
+            &space_id,
+            "ingest",
+            Some("scip"),
+            Some(&scip_path),
+            20,
+        );
     }
 
     let (_, unresolved_cells) = db.count_cells()?;
@@ -3023,7 +3030,7 @@ fn make_unresolved_cell(space_id: &Id, relation_type: &str, symbol_name: &str) -
         .with_provenance(prov))
 }
 
-fn compact_inc_id(raw_key: &str) -> Result<Id> {
+pub(crate) fn compact_inc_id(raw_key: &str) -> Result<Id> {
     let hex = sha256_hex(raw_key.as_bytes());
     Ok(Id::new(format!("i:{}", &hex[..20]))?)
 }

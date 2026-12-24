@@ -1,5 +1,50 @@
 # Release Notes
 
+## v0.9.0
+
+Implements all 8 trace-driven fixes & HigherGraphen-deepening levers on top
+of **`higher-graphen v0.14.0`** with zero new external dependencies and MCP
+tool count kept strictly at **20** (`~2,404 tok` schema).
+`EXTRACTOR_VERSION = "13"` (auto-rebuilds & `VACUUM`s existing indexes):
+
+1. **Basename-qualified `path`/`cut`, condensed `s-t` DAG, `indirect_in_cone`**:
+   - Fixes bare `(:643)` elision in `format_path` (`architecture.rs:643`) and
+     qualifies duplicate/short labels in `min_cut` & `bottleneck_summary`.
+   - Adds `condensed_dag` (6 paths on T2) and automatic `indirect_in_cone`
+     summary on `cut` and `path` even when `include_indirect = false`.
+2. **E-Graph behavioral equivalence class & runnable `cargo test` commands**:
+   - Uses HigherGraphen `EGraph` to group target symbols with trait methods and
+     thin wrappers (`equiv class`), lifting transitive trait dispatch callers
+     (`transitive_trait_dispatch`).
+   - Attaches runnable `cargo test` commands (`suggested_test_commands`) on
+     `MinimalTestPlan`.
+3. **Materialized DBSP `dbsp_test_reach` cache (integer surrogate PKs)**:
+   - Stores reverse test reachability (`target_pk`, `test_pk`, `min_hops`,
+     `has_definite`) incrementally via `SpacePatchZSetDelta` with full-rebuild
+     parity (`17.41 MB` DB on `higher-graphen`, down from `30.74 MB` with text
+     keys; `cold sync` `3.69 s`).
+4. **SCIP primary graph promotion**:
+   - `evidence --action ingest --format scip` and `sync` auto-ingest now
+     promote high-confidence (`>= 0.90`) SCIP edges into primary `hg_incidences`
+     via `SpacePatch`, clearing redundant `possible_calls` while keeping
+     `source_kind: scip` and `ReviewStatus::Unreviewed`.
+5. **Structural commit diff (`--commit <SHA>` / `commit` MCP arg)**:
+   - Parses before/after git blobs to emit `file_summaries`
+     (`+added ~sig ~body -removed`), `impacted_crates` (1-hop reverse
+     workspace dependents via `depends_on`, `prod_callers`, and `Cargo.toml`),
+     and `contract_deltas` even after subsequent line shifts.
+6. **Cross-repo workspace federation (`src/federation.rs`)**:
+   - Reads `[federation] linked_repos` in `.codegraphen.toml` or `--link-repo`
+     / `linked_repos`, building a HigherGraphen `Morphism`
+     (`ReviewStatus::Unreviewed`) to surface downstream callers.
+7. **Claude Code A/B benchmark (`claude-opus-5-6`, 3 tasks)**:
+   - **Won 3/3 tasks on BOTH total tokens AND wall time**:
+     - T1: `318,925 → 307,919 tok` (**-3.5%**) / `43.91 → 30.58 s` (**-30.4%**)
+     - T2: `228,216 → 198,805 tok` (**-12.9%**) / `30.16 → 28.27 s` (**-6.3%**, `Bash` `5 → 2`)
+     - T3: `415,775 → 371,366 tok` (**-10.7%**) / `70.23 → 54.09 s` (**-23.0%**)
+     - **Total**: `962,916 → 878,090 tok` (**-8.8%**) / `144.30 → 112.94 s` (**-21.7%**);
+       `codegraphen` arm improved **`1,116,669 (v0.8.0) → 878,090 tok (-21.4%)`**.
+
 ## v0.8.0
 
 Upgrades to **`higher-graphen v0.14.0`**, adds a zero-dependency pure-Rust

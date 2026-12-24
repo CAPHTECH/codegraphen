@@ -391,6 +391,9 @@ pub fn format_impact(report: &ImpactReport) -> String {
                     t.covers_labels.join(", ")
                 );
             }
+            for cmd in plan.suggested_test_commands.iter().take(4) {
+                let _ = write!(out, "\n  run: {cmd}");
+            }
             if !plan.uncovered_targets.is_empty() {
                 if plan.direct_targets_total == 0
                     || plan.direct_targets_covered < plan.direct_targets_total
@@ -408,6 +411,28 @@ pub fn format_impact(report: &ImpactReport) -> String {
         }
     }
 
+    if !report.behavioral_equiv_members.is_empty() {
+        let _ = write!(
+            out,
+            "\nequiv class: {}",
+            report.behavioral_equiv_members.join(", ")
+        );
+    }
+    if !report.federated_callers.is_empty() {
+        let _ = write!(
+            out,
+            "\ndownstream repos ({}):",
+            report.federated_callers.len()
+        );
+        for fc in report.federated_callers.iter().take(8) {
+            let loc = fmt_loc(fc.rel_path.as_deref(), fc.start_line);
+            let _ = write!(
+                out,
+                "\n  [{}] {} ({loc}) [{}]",
+                fc.repo_name, fc.label, fc.relation_type
+            );
+        }
+    }
     if let Some(ref cert) = report.soundness_certificate {
         if cert.indirect_site_count > 0 {
             let _ = write!(
@@ -480,9 +505,31 @@ pub fn format_diff_impact(report: &DiffImpactReport) -> String {
     if !report.loss_regions.is_empty() {
         let _ = write!(out, " ({})", report.loss_regions.join("; "));
     }
+    if !report.impacted_crates.is_empty() {
+        let _ = write!(
+            out,
+            "\nimpacted crates: {}",
+            report.impacted_crates.join(", ")
+        );
+    }
+    if !report.file_summaries.is_empty() {
+        let _ = write!(out, "\nfile deltas ({}):", report.file_summaries.len());
+        for line in report.file_summaries.iter().take(12) {
+            let _ = write!(out, "\n  {line}");
+        }
+    }
     let _ = write!(out, "\nprod callers ({}):", report.prod_callers.len());
     if !report.prod_callers.is_empty() {
-        let _ = write!(out, "\n{}", format_hops_grouped(&report.prod_callers));
+        if report.prod_callers.len() > 20 {
+            let _ = write!(
+                out,
+                "\n{}\n  (+{} more prod callers)",
+                format_hops_grouped(&report.prod_callers[..20]),
+                report.prod_callers.len() - 20
+            );
+        } else {
+            let _ = write!(out, "\n{}", format_hops_grouped(&report.prod_callers));
+        }
     }
     if !report.articulation_points.is_empty() || report.bridge_count > 0 {
         let _ = write!(
@@ -558,6 +605,9 @@ pub fn format_diff_impact(report: &DiffImpactReport) -> String {
             "\n  {} ({tloc}) d{}{changed_tag} covers=[{covers_str}]",
             t.label, t.min_depth
         );
+    }
+    for cmd in plan.suggested_test_commands.iter().take(4) {
+        let _ = write!(out, "\n  run: {cmd}");
     }
     if !plan.uncovered_targets.is_empty() {
         if plan.direct_targets_total == 0 || plan.direct_targets_covered < plan.direct_targets_total
@@ -657,6 +707,21 @@ pub fn format_diff_impact(report: &DiffImpactReport) -> String {
             let _ = write!(out, "\n  {line}");
         }
     }
+    if !report.federated_callers.is_empty() {
+        let _ = write!(
+            out,
+            "\ndownstream repos ({}):",
+            report.federated_callers.len()
+        );
+        for fc in report.federated_callers.iter().take(8) {
+            let loc = fmt_loc(fc.rel_path.as_deref(), fc.start_line);
+            let _ = write!(
+                out,
+                "\n  [{}] {} ({loc}) [{}]",
+                fc.repo_name, fc.label, fc.relation_type
+            );
+        }
+    }
     out
 }
 
@@ -672,20 +737,32 @@ pub fn format_cut(report: &CutReport) -> String {
         if report.truncated { " (truncated)" } else { "" },
         report.bridge_count
     );
+    if let Some(ref ind) = report.indirect_cone_summary {
+        let _ = write!(out, " | {ind}");
+    }
     if !report.min_cut_sets.is_empty() {
+        let mut label_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for set in &report.min_cut_sets {
+            for n in set {
+                *label_counts.entry(n.label.as_str()).or_insert(0) += 1;
+            }
+        }
         let _ = write!(out, "\nmin cut sets ({}):", report.min_cut_sets.len());
         for set in &report.min_cut_sets {
             let parts: Vec<String> = set
                 .iter()
                 .map(|n| {
-                    format!(
-                        "{} ({})",
-                        n.label,
-                        fmt_loc(n.rel_path.as_deref(), n.start_line)
-                    )
+                    let is_dup = label_counts.get(n.label.as_str()).copied().unwrap_or(0) > 1;
+                    format_qualified_node(n, is_dup)
                 })
                 .collect();
             let _ = write!(out, "\n  [{}]", parts.join(", "));
+        }
+    }
+    if !report.condensed_dag.is_empty() {
+        let _ = write!(out, "\ncondensed dag ({}):", report.condensed_dag.len());
+        for line in report.condensed_dag.iter().take(10) {
+            let _ = write!(out, "\n  {line}");
         }
     }
     if !report.articulation_points.is_empty() {
@@ -1018,13 +1095,20 @@ pub fn format_evidence(report: &crate::model::EvidenceSummaryReport) -> String {
             .collect();
         let _ = write!(out, " | {}", parts.join(", "));
     }
+    if report.promoted_edges > 0 || report.cleared_possible_edges > 0 {
+        let _ = write!(
+            out,
+            " | promoted={} cleared_possible={}",
+            report.promoted_edges, report.cleared_possible_edges
+        );
+    }
     for h in report.hotspots.iter().take(15) {
         let _ = write!(out, "\n  {h}");
     }
     out
 }
 
-/// Formats a shortest path with consecutive same-file path elision.
+/// Formats a shortest path with basename-qualified same-file locations (never bare `:line`).
 #[must_use]
 pub fn format_path(result: &CallPathResult) -> String {
     if !result.reachable {
@@ -1035,7 +1119,10 @@ pub fn format_path(result: &CallPathResult) -> String {
     for node in &result.nodes {
         let cur_path = node.rel_path.as_deref();
         let loc = match (cur_path, node.start_line) {
-            (Some(p), Some(line)) if prev_path == Some(p) => format!(":{line}"),
+            (Some(p), Some(line)) if prev_path == Some(p) => {
+                let base = p.rsplit('/').next().unwrap_or(p);
+                format!("{base}:{line}")
+            }
             (Some(p), Some(line)) => format!("{p}:{line}"),
             _ => "unresolved".to_owned(),
         };
@@ -1047,6 +1134,18 @@ pub fn format_path(result: &CallPathResult) -> String {
         let _ = write!(out, "\n{b}");
     }
     out
+}
+
+fn format_qualified_node(node: &HopNode, force_qualify: bool) -> String {
+    let short = force_qualify || node.label.len() <= 3;
+    match (node.rel_path.as_deref(), node.start_line) {
+        (Some(p), Some(line)) if short => {
+            let base = p.rsplit('/').next().unwrap_or(p);
+            format!("{} ({base}:{line})", node.label)
+        }
+        (Some(p), Some(line)) => format!("{} ({p}:{line})", node.label),
+        _ => format!("{} (unresolved)", node.label),
+    }
 }
 
 fn append_grouped_edges(

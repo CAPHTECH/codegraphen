@@ -203,6 +203,20 @@ pub fn compute_impact_full(
         }
     }
 
+    let rev_graph = hg_advanced::ReverseCallGraph::load(db)?;
+    let (behavioral_equiv_members, transitive_candidates) =
+        hg_advanced::compute_behavioral_equiv_class(
+            db,
+            &rev_graph,
+            &target_id,
+            &definite_prod_callers,
+        )?;
+    for tc in transitive_candidates {
+        if tc.id != target_id && seen_cand.insert((tc.id.clone(), tc.relation_type.clone())) {
+            candidate_callers.push(tc);
+        }
+    }
+
     let skipped_files = db.load_skipped_files()?;
     let unindexed_extensions = db.load_unindexed_extensions()?;
 
@@ -428,7 +442,6 @@ pub fn compute_impact_full(
 
     let definite_id_set: BTreeSet<String> = all_callers.iter().map(|n| n.id.clone()).collect();
     let has_incomplete_index = !skipped_files.is_empty() || !unindexed_extensions.is_empty();
-    let rev_graph = hg_advanced::ReverseCallGraph::load(db)?;
     let abs = hg_advanced::propagate_abstract_impact_with_graph(
         db,
         &rev_graph,
@@ -458,6 +471,29 @@ pub fn compute_impact_full(
         blocking_count == 0,
     ));
 
+    let repo_root_buf = db
+        .load_repo_root()
+        .ok()
+        .flatten()
+        .map(std::path::PathBuf::from);
+    let mut all_linked = Vec::new();
+    if let Some(ref root) = repo_root_buf {
+        all_linked.extend(crate::config::RepoConfig::load(root, &[]).linked_repos);
+    }
+    let crate_hints: Vec<String> = target_path
+        .as_deref()
+        .and_then(|p| p.strip_prefix("crates/"))
+        .and_then(|r| r.split('/').next())
+        .map(|c| vec![c.to_owned()])
+        .unwrap_or_default();
+    let federated_callers = crate::federation::find_federated_callers(
+        space_id,
+        repo_root_buf.as_deref(),
+        &all_linked,
+        std::slice::from_ref(&target_label),
+        &crate_hints,
+    );
+
     Ok(ImpactReport {
         target_id,
         target_label,
@@ -481,6 +517,8 @@ pub fn compute_impact_full(
         recommended_observations,
         minimal_test_plan,
         soundness_certificate,
+        behavioral_equiv_members,
+        federated_callers,
     })
 }
 

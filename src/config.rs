@@ -49,6 +49,8 @@ pub struct RepoConfig {
     pub spec_extensions: Vec<String>,
     /// Optional architecture invariant rules from `[[invariants]]`.
     pub invariants: Vec<InvariantRuleConfig>,
+    /// Optional linked downstream/peer repository paths for federated impact lookup.
+    pub linked_repos: Vec<String>,
 }
 
 impl Default for RepoConfig {
@@ -59,6 +61,7 @@ impl Default for RepoConfig {
                 .map(|s| (*s).to_owned())
                 .collect(),
             invariants: Vec::new(),
+            linked_repos: Vec::new(),
         }
     }
 }
@@ -70,12 +73,14 @@ impl RepoConfig {
     pub fn load(repo_root: &Path, extra_spec_exts: &[String]) -> Self {
         let mut exts = Self::default().spec_extensions;
         let mut invariants = Vec::new();
+        let mut linked_repos = Vec::new();
         let config_path = repo_root.join(".codegraphen.toml");
         if let Ok(content) = fs::read_to_string(config_path) {
             for ext in parse_spec_extensions_toml(&content) {
                 push_normalized_ext(&mut exts, &ext);
             }
             invariants = parse_invariants_toml(&content);
+            linked_repos = parse_string_array_toml(&content, "federation", "linked_repos");
         }
         for ext in extra_spec_exts {
             push_normalized_ext(&mut exts, ext);
@@ -83,6 +88,7 @@ impl RepoConfig {
         Self {
             spec_extensions: exts,
             invariants,
+            linked_repos,
         }
     }
 }
@@ -154,7 +160,12 @@ fn push_normalized_ext(out: &mut Vec<String>, raw: &str) {
 
 /// Minimal zero-dependency parser for `[spec]\nextensions = ["md", "xry", "fsl"]`.
 fn parse_spec_extensions_toml(content: &str) -> Vec<String> {
-    let mut in_spec = false;
+    parse_string_array_toml(content, "spec", "extensions")
+}
+
+/// Minimal zero-dependency parser for `[<section>]\n<field> = ["a", "b"]`.
+fn parse_string_array_toml(content: &str, target_section: &str, target_key: &str) -> Vec<String> {
+    let mut in_section = false;
     let mut collecting_array = false;
     let mut buf = String::new();
     for raw_line in content.lines() {
@@ -164,11 +175,11 @@ fn parse_spec_extensions_toml(content: &str) -> Vec<String> {
         }
         if line.starts_with('[') && line.ends_with(']') {
             let section = line[1..line.len() - 1].trim();
-            in_spec = section == "spec";
+            in_section = section == target_section;
             collecting_array = false;
             continue;
         }
-        if !in_spec {
+        if !in_section {
             continue;
         }
         if collecting_array {
@@ -180,7 +191,7 @@ fn parse_spec_extensions_toml(content: &str) -> Vec<String> {
             continue;
         }
         if let Some((key, val)) = line.split_once('=') {
-            if key.trim() == "extensions" {
+            if key.trim() == target_key {
                 buf.push_str(val.trim());
                 if val.contains(']') {
                     break;

@@ -1523,8 +1523,8 @@ fn build_dbsp_report(db: &CodeGraphDb, max_edges: usize) -> Result<DbspSummary> 
     ))
 }
 
-/// Ingests LCOV, SCIP/LSP JSON, or generic witness JSON into `evidence_records`,
-/// or summarizes persisted evidence with Bayesian confidence aggregation.
+/// Ingests LCOV, SCIP/LSP JSON, binary SCIP (`index.scip`), or generic witness JSON into
+/// `evidence_records`, promoting high-confidence SCIP edges into primary `hg_incidences`.
 pub fn run_evidence(
     db: &CodeGraphDb,
     action: &str,
@@ -1537,41 +1537,75 @@ pub fn run_evidence(
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     if action == "ingest" {
-        let path = file_path.ok_or_else(|| {
-            CodeGraphenError::InvalidInput("`path` is required for evidence ingest".to_owned())
-        })?;
-        let fmt = format.unwrap_or("witness");
-        let uri = path.to_string_lossy().to_string();
-        let records = if fmt == "scip" {
-            let bytes = std::fs::read(path)?;
-            let index = crate::scip::decode_scip_index(&bytes)?;
-            crate::scip::scip_index_to_evidence(db, &index, &uri, now)?
-        } else {
-            let raw = std::fs::read_to_string(path)?;
-            match fmt {
-                "lcov" => parse_lcov_evidence(db, &raw, &uri, now)?,
-                "scip-json" | "lsp-calls" | "witness" => {
-                    parse_json_evidence(db, &raw, fmt, &uri, now)?
-                }
-                other => {
-                    return Err(CodeGraphenError::InvalidInput(format!(
-                        "unsupported evidence format {other:?}: expected lcov|scip|scip-json|lsp-calls|witness"
-                    )));
-                }
-            }
-        };
-        for rec in &records {
-            db.upsert_evidence_record(rec)?;
-        }
-        return build_evidence_summary(db, "ingest", records.len(), limit);
+        let records = load_and_store_evidence(db, format, file_path, now)?;
+        return build_evidence_summary(db, "ingest", records.len(), limit, 0, 0);
     }
     if action == "summary" {
         let count = db.count_evidence_records()?;
-        return build_evidence_summary(db, "summary", count, limit);
+        return build_evidence_summary(db, "summary", count, limit, 0, 0);
     }
     Err(CodeGraphenError::InvalidInput(format!(
         "unknown evidence action {action:?}: expected ingest|summary"
     )))
+}
+
+/// Mutable variant of [`run_evidence`] that also promotes high-confidence SCIP edges into
+/// primary `hg_incidences` (clearing redundant `possible_calls` while keeping `Unreviewed`).
+pub fn run_evidence_mut(
+    db: &mut CodeGraphDb,
+    space_id: &Id,
+    action: &str,
+    format: Option<&str>,
+    file_path: Option<&Path>,
+    limit: usize,
+) -> Result<EvidenceSummaryReport> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if action == "ingest" {
+        let records = load_and_store_evidence(db, format, file_path, now)?;
+        let (promoted, cleared) = if format == Some("scip") {
+            db.promote_scip_edges(space_id, &records)?
+        } else {
+            (0, 0)
+        };
+        return build_evidence_summary(db, "ingest", records.len(), limit, promoted, cleared);
+    }
+    run_evidence(db, action, format, file_path, limit)
+}
+
+fn load_and_store_evidence(
+    db: &CodeGraphDb,
+    format: Option<&str>,
+    file_path: Option<&Path>,
+    now: i64,
+) -> Result<Vec<EvidenceRecord>> {
+    let path = file_path.ok_or_else(|| {
+        CodeGraphenError::InvalidInput("`path` is required for evidence ingest".to_owned())
+    })?;
+    let fmt = format.unwrap_or("witness");
+    let uri = path.to_string_lossy().to_string();
+    let records = if fmt == "scip" {
+        let bytes = std::fs::read(path)?;
+        let index = crate::scip::decode_scip_index(&bytes)?;
+        crate::scip::scip_index_to_evidence(db, &index, &uri, now)?
+    } else {
+        let raw = std::fs::read_to_string(path)?;
+        match fmt {
+            "lcov" => parse_lcov_evidence(db, &raw, &uri, now)?,
+            "scip-json" | "lsp-calls" | "witness" => parse_json_evidence(db, &raw, fmt, &uri, now)?,
+            other => {
+                return Err(CodeGraphenError::InvalidInput(format!(
+                    "unsupported evidence format {other:?}: expected lcov|scip|scip-json|lsp-calls|witness"
+                )));
+            }
+        }
+    };
+    for rec in &records {
+        db.upsert_evidence_record(rec)?;
+    }
+    Ok(records)
 }
 
 fn parse_lcov_evidence(
@@ -1668,6 +1702,8 @@ fn build_evidence_summary(
     action: &str,
     count: usize,
     limit: usize,
+    promoted_edges: usize,
+    cleared_possible_edges: usize,
 ) -> Result<EvidenceSummaryReport> {
     let records = db.list_evidence_records(limit.max(20))?;
     let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
@@ -1693,5 +1729,7 @@ fn build_evidence_summary(
         distinct_symbols: syms.len(),
         by_kind,
         hotspots,
+        promoted_edges,
+        cleared_possible_edges,
     })
 }

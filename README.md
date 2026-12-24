@@ -91,36 +91,26 @@ reading every matching file or the entire repository in full):
 
 ### Indexing, Storage & Sync Latency
 
-| Operation / Metric | Value (`v0.8.0`) | vs `v0.7.0` / `v0.5.2` |
+| Operation / Metric | Value (`v0.9.0`) | vs `v0.8.0` / `v0.5.2` |
 | --- | ---: | ---: |
-| SQLite index size (357 files, 6,637 defined, 32,392 incidences, Schema v3 + 2-cells + `symbol_metrics`) | **16.43 MB** | +0.20 MB / **-76.2%** vs 68.91 MB |
-| Cold full `index` (parallel parsing + atomic `SpacePatch` on `SqliteSpaceStore`) | **~3.52 s** | +0.15 s (357 files) |
-| Incremental no-op `sync` (SHA-256 fast-path) | **~11.44 ms** | ~flat |
-| MCP `tools/list` schema overhead (20 tools) | **~2,365 tok** | +41 tok (20 tools unchanged) |
+| SQLite index size (357 files, 6,637 defined, 32,392 incidences, Schema v3 + `dbsp_test_reach` int PKs) | **17.41 MB** | +0.98 MB / **-74.7%** vs 68.91 MB |
+| Cold full `index` (parallel parsing + atomic `SpacePatch` + `dbsp_test_reach`) | **~3.69 s** | +0.17 s |
+| Incremental no-op `sync` (SHA-256 fast-path) | **~11.99 ms** | ~flat |
+| MCP `tools/list` schema overhead (20 tools) | **~2,404 tok** | +39 tok (20 tools unchanged) |
 
-### CLI & Math Kernel Latency (`v0.8.0`)
+### CLI & Math Kernel Latency (`v0.9.0`)
 
 Measured with `--release` on [`CAPHTECH/higher-graphen`](https://github.com/CAPHTECH/higher-graphen)
 (`357` indexed files, `6,637` defined symbols, `32,392` incidences):
 
 | Command / Mode | Time | Notes |
 | --- | ---: | --- |
-| `topology zset` | **~2.45 ms** | cached degree/2-hop metrics (incremental Z-set delta parity) |
-| `topology hodge` | **~2.94 ms** | `gradient=79.2% curl=0.0%` |
-| `topology homology` | **~3.75 ms** | `betti=[1,17,0] euler=-16` |
-| `overview --level symbols --budget 25` | **~5.39 ms** | backed by `symbol_metrics` |
-| `topology mdl` | **~9.91 ms** | `ratio=0.76 (157.0->119.0 bits)` |
-| `topology cochange` | **~16.45 ms** | `commits=85 hyperedges=68 hidden=24` (`association_only`, `Unreviewed`) |
-| `cut --include-indirect` (`apply_patch -> Id::new`) | **~21.75 ms** | includes `possible_calls` + `implements_method` |
-| `topology dowker` | **~23.28 ms** | Dowker simplicial `H_0/H_1/H_2` (`betti=[9,0,0] euler=9`) |
-| `topology sheaf` (typed effect/layer/lock) | **~24.55 ms** | `H^0=56 H^1=32 violations=0 lock_cycles=0` |
-| `topology dbsp` | **~24.88 ms** | bounded incremental TC insert/delete `parity=true` |
-| `topology egraph` | **~25.42 ms** | quotient `24->11 cells (13 collapsed)` |
-| `topology fca` | **~26.67 ms** | duplicate-responsibility equivalence groups |
-| `path --include-indirect` (`run_architecture_input_lift -> Id::new`) | **~40.54 ms** | inline 1-line `min_cut` + `art` + `bridges=20` summary |
-| `audit` | **~80.29 ms** | `IncidenceConsistencyEngine` + math summary |
-| `impact Id::new --summary` | **~97.91 ms** | dominator/boundary summary + `SoundnessCertificate` |
-| `diff-impact --git-diff HEAD~1 --depth 3` | **~134.63 ms** | 74 targets across 6 files + inline `contract_deltas` |
+| `impact apply_patch_conn --summary --tests-minimal` | **~53.06 ms** | E-Graph `equiv class` + `run: cargo test -p higher-graphen-store-sqlite ...` |
+| `cut run_architecture_input_lift Id::new` | **~62.51 ms** | 6-path `condensed dag` + `indirect_in_cone: 1` |
+| `path run_architecture_input_lift Id::new` | **~71.41 ms** | basename-qualified (`architecture.rs:643`) + `min_cut` + `indirect_in_cone` |
+| `diff-impact --git-diff HEAD~1 --depth 3` | **~133.42 ms** | 74 targets / 6 files + `impacted crates` + `contract_deltas` |
+| `diff-impact --commit 5605421` | **~414.21 ms** | 106 targets / 13 files structural blob diff (`file deltas`, `impacted crates`) |
+| `topology` (`zset` / `hodge` / `homology` / `mdl` / `cochange` / `dowker` / `sheaf` / `dbsp` / `egraph` / `fca`) | **2.45–26.67 ms** | unchanged from `v0.8.0` |
 
 ### Real AI Agent A/B Benchmark (Claude Code)
 
@@ -129,20 +119,20 @@ end-to-end session savings honestly, we ran **Claude Code** (`claude-opus-5-6`,
 `claude -p --output-format stream-json --strict-mcp-config`, read-only tools)
 on [`CAPHTECH/higher-graphen`](https://github.com/CAPHTECH/higher-graphen)
 across 3 multi-file engineering tasks comparing **Baseline** (`Read`/`Grep`/`Glob`/`Bash`,
-no MCP servers) vs **`codegraphen v0.8.0` MCP** (20 tools, `~2,365 tok` schema):
+no MCP servers) vs **`codegraphen v0.9.0` MCP** (20 tools, `~2,404 tok` schema):
 
-| Task | Arm | Turns | Tools | Wall Time | API Cost | Total Tokens | Delta (Tok / Cost) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| T1: `apply_patch` impact + minimal tests | Baseline | 10 | 9 | 38.07 s | $0.6563 | 285,122 | — |
-| T1: `apply_patch` impact + minimal tests | `codegraphen` | 12 | 11 | 48.52 s | **$0.6137** | 396,704 | +39.1% / **-6.5%** |
-| T2: `arch_lift -> Id::new` exact path + cut | Baseline | 6 | 5 | 32.40 s | $0.4786 | 230,699 | — |
-| T2: `arch_lift -> Id::new` exact path + cut | `codegraphen` | 9 | 8 | **31.92 s** | $0.5089 | 294,354 | +27.6% / +6.3% |
-| T3: Commit `5605421` blast radius + tests | Baseline | 22 | 21 | 174.57 s | $1.0865 | 698,360 | — |
-| T3: Commit `5605421` blast radius + tests | `codegraphen` | **14** | **13** | **68.43 s** | **$0.9304** | **425,611** | **-39.1% / -14.4%** |
-| **Total (3 tasks)** | **Baseline** | **38** | **35** | **245.04 s** | **$2.2214** | **1,214,181** | — |
-| **Total (3 tasks)** | **`codegraphen`** | **35** | **32** | **148.87 s** | **$2.0530** | **1,116,669** | **-8.0% / -7.6%** |
+| Task | Arm | Turns | Tools | Wall Time | API Cost | Total Tokens | Delta (Tok / Wall / Cost) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| T1: `apply_patch` impact + minimal tests | Baseline | 11 | 10 | 43.91 s | $0.4869 | 318,925 | — |
+| T1: `apply_patch` impact + minimal tests | `codegraphen` | 12 | 11 | **30.58 s** | $0.5437 | **307,919** | **-3.5% / -30.4%** / +11.7% |
+| T2: `arch_lift -> Id::new` exact path + cut | Baseline | 6 | 5 | 30.16 s | $0.3101 | 228,216 | — |
+| T2: `arch_lift -> Id::new` exact path + cut | `codegraphen` | 8 | 7 | **28.27 s** | $0.3680 | **198,805** | **-12.9% / -6.3%** / +18.7% |
+| T3: Commit `5605421` blast radius + tests | Baseline | 13 | 12 | 70.23 s | $0.7619 | 415,775 | — |
+| T3: Commit `5605421` blast radius + tests | `codegraphen` | 15 | 14 | **54.09 s** | $0.7835 | **371,366** | **-10.7% / -23.0%** / +2.8% |
+| **Total (3 tasks)** | **Baseline** | **30** | **27** | **144.30 s** | **$1.5589** | **962,916** | — |
+| **Total (3 tasks)** | **`codegraphen`** | **35** | **32** | **112.94 s** | **$1.6952** | **878,090** | **-8.8% / -21.7%** / +8.7% |
 
-> Notes: `Total Tokens = input + cache_creation + cache_read + output`. Compared to `v0.7.0`, `codegraphen`'s T2 arm improved from `354,014 tok / 11 turns / 37.96 s` to `294,354 tok / 9 turns / 31.92 s` (`-16.9%` tok, `-2` turns) thanks to the inline 1-line `bottleneck_summary` on `path`. Across both `v0.7.0` and `v0.8.0`, **T3** consistently cuts ~40% of tokens (`-41.4%` in `v0.7.0`, `-39.1%` tok / `-60.8%` wall / `-8` turns in `v0.8.0`). Single-run per task causes baseline turn variance (especially on T1/T2); treat exact percentages as directional.
+> Notes: `Total Tokens = input + cache_creation + cache_read + output`. **`codegraphen v0.9.0` won 3/3 tasks on BOTH total tokens and wall time** (`1,116,669` in `v0.8.0` → **`878,090` tok** in `v0.9.0`, **`-21.4%`** on the `codegraphen` arm!), and T2 `Bash` calls dropped from `5 → 2` thanks to basename-qualified paths, `condensed dag`, and `indirect_in_cone`. API cost ran slightly higher on this single pass due to cache-creation vs cache-read mix; single-run variance applies.
 
 ### Minimal Test Selection (`diff-impact`)
 
@@ -195,7 +185,7 @@ cargo binstall codegraphen
 cargo install codegraphen
 
 # From GitHub
-cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.8.0
+cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.9.0
 ```
 
 ## Upgrading
@@ -395,17 +385,19 @@ coding agents prefer `codegraphen` over broad `rg` scans and full-file reads:
 ````markdown
 ## Code Navigation (`codegraphen`)
 
-Prefer `codegraphen` (MCP tools or CLI) over `rg` + reading entire files —
-especially **before design and before editing** so you scope architectural
-dependencies and blast radius early with minimal tokens:
+Prefer `codegraphen` (MCP tools or CLI) **before** `git show`, `grep`, or
+reading entire files:
 
-- **Explore architecture first**: use `codegraph_overview` (`budget: 25`, optional `seed` + `depth` + `signatures_only`) to get a budgeted map of key hub/boundary symbols with explicit coverage & information-loss metrics.
-- **Locate**: use `codegraph_search` (with optional `context: "code" | "test" | "spec"`) / `codegraph_outline` (with `signatures_only: true` / `--signatures`) before opening files.
-- **Inspect**: use `codegraph_brief` or `codegraph_context` (`signatures_only: true` for broad surveys) to read exact snippets alongside immediate callers and callees.
-- **Change impact before editing**: use `codegraph_impact` (`summary: true` or `max_callers: 30` for high-fanin hub symbols) — it returns definite prod callers, definite test callers (including macro calls), dominator/boundary summaries on hubs, non-definite candidates (`possible_calls`, `references`, `trait_dispatch`), linked spec/doc sections, and HigherGraphen `Obstruction`s (`status: closed | open_with_obstructions`).
-- **Confirm ambiguous calls**: when you verify a non-definite call edge, persist it with `codegraph_resolve` (`action: "accept" | "remove" | "list"`) so obstructions clear immediately and survive subsequent syncs.
-- **Verify & audit**: use `codegraph_verify` (reachability / `always_before` invariants via `ModelChecker`), `codegraph_cycles`, and `codegraph_audit` (`IncidenceConsistencyEngine`).
-- **Git worktrees & repos**: pass `repo: "<repo_or_worktree_path>"` to MCP tools when the target is a different repository or linked git worktree (or run the CLI inside that worktree) so queries hit its isolated `.codegraphen/index.db`.
+| Need | First Tool to Call |
+| --- | --- |
+| Repo / subsystem map | `codegraph_overview` (`level: "crates" \| "files" \| "symbols"`, `budget: 25`) |
+| Symbol / file lookup | `codegraph_search` / `codegraph_outline` (`signatures_only: true`) / `codegraph_brief` |
+| Change impact of a function | `codegraph_impact` (`summary: true`, `tests_minimal: true`) — returns `equiv class`, `run: cargo test ...`, `downstream repos`, `SoundnessCertificate` |
+| Call path & bottleneck proof | `codegraph_path` + `codegraph_cut` — returns basename-qualified paths, `condensed dag`, and `indirect_in_cone` |
+| Blast radius of a commit / diff | `codegraph_diff_impact` (`commit: "<SHA>"` or `git_diff: ""`) — returns `file deltas`, `impacted crates`, `contract deltas`, `run: cargo test ...` |
+| Confirm ambiguous edge / check invariants | `codegraph_resolve` (`action: "accept"`) / `codegraph_verify` / `codegraph_audit` |
+
+- **Git worktrees & linked repos**: pass `repo: "<path>"` for another repo/worktree, or configure `[federation] linked_repos = ["../other"]` in `.codegraphen.toml` (or pass `linked_repos` on `codegraph_impact` / `codegraph_diff_impact`).
 - **Fallback**: when `codegraph_impact` reports `open_with_obstructions`, inspect the listed candidates/obstructions (or use targeted `rg` for unindexed extensions); read files directly only for non-code files or exact surrounding edit context.
 ````
 

@@ -249,6 +249,43 @@ impl CodeGraphQuery {
         )
     }
 
+    /// Variant of [`Self::impact_full`] merging extra `--link-repo` federated repositories.
+    #[allow(clippy::too_many_arguments)]
+    pub fn impact_with_federation(
+        &self,
+        target: &str,
+        max_depth: usize,
+        max_callers: Option<usize>,
+        summary: bool,
+        tests_minimal: bool,
+        repo_root: Option<&Path>,
+        extra_linked_repos: &[String],
+    ) -> Result<ImpactReport> {
+        let mut rep = self.impact_full(target, max_depth, max_callers, summary, tests_minimal)?;
+        if !extra_linked_repos.is_empty() {
+            let crate_hints: Vec<String> = rep
+                .target_path
+                .as_deref()
+                .and_then(|p| p.strip_prefix("crates/"))
+                .and_then(|r| r.split('/').next())
+                .map(|c| vec![c.to_owned()])
+                .unwrap_or_default();
+            let extra = crate::federation::find_federated_callers(
+                &self.space_id,
+                repo_root,
+                extra_linked_repos,
+                std::slice::from_ref(&rep.target_label),
+                &crate_hints,
+            );
+            for fc in extra {
+                if !rep.federated_callers.contains(&fc) {
+                    rep.federated_callers.push(fc);
+                }
+            }
+        }
+        Ok(rep)
+    }
+
     /// Computes a budgeted hierarchical overview via `higher_graphen_projection::project_budgeted_in`.
     pub fn overview(
         &self,
@@ -457,16 +494,29 @@ impl CodeGraphQuery {
                     )
                     .ok()
                     .map(|c| {
+                        let mut counts: std::collections::BTreeMap<&str, usize> =
+                            std::collections::BTreeMap::new();
+                        for s in &c.min_cut_sets {
+                            for n in s {
+                                *counts.entry(n.label.as_str()).or_insert(0) += 1;
+                            }
+                        }
+                        let qual = |n: &HopNode| -> String {
+                            let is_dup = counts.get(n.label.as_str()).copied().unwrap_or(0) > 1
+                                || n.label.len() <= 3;
+                            match (n.rel_path.as_deref(), n.start_line) {
+                                (Some(p), Some(line)) if is_dup => {
+                                    let base = p.rsplit('/').next().unwrap_or(p);
+                                    format!("{} ({base}:{line})", n.label)
+                                }
+                                _ => n.label.clone(),
+                            }
+                        };
                         let cuts: Vec<String> = c
                             .min_cut_sets
                             .iter()
                             .take(2)
-                            .map(|s| {
-                                s.iter()
-                                    .map(|n| n.label.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join("+")
-                            })
+                            .map(|s| s.iter().map(qual).collect::<Vec<_>>().join("+"))
                             .collect();
                         let arts: Vec<&str> = c
                             .articulation_points
@@ -474,8 +524,13 @@ impl CodeGraphQuery {
                             .take(4)
                             .map(|n| n.label.as_str())
                             .collect();
+                        let ind_part = c
+                            .indirect_cone_summary
+                            .as_deref()
+                            .map(|s| format!(" | {s}"))
+                            .unwrap_or_default();
                         format!(
-                            "min_cut=[{}] art=[{}] bridges={}",
+                            "min_cut=[{}] art=[{}] bridges={}{ind_part}",
                             cuts.join(", "),
                             arts.join(", "),
                             c.bridge_count
@@ -582,7 +637,53 @@ impl CodeGraphQuery {
         max_tests: Option<usize>,
         include_topology: bool,
     ) -> Result<DiffImpactReport> {
-        let mut report = self.diff_impact(repo_root, targets, git_ref, max_depth, max_tests)?;
+        self.diff_impact_full(
+            repo_root,
+            targets,
+            git_ref,
+            None,
+            max_depth,
+            max_tests,
+            include_topology,
+            &[],
+        )
+    }
+
+    /// Computes unified `diff-impact` supporting `--commit <SHA>`, structural commit diffs,
+    /// federation `--link-repo`, and optional topology drift.
+    #[allow(clippy::too_many_arguments)]
+    pub fn diff_impact_full(
+        &self,
+        repo_root: Option<&Path>,
+        targets: &[String],
+        git_ref: Option<&str>,
+        commit: Option<&str>,
+        max_depth: usize,
+        max_tests: Option<usize>,
+        include_topology: bool,
+        extra_linked_repos: &[String],
+    ) -> Result<DiffImpactReport> {
+        let cfg = repo_root
+            .map(|root| RepoConfig::load(root, &[]))
+            .unwrap_or_default();
+        let mut linked_repos = cfg.linked_repos;
+        for r in extra_linked_repos {
+            if !linked_repos.contains(r) {
+                linked_repos.push(r.clone());
+            }
+        }
+        let mut report = hg_advanced::compute_diff_impact_full(
+            &self.db,
+            &self.space_id,
+            repo_root,
+            targets,
+            git_ref,
+            commit,
+            max_depth,
+            max_tests,
+            &cfg.invariants,
+            &linked_repos,
+        )?;
         if include_topology {
             report.topology_drift =
                 crate::hg_math_cmd::compute_topology_drift(&self.db, &self.space_id, git_ref).ok();
@@ -644,6 +745,25 @@ impl CodeGraphQuery {
         limit: usize,
     ) -> Result<crate::model::EvidenceSummaryReport> {
         crate::hg_math_cmd::run_evidence(&self.db, action, format, file_path, limit)
+    }
+
+    /// Mutable variant of [`Self::evidence`] that promotes verified SCIP edges into
+    /// primary `hg_incidences` when ingesting `format: "scip"`.
+    pub fn evidence_mut(
+        &mut self,
+        action: &str,
+        format: Option<&str>,
+        file_path: Option<&Path>,
+        limit: usize,
+    ) -> Result<crate::model::EvidenceSummaryReport> {
+        crate::hg_math_cmd::run_evidence_mut(
+            &mut self.db,
+            &self.space_id,
+            action,
+            format,
+            file_path,
+            limit,
+        )
     }
 
     fn expand_hops(

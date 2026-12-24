@@ -4,6 +4,7 @@
 pub mod analyzer;
 pub mod config;
 pub mod error;
+pub mod federation;
 pub mod format;
 pub mod hg_advanced;
 pub mod hg_math_cmd;
@@ -22,13 +23,13 @@ pub use error::{CodeGraphenError, Result};
 pub use model::{
     AuditMathSummary, AuditReport, CallPathResult, CandidateCaller, CorrespondenceFinding,
     CutReport, CycleWitness, DiffImpactReport, EvidenceRecord, EvidenceSummaryReport,
-    ExtractedFile, ExtractedRelation, ExtractedSymbol, GraphStats, HopNode, ImpactReport,
-    InvariantViolation, MdlOverviewReport, MinimalTestPlan, OverviewEntry, OverviewLossMetrics,
-    OverviewReport, ParseWarning, PathStepNode, RecommendedObservation, RelationEdge,
-    RelationTarget, ResolutionMutationResult, ResolutionRecord, ScenarioReport, SearchHit,
-    SelectedTest, SoundnessCertificate, SpecLink, SymbolBrief, SymbolContext, SymbolKind,
-    SymbolPayload, SymbolRefTarget, SyncReport, TopologyDriftSummary, TopologyReport, VerifyReport,
-    WhyChain,
+    ExtractedFile, ExtractedRelation, ExtractedSymbol, FederatedCaller, GraphStats, HopNode,
+    ImpactReport, InvariantViolation, MdlOverviewReport, MinimalTestPlan, OverviewEntry,
+    OverviewLossMetrics, OverviewReport, ParseWarning, PathStepNode, RecommendedObservation,
+    RelationEdge, RelationTarget, ResolutionMutationResult, ResolutionRecord, ScenarioReport,
+    SearchHit, SelectedTest, SoundnessCertificate, SpecLink, SymbolBrief, SymbolContext,
+    SymbolKind, SymbolPayload, SymbolRefTarget, SyncReport, TopologyDriftSummary, TopologyReport,
+    VerifyReport, WhyChain,
 };
 pub use query::CodeGraphQuery;
 pub use reasoning::DEFAULT_IMPACT_MAX_CALLERS;
