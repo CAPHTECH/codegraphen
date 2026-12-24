@@ -338,3 +338,258 @@ fn mcp_serves_diff_impact_cut_and_overview_levels() {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn callers_reports_omitted_non_definite_candidate_count() {
+    let dir = temp_dir("callers_omitted_cands");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        "src/lib.rs",
+        r#"
+pub struct Locator;
+impl Locator {
+    pub fn python_loc(&self) {}
+}
+
+pub fn typed_caller(l: &Locator) {
+    l.python_loc();
+}
+
+pub fn untyped_caller<T>(x: T) {
+    x.python_loc();
+}
+"#,
+    );
+
+    sync_repository(&repo, &db, &registry).expect("sync");
+    let q = CodeGraphQuery::open(&db).expect("query");
+    let (nodes, omitted_tests, omitted_candidates) = q
+        .callers_with_notes("Locator::python_loc", "calls", 2, false)
+        .expect("callers_with_notes");
+    assert!(nodes.iter().any(|n| n.label == "typed_caller"));
+    assert_eq!(omitted_tests, 0);
+    assert_eq!(omitted_candidates, 1);
+
+    let text = codegraphen::format::format_hops_grouped_with_notes(
+        &nodes,
+        omitted_tests,
+        omitted_candidates,
+    );
+    assert!(
+        text.contains("(+1 non-definite candidate caller(s) omitted; use `impact` to inspect)"),
+        "unexpected callers text:\n{text}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cli_diff_impact_accepts_valueless_git_diff_flag() {
+    let dir = temp_dir("cli_git_diff");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        "src/lib.rs",
+        "pub fn alpha() -> i32 { 1 }\npub fn caller() -> i32 { alpha() }\n",
+    );
+    assert!(Command::new("git")
+        .args(["-C", repo.to_str().unwrap(), "init"])
+        .status()
+        .expect("git init")
+        .success());
+    assert!(Command::new("git")
+        .args([
+            "-C",
+            repo.to_str().unwrap(),
+            "config",
+            "user.email",
+            "test@example.com",
+        ])
+        .status()
+        .expect("git email")
+        .success());
+    assert!(Command::new("git")
+        .args([
+            "-C",
+            repo.to_str().unwrap(),
+            "config",
+            "user.name",
+            "Test User",
+        ])
+        .status()
+        .expect("git name")
+        .success());
+    assert!(Command::new("git")
+        .args(["-C", repo.to_str().unwrap(), "add", "."])
+        .status()
+        .expect("git add")
+        .success());
+    assert!(Command::new("git")
+        .args(["-C", repo.to_str().unwrap(), "commit", "-m", "init"])
+        .status()
+        .expect("git commit")
+        .success());
+
+    // Modify working tree without committing or staging, then re-sync.
+    write(
+        &repo,
+        "src/lib.rs",
+        "pub fn alpha() -> i32 { 2 }\npub fn caller() -> i32 { alpha() }\n",
+    );
+    sync_repository(&repo, &db, &registry).expect("sync");
+
+    let bin = env!("CARGO_BIN_EXE_codegraphen");
+    let out = Command::new(bin)
+        .args([
+            "--db",
+            db.to_str().unwrap(),
+            "--repo",
+            repo.to_str().unwrap(),
+            "diff-impact",
+            "--git-diff",
+        ])
+        .output()
+        .expect("run diff-impact --git-diff");
+    assert!(
+        out.status.success(),
+        "diff-impact --git-diff failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("diff-impact [git_diff]") && stdout.contains("alpha"),
+        "expected alpha in diff-impact output:\n{stdout}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn minimal_tests_reaches_deep_and_possible_call_tests_without_hub_weight_drowning() {
+    let dir = temp_dir("minimal_tests_deep");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        "src/lib.rs",
+        r#"
+pub fn core_a() {}
+pub fn hop1() { core_a(); }
+pub fn hop2() { hop1(); }
+pub fn hop3() { hop2(); }
+pub fn hop4() { hop3(); }
+
+#[test]
+fn deep_integration_test() {
+    hop4();
+}
+
+pub struct Dyn;
+impl Dyn {
+    pub fn core_b(&self) {}
+}
+
+pub fn via_generic<T>(x: T) {
+    x.core_b();
+}
+
+#[test]
+fn possible_call_test() {
+    via_generic(Dyn);
+}
+"#,
+    );
+
+    sync_repository(&repo, &db, &registry).expect("sync");
+    let q = CodeGraphQuery::open(&db).expect("query");
+    let rep = q
+        .diff_impact(
+            Some(&repo),
+            &["core_a".to_owned(), "Dyn::core_b".to_owned()],
+            None,
+            2,
+            None,
+        )
+        .expect("diff_impact");
+    let plan = &rep.minimal_test_plan;
+    assert_eq!(plan.direct_targets_total, 2);
+    assert_eq!(
+        plan.direct_targets_covered, 2,
+        "expected both deep and possible_calls targets covered: {plan:?}"
+    );
+    let selected: Vec<&str> = plan
+        .selected_tests
+        .iter()
+        .map(|t| t.label.as_str())
+        .collect();
+    assert!(
+        selected.contains(&"deep_integration_test"),
+        "missing depth-5 test: {selected:?}"
+    );
+    assert!(
+        selected.contains(&"possible_call_test"),
+        "missing possible_calls test: {selected:?}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn voi_next_best_check_always_has_positive_gain_even_for_high_conf_candidates() {
+    let dir = temp_dir("voi_positive_gain");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        "src/lib.rs",
+        r#"
+pub fn helper(x: i32) -> i32 { x + 1 }
+
+pub struct Runner;
+impl Runner {
+    pub fn invoke(&self) {}
+}
+
+pub fn ref_user(v: Option<i32>) -> Option<i32> {
+    v.map(helper)
+}
+
+pub fn dyn_user<T>(x: T) {
+    x.invoke();
+}
+"#,
+    );
+
+    sync_repository(&repo, &db, &registry).expect("sync");
+    let q = CodeGraphQuery::open(&db).expect("query");
+
+    for sym in ["helper", "Runner::invoke"] {
+        let imp = q.impact(sym, 2).expect("impact");
+        assert!(
+            !imp.recommended_observations.is_empty(),
+            "expected VOI recommendation for {sym}"
+        );
+        let top = &imp.recommended_observations[0];
+        assert!(
+            top.expected_information_gain > 0.0,
+            "expected positive VOI gain for {sym}, got {top:?}"
+        );
+        assert!(
+            top.net_value > 0.0,
+            "expected positive net value for {sym}, got {top:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(dir);
+}

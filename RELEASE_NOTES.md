@@ -1,5 +1,33 @@
 # Release Notes
 
+## v0.5.1
+
+Fixes 4 field-report findings on `v0.5.0` (`EXTRACTOR_VERSION = "8"`,
+auto-rebuilds existing indexes):
+
+1. **`callers` reports omitted non-definite candidates**:
+   - Added `count_direct_candidate_callers` and `callers_with_notes` so CLI
+     `callers` and MCP `codegraph_callers` print
+     `(+N non-definite candidate caller(s) omitted; use \`impact\` to inspect)`
+     when unknown-receiver `.f()`, `references`, trait dispatch, or unresolved
+     same-name calls exist.
+2. **Value-less `diff-impact --git-diff`**:
+   - Configured `--git-diff` with `num_args = 0..=1, default_missing_value = ""`
+     and merged both unstaged and staged (`--cached`) diffs when no ref is
+     supplied.
+3. **Deeper, balanced `minimal tests` selection**:
+   - Preloads test IDs once, raises reverse depth to `max_depth.max(6)` and
+     per-target node cap to `2,000`, traverses `possible_calls` and
+     `references` (at step cost `3` vs `1` for definite `calls`), caps
+     additional depth-1 prod callers in the universe at `30` (weight `2` vs `10`
+     for direct targets), and reports `targets X/Y` alongside weight coverage.
+4. **VOI `next best check` non-zero `gain` & honest candidate confidence**:
+   - Single-candidate `possible_calls` / soft edges now carry `0.50` confidence
+     instead of `0.95`, and `recommend_next_observations` uses
+     `posterior = 0.999` with priors clamped (`references <= 0.75`, others
+     `<= 0.90`) so confirming any non-definite candidate yields strictly
+     positive `expected_information_gain`.
+
 ## v0.5.0
 
 Unlocks all five previously unused HigherGraphen reasoning/structural engines,

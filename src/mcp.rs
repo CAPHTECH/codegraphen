@@ -392,9 +392,13 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
             let depth = opt_usize(args, "depth", 3);
             let relation = opt_str(args, "relation").unwrap_or("calls");
             let include_tests = opt_bool(args, "include_tests", false);
-            let (nodes, omitted_tests) =
-                query.callers_with_omitted(target, relation, depth, include_tests)?;
-            Ok(format::format_hops_grouped_with_note(&nodes, omitted_tests))
+            let (nodes, omitted_tests, omitted_candidates) =
+                query.callers_with_notes(target, relation, depth, include_tests)?;
+            Ok(format::format_hops_grouped_with_notes(
+                &nodes,
+                omitted_tests,
+                omitted_candidates,
+            ))
         }
         "codegraph_callees" => {
             let target = req_str(args, "target")?;

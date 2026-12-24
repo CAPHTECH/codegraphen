@@ -63,7 +63,7 @@ const DEPENDS_SOURCE_URI: &str = "codegraphen://depends";
 /// Bump whenever AST extraction, symbol IDs, edge semantics, context mapping, or
 /// storage schema change so existing `.codegraphen/index.db` files rebuild cleanly
 /// on the next sync.
-pub const EXTRACTOR_VERSION: &str = "7";
+pub const EXTRACTOR_VERSION: &str = "8";
 
 struct DiskFile {
     rel_path: String,
@@ -2755,7 +2755,12 @@ fn resolve_relation(
                 ResolveOutcome::Ambiguous(cands) => {
                     let max_fanout = if is_soft { 4 } else { 5 };
                     if rel.relation_type == "calls" && cands.len() <= max_fanout {
-                        let conf = Confidence::new((1.0 / cands.len() as f64).clamp(0.05, 0.95))?;
+                        let conf_val = if cands.len() == 1 {
+                            0.50
+                        } else {
+                            (1.0 / cands.len() as f64).clamp(0.05, 0.85)
+                        };
+                        let conf = Confidence::new(conf_val)?;
                         let mut out = Vec::with_capacity(cands.len());
                         for cand_id in cands {
                             if accepted_pairs.contains(&(
@@ -2789,7 +2794,12 @@ fn resolve_relation(
                         }
                         Ok(out)
                     } else if is_soft && cands.len() <= max_fanout {
-                        let conf = Confidence::new((1.0 / cands.len() as f64).clamp(0.05, 0.95))?;
+                        let conf_val = if cands.len() == 1 {
+                            0.50
+                        } else {
+                            (1.0 / cands.len() as f64).clamp(0.05, 0.85)
+                        };
+                        let conf = Confidence::new(conf_val)?;
                         let mut out = Vec::with_capacity(cands.len());
                         for cand_id in cands {
                             let inc_id = Id::new(format!(

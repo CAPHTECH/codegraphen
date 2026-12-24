@@ -166,6 +166,20 @@ impl CodeGraphQuery {
         max_depth: usize,
         include_tests: bool,
     ) -> Result<(Vec<HopNode>, usize)> {
+        let (nodes, omitted_tests, _) =
+            self.callers_with_notes(target, relation_type, max_depth, include_tests)?;
+        Ok((nodes, omitted_tests))
+    }
+
+    /// Expands reverse callers and also returns counts of hidden direct test callers and
+    /// omitted non-definite candidate callers (when `relation_type == "calls"`).
+    pub fn callers_with_notes(
+        &self,
+        target: &str,
+        relation_type: &str,
+        max_depth: usize,
+        include_tests: bool,
+    ) -> Result<(Vec<HopNode>, usize, usize)> {
         let root_id = self.db.resolve_target_cell(target)?;
         let nodes = self.expand_hops(
             &root_id,
@@ -180,7 +194,13 @@ impl CodeGraphQuery {
         } else {
             self.db.count_direct_test_callers(&root_id, relation_type)?
         };
-        Ok((nodes, omitted_tests))
+        let omitted_candidates = if relation_type == "calls" {
+            self.db
+                .count_direct_candidate_callers(&self.space_id, &root_id)?
+        } else {
+            0
+        };
+        Ok((nodes, omitted_tests, omitted_candidates))
     }
 
     /// Computes a guaranteed HigherGraphen impact report (definite prod/test callers,

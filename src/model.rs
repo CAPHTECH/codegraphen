@@ -752,6 +752,12 @@ pub struct MinimalTestPlan {
     pub covered_weight: u32,
     /// Total universe weight.
     pub total_weight: u32,
+    /// Count of directly changed/target production symbols covered by `selected_tests`.
+    #[serde(default)]
+    pub direct_targets_covered: usize,
+    /// Total directly changed/target production symbols in the universe.
+    #[serde(default)]
+    pub direct_targets_total: usize,
 }
 
 /// Architecture invariant violation from `.codegraphen.toml` `[[invariants]]`.

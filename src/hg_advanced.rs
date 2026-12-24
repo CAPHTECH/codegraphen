@@ -253,13 +253,20 @@ pub fn recommend_next_observations(
     let mut states = Vec::new();
     let mut actions = Vec::new();
     let mut meta_by_action: BTreeMap<Id, (&CandidateCaller, usize)> = BTreeMap::new();
-    let posterior = Confidence::new(0.95)?;
+    // Confirming/resolving a candidate reduces epistemic uncertainty nearly to zero
+    // (H(0.999) ≈ 0.0114), avoiding collision with high-confidence priors (e.g. 0.95).
+    let posterior = Confidence::new(0.999)?;
 
     // Cap to top 25 candidates to keep VOI fast even on very ambiguous hubs.
     for (idx, cand) in candidates.iter().take(25).enumerate() {
         let claim_id = Id::new(format!("claim:obs:{idx}:{}", cand.id))?;
         let action_id = Id::new(format!("action:obs:{idx}:{}", cand.id))?;
-        let prior_val = (f64::from(cand.confidence_pct) / 100.0).clamp(0.05, 0.95);
+        let raw_prior = f64::from(cand.confidence_pct) / 100.0;
+        let prior_val = if cand.relation_type == "references" {
+            raw_prior.clamp(0.10, 0.75)
+        } else {
+            raw_prior.clamp(0.10, 0.90)
+        };
         let prior = Confidence::new(prior_val)?;
         let span = db.load_symbol_span(&cand.id).unwrap_or(20);
         let downstream = count_bounded_callers(db, &cand.id, 2).unwrap_or(0);
@@ -353,8 +360,8 @@ fn count_bounded_callers(db: &CodeGraphDb, root_id: &str, max_depth: usize) -> R
     Ok(visited.len().saturating_sub(1))
 }
 
-/// Computes a minimal test set covering `target_ids` (weight 10) and their depth-1 production
-/// callers (weight 3) using HigherGraphen's [`WeightedCoverageSelector`].
+/// Computes a minimal test set covering `target_ids` (weight 10) and up to 30 of their
+/// depth-1 production callers (weight 2) using HigherGraphen's [`WeightedCoverageSelector`].
 pub fn select_minimal_tests(
     db: &CodeGraphDb,
     target_ids: &[String],
@@ -363,18 +370,32 @@ pub fn select_minimal_tests(
 ) -> Result<MinimalTestPlan> {
     let mut universe_weights: BTreeMap<String, u32> = BTreeMap::new();
     let mut universe_labels: BTreeMap<String, String> = BTreeMap::new();
-    let target_set: BTreeSet<&str> = target_ids.iter().map(String::as_str).collect();
+    let mut direct_target_ids: BTreeSet<String> = BTreeSet::new();
+    let mut extra_callers: Vec<(String, String)> = Vec::new();
 
     for tid in target_ids {
         if let Some(info) = db.load_cell_info(tid)? {
             if !info.is_test {
                 universe_weights.insert(tid.clone(), 10);
                 universe_labels.insert(tid.clone(), info.label);
+                direct_target_ids.insert(tid.clone());
             }
         }
         for caller in db.load_neighbors_for_hops(tid, true, "calls", 1, false, false)? {
-            universe_weights.entry(caller.id.clone()).or_insert(3);
-            universe_labels.entry(caller.id).or_insert(caller.label);
+            extra_callers.push((caller.id, caller.label));
+        }
+    }
+    extra_callers.sort_by(|a, b| a.0.cmp(&b.0));
+    extra_callers.dedup_by(|a, b| a.0 == b.0);
+    let mut added_extra = 0usize;
+    for (cid, clabel) in extra_callers {
+        if added_extra >= 30 {
+            break;
+        }
+        if !universe_weights.contains_key(&cid) {
+            universe_weights.insert(cid.clone(), 2);
+            universe_labels.insert(cid, clabel);
+            added_extra += 1;
         }
     }
 
@@ -386,34 +407,48 @@ pub fn select_minimal_tests(
             uncovered_targets: Vec::new(),
             covered_weight: 0,
             total_weight: 0,
+            direct_targets_covered: 0,
+            direct_targets_total: 0,
         });
     }
 
-    // Map each reaching test cell -> (covered universe IDs, min hop depth, direct hits).
+    let test_ids = db.load_test_cell_ids()?;
+    let eff_depth = max_depth.max(6);
+    let max_nodes = 2_000usize;
+    // Map each reaching test cell -> (covered universe IDs, weighted path cost, direct hits).
     let mut test_covers: BTreeMap<String, (BTreeSet<String>, usize, u32)> = BTreeMap::new();
     for uid in universe_weights.keys() {
-        let mut visited = BTreeSet::new();
-        visited.insert(uid.clone());
-        let mut queue = VecDeque::from([(uid.clone(), 0usize)]);
-        while let Some((cur, depth)) = queue.pop_front() {
-            if depth >= max_depth {
+        let mut best_cost: BTreeMap<String, usize> = BTreeMap::new();
+        best_cost.insert(uid.clone(), 0);
+        let mut queue = VecDeque::from([(uid.clone(), 0usize, 0usize)]);
+        while let Some((cur, depth, cost)) = queue.pop_front() {
+            if depth >= eff_depth {
                 continue;
             }
-            let callers =
-                db.load_neighbors_for_hops(&cur, true, "calls", depth + 1, false, true)?;
-            for node in callers {
-                let is_test = db.load_cell_info(&node.id)?.is_some_and(|i| i.is_test);
-                if is_test {
+            let incoming =
+                db.load_typed_incoming(&cur, &["calls", "possible_calls", "references"])?;
+            for (cid, _kind, _label, rel, _path, _line, _conf, _is_test, _ctx) in incoming {
+                if cid.starts_with("unresolved:") || cid == cur {
+                    continue;
+                }
+                let step_cost = if rel == "calls" { 1 } else { 3 };
+                let next_cost = cost + step_cost;
+                if test_ids.contains(&cid) {
                     let entry = test_covers
-                        .entry(node.id.clone())
+                        .entry(cid.clone())
                         .or_insert_with(|| (BTreeSet::new(), usize::MAX, 0));
-                    if entry.0.insert(uid.clone()) && target_set.contains(uid.as_str()) {
+                    if entry.0.insert(uid.clone()) && direct_target_ids.contains(uid) {
                         entry.2 += 1;
                     }
-                    entry.1 = entry.1.min(depth + 1);
+                    entry.1 = entry.1.min(next_cost);
                 }
-                if visited.insert(node.id.clone()) && visited.len() < 512 {
-                    queue.push_back((node.id, depth + 1));
+                let should_push = match best_cost.get(&cid) {
+                    Some(&prev) => next_cost < prev,
+                    None => best_cost.len() < max_nodes,
+                };
+                if should_push {
+                    best_cost.insert(cid.clone(), next_cost);
+                    queue.push_back((cid, depth + 1, next_cost));
                 }
             }
         }
@@ -429,7 +464,7 @@ pub fn select_minimal_tests(
         })
         .collect();
     let mut candidates = Vec::with_capacity(test_covers.len());
-    for (test_id, (covers, min_depth, direct_hits)) in &test_covers {
+    for (test_id, (covers, min_cost, direct_hits)) in &test_covers {
         let Ok(cid) = Id::new(test_id.clone()) else {
             continue;
         };
@@ -440,7 +475,7 @@ pub fn select_minimal_tests(
         candidates.push(
             CoverageCandidate::new(cid, cover_ids)
                 .with_priority(*direct_hits)
-                .with_cost((*min_depth).max(1) as u32),
+                .with_cost((*min_cost).max(1) as u32),
         );
     }
 
@@ -473,6 +508,12 @@ pub fn select_minimal_tests(
         });
     }
 
+    let direct_targets_total = direct_target_ids.len();
+    let direct_targets_covered = selection
+        .covered_ids
+        .iter()
+        .filter(|id| direct_target_ids.contains(id.as_str()))
+        .count();
     let mut covered_targets: Vec<String> = selection
         .covered_ids
         .iter()
@@ -494,6 +535,8 @@ pub fn select_minimal_tests(
         uncovered_targets,
         covered_weight: selection.covered_weight,
         total_weight,
+        direct_targets_covered,
+        direct_targets_total,
     })
 }
 
@@ -871,6 +914,8 @@ pub fn compute_diff_impact(
                 uncovered_targets: Vec::new(),
                 covered_weight: 0,
                 total_weight: 0,
+                direct_targets_covered: 0,
+                direct_targets_total: 0,
             },
             candidate_callers: Vec::new(),
             propagated_possible_callers: Vec::new(),
@@ -1054,24 +1099,35 @@ pub fn compute_cut(
 }
 
 /// Parses `git diff --unified=0` into changed symbol IDs via `load_symbols_in_line_ranges`.
+/// When `git_ref` is empty or `None`, merges both unstaged and staged (`--cached`) diffs.
 pub fn resolve_git_diff_symbols(
     db: &CodeGraphDb,
     repo_root: &Path,
     git_ref: Option<&str>,
 ) -> Result<Vec<String>> {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(repo_root).arg("diff").arg("--unified=0");
-    if let Some(r) = git_ref {
-        if !r.trim().is_empty() {
-            cmd.arg(r.trim());
+    let trimmed_ref = git_ref.map(str::trim).filter(|s| !s.is_empty());
+    let mut hunks: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
+    let invocations: Vec<Vec<&str>> = match trimmed_ref {
+        Some(r) => vec![vec!["diff", "--unified=0", r]],
+        None => vec![
+            vec!["diff", "--unified=0"],
+            vec!["diff", "--unified=0", "--cached"],
+        ],
+    };
+    for args in invocations {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .args(&args)
+            .output()?;
+        if !output.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        for (rel_path, ranges) in parse_unified_diff_hunks(&text) {
+            hunks.entry(rel_path).or_default().extend(ranges);
         }
     }
-    let output = cmd.output()?;
-    if !output.status.success() {
-        return Ok(Vec::new());
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let hunks = parse_unified_diff_hunks(&text);
     let mut ids = Vec::new();
     let mut seen = BTreeSet::new();
     for (rel_path, ranges) in hunks {

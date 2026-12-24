@@ -187,8 +187,8 @@ enum Command {
         /// Comma-separated or repeated target symbols (omit to read `git diff`).
         #[arg(long, value_delimiter = ',')]
         targets: Vec<String>,
-        /// Optional git ref for `git diff <REF>` when `--targets` is empty.
-        #[arg(long)]
+        /// Optional git ref for `git diff <REF>` when `--targets` is empty (omit value for staged+unstaged diff).
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
         git_diff: Option<String>,
         /// Maximum traversal depth.
         #[arg(long, default_value_t = 3)]
@@ -481,14 +481,18 @@ fn run() -> Result<()> {
         } => {
             let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
             let query = CodeGraphQuery::open(&db_path)?;
-            let (nodes, omitted_tests) =
-                query.callers_with_omitted(&target, &relation, depth, include_tests)?;
+            let (nodes, omitted_tests, omitted_candidates) =
+                query.callers_with_notes(&target, &relation, depth, include_tests)?;
             if cli.json {
                 print_json(&nodes)?;
             } else {
                 println!(
                     "{}",
-                    format::format_hops_grouped_with_note(&nodes, omitted_tests)
+                    format::format_hops_grouped_with_notes(
+                        &nodes,
+                        omitted_tests,
+                        omitted_candidates
+                    )
                 );
             }
         }

@@ -165,11 +165,31 @@ pub fn format_hops_grouped(nodes: &[HopNode]) -> String {
 /// Formats N-hop callers or callees grouped by file path with an optional hidden-test notice.
 #[must_use]
 pub fn format_hops_grouped_with_note(nodes: &[HopNode], omitted_tests: usize) -> String {
+    format_hops_grouped_with_notes(nodes, omitted_tests, 0)
+}
+
+/// Formats N-hop callers grouped by file path with hidden test and omitted candidate notices.
+#[must_use]
+pub fn format_hops_grouped_with_notes(
+    nodes: &[HopNode],
+    omitted_tests: usize,
+    omitted_candidates: usize,
+) -> String {
     let mut out = format_hops_grouped(nodes);
-    if omitted_tests > 0 {
+    if omitted_tests > 0 && omitted_candidates > 0 {
+        let _ = write!(
+            out,
+            "\n(+{omitted_tests} direct test caller(s), +{omitted_candidates} non-definite candidate caller(s) omitted; pass --include-tests or use `impact`)"
+        );
+    } else if omitted_tests > 0 {
         let _ = write!(
             out,
             "\n(+{omitted_tests} direct test caller(s) hidden; pass --include-tests or use `impact`)"
+        );
+    } else if omitted_candidates > 0 {
+        let _ = write!(
+            out,
+            "\n(+{omitted_candidates} non-definite candidate caller(s) omitted; use `impact` to inspect)"
         );
     }
     out
@@ -330,9 +350,17 @@ pub fn format_impact(report: &ImpactReport) -> String {
 
     if let Some(ref plan) = report.minimal_test_plan {
         if plan.total_reachable_tests > 0 || !plan.uncovered_targets.is_empty() {
+            let targets_tag = if plan.direct_targets_total > 0 {
+                format!(
+                    ", targets {}/{}",
+                    plan.direct_targets_covered, plan.direct_targets_total
+                )
+            } else {
+                String::new()
+            };
             let _ = write!(
                 out,
-                "\nminimal tests ({}/{} reachable, weight {}/{}):",
+                "\nminimal tests ({}/{} reachable{targets_tag}, weight {}/{}):",
                 plan.selected_tests.len(),
                 plan.total_reachable_tests,
                 plan.covered_weight,
@@ -401,9 +429,17 @@ pub fn format_diff_impact(report: &DiffImpactReport) -> String {
         }
     }
     let plan = &report.minimal_test_plan;
+    let targets_tag = if plan.direct_targets_total > 0 {
+        format!(
+            ", targets {}/{}",
+            plan.direct_targets_covered, plan.direct_targets_total
+        )
+    } else {
+        String::new()
+    };
     let _ = write!(
         out,
-        "\nminimal tests ({}/{} reachable, weight {}/{}):",
+        "\nminimal tests ({}/{} reachable{targets_tag}, weight {}/{}):",
         plan.selected_tests.len(),
         plan.total_reachable_tests,
         plan.covered_weight,

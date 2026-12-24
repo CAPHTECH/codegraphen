@@ -1571,6 +1571,55 @@ impl CodeGraphDb {
         Ok(count.max(0) as usize)
     }
 
+    /// Counts distinct direct non-definite candidate callers (`possible_calls`, `references`,
+    /// `implements_method`, `trait_dispatch`, and unresolved same-name calls) matching `impact`.
+    pub fn count_direct_candidate_callers(&self, space_id: &Id, cell_id: &str) -> Result<usize> {
+        let mut seen = BTreeSet::new();
+        for (cid, _kind, _label, rel, _path, _line, _conf, _is_test, _ctx) in self
+            .load_typed_incoming(
+                cell_id,
+                &["possible_calls", "references", "implements_method"],
+            )?
+        {
+            seen.insert((cid, rel));
+        }
+        for trait_method_id in self.load_typed_outgoing_ids(cell_id, "implements_method")? {
+            for (cid, _kind, _label, _rel, _path, _line, _conf, _is_test, _ctx) in self
+                .load_typed_incoming(&trait_method_id, &["calls", "possible_calls", "references"])?
+            {
+                if cid != cell_id {
+                    seen.insert((cid, "trait_dispatch".to_owned()));
+                }
+            }
+        }
+        if let Some(info) = self.load_cell_info(cell_id)? {
+            if matches!(info.cell_type.as_str(), "code.function" | "code.method") {
+                let definite_direct: BTreeSet<String> = self
+                    .load_typed_incoming(cell_id, &["calls"])?
+                    .into_iter()
+                    .map(|(cid, ..)| cid)
+                    .collect();
+                let lang_family = self
+                    .load_payload(cell_id)?
+                    .map(|p| crate::sync::language_family_for_id(&p.language))
+                    .unwrap_or("");
+                for (cid, _label, ulabel, _path, _line, _is_test) in self
+                    .load_unresolved_same_name_callers(
+                        space_id,
+                        cell_id,
+                        &info.label,
+                        lang_family,
+                    )?
+                {
+                    if !definite_direct.contains(&cid) {
+                        seen.insert((cid, format!("unresolved_call:{ulabel}")));
+                    }
+                }
+            }
+        }
+        Ok(seen.len())
+    }
+
     /// Loads incoming edges of specific `relation_types` with payload metadata and confidence.
     #[allow(clippy::type_complexity)]
     pub fn load_typed_incoming(
