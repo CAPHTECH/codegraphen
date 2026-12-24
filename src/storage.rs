@@ -92,6 +92,8 @@ pub struct SyncCommit<'a> {
     pub new_mod_path_aliases: &'a [(String, String, String)],
     /// Canonical repository root path persisted in `hg_meta.repo_root` for lazy snippet reads.
     pub repo_root: Option<&'a str>,
+    /// Optional Z-set patch delta used for true incremental `symbol_metrics` maintenance.
+    pub zset_delta: Option<&'a higher_graphen_structure::space::SpacePatchZSetDelta>,
 }
 
 /// SQL expression computing a cell's primary HigherGraphen context ID.
@@ -1392,9 +1394,26 @@ impl CodeGraphDb {
                 higher_graphen_core::CoreError::storage_failure("sidecar_updates", err.to_string())
             })?;
 
-            refresh_symbol_metrics_sql(tx.connection(), &space_id).map_err(|err| {
-                higher_graphen_core::CoreError::storage_failure("symbol_metrics", err.to_string())
-            })?;
+            match commit.zset_delta {
+                Some(delta) if !commit.reset_all => {
+                    apply_zset_metric_delta_sql(tx.connection(), &space_id, delta).map_err(
+                        |err| {
+                            higher_graphen_core::CoreError::storage_failure(
+                                "symbol_metrics_delta",
+                                err.to_string(),
+                            )
+                        },
+                    )?;
+                }
+                _ => {
+                    refresh_symbol_metrics_sql(tx.connection(), &space_id).map_err(|err| {
+                        higher_graphen_core::CoreError::storage_failure(
+                            "symbol_metrics",
+                            err.to_string(),
+                        )
+                    })?;
+                }
+            }
 
             for key in commit.stale_resolution_keys {
                 tx.remove_accepted_resolution(&space_id, key)?;
@@ -2475,6 +2494,68 @@ fn current_utc_timestamp() -> String {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + i64::from(month <= 2);
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn apply_zset_metric_delta_sql(
+    conn: &rusqlite::Connection,
+    space_id: &Id,
+    delta: &higher_graphen_structure::space::SpacePatchZSetDelta,
+) -> Result<()> {
+    let mut touched = std::collections::BTreeSet::new();
+    for ((from, to, rel), _w) in delta.incidence_delta.iter() {
+        if rel == "calls" {
+            touched.insert(from.as_str().to_owned());
+            touched.insert(to.as_str().to_owned());
+        }
+    }
+    if touched.is_empty() {
+        return Ok(());
+    }
+    let sp_pk: Option<i64> = conn
+        .query_row(
+            "SELECT space_pk FROM hg_spaces WHERE space_id = ?1",
+            params![space_id.as_str()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(sp_pk) = sp_pk else {
+        return Ok(());
+    };
+    // Include 1-hop outgoing targets of touched nodes so their `two_hop_in` stays exact.
+    let mut expand_stmt = conn.prepare_cached(
+        "SELECT ct.cell_id FROM hg_incidences i
+         JOIN hg_cells cf ON cf.cell_pk = i.from_pk
+         JOIN hg_cells ct ON ct.cell_pk = i.to_pk
+         WHERE i.space_pk = ?1 AND i.relation_type = 'calls' AND cf.cell_id = ?2",
+    )?;
+    let initial: Vec<String> = touched.iter().cloned().collect();
+    for cid in initial {
+        let rows = expand_stmt.query_map(params![sp_pk, cid], |r| r.get::<_, String>(0))?;
+        for r in rows {
+            touched.insert(r?);
+        }
+    }
+    let mut del_stmt = conn.prepare_cached("DELETE FROM symbol_metrics WHERE cell_id = ?1")?;
+    let mut ins_stmt = conn.prepare_cached(
+        "INSERT INTO symbol_metrics(cell_id, in_deg, out_deg, two_hop_in)
+         SELECT c.cell_id,
+                (SELECT COUNT(*) FROM hg_incidences i WHERE i.space_pk = ?1 AND i.relation_type = 'calls' AND i.to_pk = c.cell_pk),
+                (SELECT COUNT(*) FROM hg_incidences i WHERE i.space_pk = ?1 AND i.relation_type = 'calls' AND i.from_pk = c.cell_pk),
+                (SELECT COALESCE(SUM((SELECT COUNT(*) FROM hg_incidences i2 WHERE i2.space_pk = ?1 AND i2.relation_type = 'calls' AND i2.to_pk = i1.from_pk)), 0)
+                 FROM hg_incidences i1 WHERE i1.space_pk = ?1 AND i1.relation_type = 'calls' AND i1.to_pk = c.cell_pk)
+         FROM hg_cells c
+         WHERE c.space_pk = ?1 AND c.cell_id = ?2
+           AND c.cell_type IN ('code.function', 'code.method', 'code.struct', 'code.enum', 'code.trait', 'code.class', 'code.interface')",
+    )?;
+    for cid in &touched {
+        del_stmt.execute(params![cid])?;
+        ins_stmt.execute(params![sp_pk, cid])?;
+    }
+    conn.execute(
+        "DELETE FROM symbol_metrics WHERE in_deg = 0 AND out_deg = 0",
+        [],
+    )?;
+    Ok(())
 }
 
 fn refresh_symbol_metrics_sql(conn: &rusqlite::Connection, space_id: &Id) -> Result<()> {

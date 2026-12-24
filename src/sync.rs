@@ -63,7 +63,7 @@ const DEPENDS_SOURCE_URI: &str = "codegraphen://depends";
 /// Bump whenever AST extraction, symbol IDs, edge semantics, context mapping, or
 /// storage schema change so existing `.codegraphen/index.db` files rebuild cleanly
 /// on the next sync.
-pub const EXTRACTOR_VERSION: &str = "11";
+pub const EXTRACTOR_VERSION: &str = "12";
 
 struct DiskFile {
     rel_path: String,
@@ -657,9 +657,11 @@ pub fn sync_repository_with_options(
         .collect();
     let replace_payload_files: Vec<String> =
         parsed_files.iter().map(|f| f.rel_path.clone()).collect();
-    if !needs_full_reindex {
-        let _zdelta = patch.to_zset_delta(db.space_store())?;
-    }
+    let zset_delta = if !needs_full_reindex {
+        Some(patch.to_zset_delta(db.space_store())?)
+    } else {
+        None
+    };
     let receipt = db.commit_sync(SyncCommit {
         space_id: &space_id,
         upserted_files: &upserted_files,
@@ -675,7 +677,14 @@ pub fn sync_repository_with_options(
         stale_resolution_keys: &stale_resolution_keys,
         new_mod_path_aliases: &new_mod_path_aliases,
         repo_root: Some(&repo_root_str),
+        zset_delta: zset_delta.as_ref(),
     })?;
+
+    // Auto-ingest `.codegraphen/index.scip` when present.
+    let scip_path = repo_root.join(".codegraphen/index.scip");
+    if scip_path.is_file() {
+        let _ = crate::hg_math_cmd::run_evidence(&db, "ingest", Some("scip"), Some(&scip_path), 20);
+    }
 
     let (_, unresolved_cells) = db.count_cells()?;
 

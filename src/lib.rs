@@ -11,6 +11,7 @@ pub mod mcp;
 pub mod model;
 pub mod query;
 pub mod reasoning;
+pub mod scip;
 pub mod storage;
 pub mod sync;
 pub mod worktree;
@@ -25,8 +26,9 @@ pub use model::{
     InvariantViolation, MdlOverviewReport, MinimalTestPlan, OverviewEntry, OverviewLossMetrics,
     OverviewReport, ParseWarning, PathStepNode, RecommendedObservation, RelationEdge,
     RelationTarget, ResolutionMutationResult, ResolutionRecord, ScenarioReport, SearchHit,
-    SelectedTest, SpecLink, SymbolBrief, SymbolContext, SymbolKind, SymbolPayload, SymbolRefTarget,
-    SyncReport, TopologyDriftSummary, TopologyReport, VerifyReport, WhyChain,
+    SelectedTest, SoundnessCertificate, SpecLink, SymbolBrief, SymbolContext, SymbolKind,
+    SymbolPayload, SymbolRefTarget, SyncReport, TopologyDriftSummary, TopologyReport, VerifyReport,
+    WhyChain,
 };
 pub use query::CodeGraphQuery;
 pub use reasoning::DEFAULT_IMPACT_MAX_CALLERS;

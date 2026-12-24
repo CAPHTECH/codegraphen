@@ -10,6 +10,7 @@ use crate::error::Result;
 use crate::model::{
     CandidateCaller, CorrespondenceFinding, CutReport, DiffImpactReport, HopNode,
     InvariantViolation, MinimalTestPlan, RecommendedObservation, SelectedTest,
+    SoundnessCertificate,
 };
 use crate::storage::CodeGraphDb;
 use higher_graphen_core::{Confidence, Id, ParticipantRef};
@@ -1340,6 +1341,120 @@ pub fn compute_spec_correspondences(
     Ok(findings)
 }
 
+/// Builds a compact closure/soundness certificate enumerating top indirect dispatch sites.
+pub fn build_soundness_certificate(
+    db: &CodeGraphDb,
+    candidates: &[CandidateCaller],
+    direct_closed: bool,
+) -> SoundnessCertificate {
+    let repo_root = db.load_repo_root().ok().flatten();
+    let indirect_sites: Vec<String> = candidates
+        .iter()
+        .take(6)
+        .map(|c| {
+            let loc = match (&c.rel_path, c.start_line) {
+                (Some(p), Some(l)) => format!("{p}:{l}"),
+                (Some(p), None) => p.clone(),
+                _ => "-".to_owned(),
+            };
+            let snippet =
+                load_call_site_line(repo_root.as_deref(), c.rel_path.as_deref(), c.start_line);
+            match snippet {
+                Some(s) => format!("{} ({loc}) [{}] | {s}", c.label, c.relation_type),
+                None => format!("{} ({loc}) [{}]", c.label, c.relation_type),
+            }
+        })
+        .collect();
+    SoundnessCertificate {
+        direct_status: if direct_closed {
+            "closed".to_owned()
+        } else {
+            "open".to_owned()
+        },
+        indirect_site_count: candidates.len(),
+        indirect_sites,
+    }
+}
+
+fn extract_contract_deltas(repo_root: &Path, git_ref: Option<&str>) -> Vec<String> {
+    const MARKERS: &[&str] = &[
+        "pub fn ",
+        "pub struct ",
+        "pub enum ",
+        "pub trait ",
+        "CREATE TABLE",
+        "ALTER TABLE",
+        "ADD COLUMN",
+        "SCHEMA_VERSION",
+        "EXTRACTOR_VERSION",
+    ];
+    let trimmed_ref = git_ref.map(str::trim).filter(|s| !s.is_empty());
+    let invocations: Vec<Vec<&str>> = match trimmed_ref {
+        Some(r) => vec![vec!["diff", "--unified=0", r]],
+        None => vec![
+            vec!["diff", "--unified=0"],
+            vec!["diff", "--unified=0", "--cached"],
+        ],
+    };
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for args in invocations {
+        let Ok(output) = Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .args(&args)
+            .output()
+        else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut current_file: Option<String> = None;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("+++ b/") {
+                let t = rest.trim();
+                current_file = if t == "/dev/null" {
+                    None
+                } else {
+                    Some(t.to_owned())
+                };
+                continue;
+            }
+            if line.starts_with("+++") || line.starts_with("---") {
+                continue;
+            }
+            let is_delta = line.starts_with('+') || line.starts_with('-');
+            if !is_delta {
+                continue;
+            }
+            let body = line[1..].trim();
+            if !MARKERS.iter().any(|m| body.contains(m)) {
+                continue;
+            }
+            let sign = &line[..1];
+            let compact: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+            let clipped = if compact.chars().count() > 110 {
+                let mut s: String = compact.chars().take(107).collect();
+                s.push_str("...");
+                s
+            } else {
+                compact
+            };
+            let rel = current_file.as_deref().unwrap_or("unknown");
+            let formatted = format!("{rel}: {sign}{clipped}");
+            if seen.insert(formatted.clone()) {
+                out.push(formatted);
+                if out.len() >= 12 {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Computes unified change-set impact combining all five HigherGraphen engines:
 /// `analyze_subgraph_in` (preferred prod context + articulation/bridges), `WeightedCoverageSelector`,
 /// `abstract_interpretation::run_fixpoint`, `score_multi_claim_information_gain`,
@@ -1400,6 +1515,7 @@ pub fn compute_diff_impact(
             why_chains: Vec::new(),
             pareto_note: None,
             topology_drift: None,
+            contract_deltas: Vec::new(),
         });
     }
 
@@ -1587,6 +1703,9 @@ pub fn compute_diff_impact(
         why_chains,
         pareto_note,
         topology_drift: None,
+        contract_deltas: repo_root
+            .map(|r| extract_contract_deltas(r, git_ref))
+            .unwrap_or_default(),
     })
 }
 
@@ -1598,22 +1717,39 @@ pub fn compute_cut(
     to: &str,
     max_depth: usize,
 ) -> Result<CutReport> {
+    compute_cut_with_options(db, space_id, from, to, max_depth, false)
+}
+
+/// Computes bounded minimum vertex-cut sets with optional indirect dispatch edges
+/// (`possible_calls`, `implements_method`) and a closure/soundness certificate.
+pub fn compute_cut_with_options(
+    db: &CodeGraphDb,
+    space_id: &Id,
+    from: &str,
+    to: &str,
+    max_depth: usize,
+    include_indirect: bool,
+) -> Result<CutReport> {
     let from_id_str = db.resolve_target_cell(from)?;
     let to_id_str = db.resolve_target_cell(to)?;
     let from_id = Id::new(from_id_str.clone())?;
     let to_id = Id::new(to_id_str.clone())?;
 
+    let mut reach_opts = TraversalOptions::new()
+        .with_relation_type("calls")
+        .with_max_depth(max_depth.max(CUT_MAX_DEPTH));
+    if include_indirect {
+        reach_opts = reach_opts
+            .with_relation_type("possible_calls")
+            .with_relation_type("implements_method");
+    }
     let reach_query = ReachabilityQuery::new(space_id.clone(), from_id.clone(), to_id.clone())
-        .with_options(
-            TraversalOptions::new()
-                .with_relation_type("calls")
-                .with_max_depth(max_depth.max(CUT_MAX_DEPTH)),
-        );
+        .with_options(reach_opts);
     let reachable = reachable_in(db.space_store(), &reach_query)?
         .shortest_path
         .is_some();
 
-    let subgraph_input = SubgraphAnalyticsInput::new(space_id.clone())
+    let mut subgraph_input = SubgraphAnalyticsInput::new(space_id.clone())
         .with_seed_cell_ids([from_id, to_id])
         .with_relation_type("calls")?
         .in_direction(TraversalDirection::Outgoing)
@@ -1621,6 +1757,11 @@ pub fn compute_cut(
         .with_max_depth(max_depth.max(CUT_MAX_DEPTH))
         .with_max_cells(CUT_MAX_CELLS)
         .with_between_seeds_only(true);
+    if include_indirect {
+        subgraph_input = subgraph_input
+            .with_relation_type("possible_calls")?
+            .with_relation_type("implements_method")?;
+    }
     let subgraph = analyze_subgraph_in(db.space_store(), &subgraph_input)?;
 
     let mut min_cut_sets = Vec::new();
@@ -1646,6 +1787,32 @@ pub fn compute_cut(
         }
     }
 
+    let mut indirect_candidates = Vec::new();
+    let mut seen_cand = BTreeSet::new();
+    for (cid, _kind, label, rel, rel_path, start_line, conf, is_test, _ctx) in db
+        .load_typed_incoming(
+            &to_id_str,
+            &["possible_calls", "references", "implements_method"],
+        )?
+    {
+        if seen_cand.insert((cid.clone(), rel.clone())) {
+            indirect_candidates.push(CandidateCaller {
+                id: cid,
+                label,
+                rel_path,
+                start_line,
+                relation_type: rel,
+                confidence_pct: (conf.clamp(0.0, 1.0) * 100.0).round() as u8,
+                is_test,
+            });
+        }
+    }
+    let soundness_certificate = if indirect_candidates.is_empty() {
+        None
+    } else {
+        Some(build_soundness_certificate(db, &indirect_candidates, false))
+    };
+
     Ok(CutReport {
         from: db.load_hop_node_meta(&from_id_str, 0, "source".to_owned())?,
         to: db.load_hop_node_meta(&to_id_str, 0, "target".to_owned())?,
@@ -1655,6 +1822,7 @@ pub fn compute_cut(
         bridge_count: subgraph.bridge_incidence_ids.len(),
         subgraph_cells: subgraph.impact_cone_cell_ids.len(),
         truncated: subgraph.truncated,
+        soundness_certificate,
     })
 }
 

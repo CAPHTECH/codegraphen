@@ -1,5 +1,55 @@
 # Release Notes
 
+## v0.8.0
+
+Upgrades to **`higher-graphen v0.14.0`**, adds a zero-dependency pure-Rust
+binary SCIP protobuf wire decoder (`index.scip`), true incremental Z-set
+`symbol_metrics` updates, Axis A real-agent trace fixes (`FromStr`/`TryFrom`/
+`impl Trait`/`dyn Trait` indirect capture, `SoundnessCertificate`,
+`path`/`cut --include-indirect`, 1-line `bottleneck_summary` on `path`, inline
+`contract_deltas` on `diff-impact`), and Axis B mathematical kernels (typed
+effect/layer/lock cellular sheaf, Dowker homology, E-Graph quotient space,
+temporal co-change hypergraph, DBSP incremental TC) while keeping the MCP
+tool count at **20** (`~2,365 tok` schema). `EXTRACTOR_VERSION = "12"`
+(auto-rebuilds & `VACUUM`s existing indexes):
+
+1. **Zero-dep binary SCIP decoder & true incremental Z-set metrics**:
+   - `src/scip.rs`: decodes binary protobuf `index.scip` (`Document`,
+     `Occurrence`, `SymbolInformation`, `Relationship`) with zero new crate
+     dependencies; auto-ingests `.codegraphen/index.scip` during `sync` and
+     adds `format: "scip"` to `codegraph_evidence`.
+   - `apply_zset_metric_delta_sql`: updates `symbol_metrics` (`in_deg`,
+     `out_deg`, `two_hop_in` incl. 1-hop outgoing expansion) incrementally on
+     non-reset syncs with exact parity against full reindex.
+2. **Axis A — fewer fallback `Bash` reads**:
+   - Captures Rust `.parse::<T>()`, `from_str`, `try_from`, `try_into`,
+     `impl Trait`, and `dyn Trait` indirect sites as candidate references.
+   - Adds `SoundnessCertificate` on `impact` and `cut`.
+   - Adds `--include-indirect` / `include_indirect` on `path` and `cut`, plus
+     a compact 1-line `bottleneck_summary` (`min_cut`, `art`, `bridges`) on
+     multi-hop reachable `path` results (`40.54 ms` on `T2`).
+   - Adds inline `contract_deltas` (changed `pub fn`/`struct`/`enum`/`trait`/
+     DDL lines) on `diff-impact` (`134.63 ms` on `HEAD~1`, 74 targets).
+3. **Axis B — HigherGraphen v0.14.0 math kernels (MCP stays 20 tools)**:
+   - Upgrades `topology sheaf` to function-level non-constant typed
+     effect/layer/lock cellular sheaf (`EFFECT_IO`, `EFFECT_DB`, `EFFECT_UNSAFE`,
+     `EFFECT_PANIC`, layer monotonicity, lock-order cycle detection; `24.55 ms`).
+   - Adds `dowker` (`H_0/H_1/H_2`, `23.28 ms`), `egraph` (congruence-closure
+     quotient, `24->11` cells, `25.42 ms`), `cochange` (temporal co-change
+     hypergraph with PMI & explicit `association_only`/`Unreviewed` caveat,
+     `16.45 ms`), and `dbsp` (bounded incremental transitive closure
+     insert/delete `parity=true`, `24.88 ms`) modes to `codegraph_topology`.
+4. **Benchmarks & Claude Code A/B (`claude-opus-5-6`, 3 tasks)**:
+   - DB size (`higher-graphen`, 357 files / 6,637 defined / 32,392 incidences):
+     **`16.43 MB`**, noop sync **`11.44 ms`**, `overview symbols` **`5.39 ms`**,
+     `diff-impact HEAD~1 d3` **`134.63 ms`**.
+   - **T3 (`commit 5605421`)**: **`698,360 → 425,611 tok` (-39.1% tok /
+     -14.4% cost / -60.8% wall / -8 turns)**.
+   - **T2 `codegraphen` arm** improved `354,014 → 294,354 tok` (`-16.9%`,
+     `11 → 9 turns`) vs `v0.7.0`.
+   - **Total (3 tasks)**: `1,214,181 → 1,116,669 tok` (**-8.0% tok / -7.6%
+     cost / -39.2% wall / -3 turns**; single-run variance on T1/T2 baselines).
+
 ## v0.7.0
 
 Upgrades to **`higher-graphen v0.13.0`** (adding `higher-graphen-evidence`),

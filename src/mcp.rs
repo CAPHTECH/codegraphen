@@ -413,7 +413,9 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
             let to = req_str(args, "to")?;
             let relation = opt_str(args, "relation").unwrap_or("calls");
             let max_depth = opt_usize(args, "max_depth", 12);
-            let result = query.path(from, to, relation, max_depth)?;
+            let include_indirect = opt_bool(args, "include_indirect", false);
+            let result =
+                query.path_with_options(from, to, relation, max_depth, include_indirect)?;
             Ok(format::format_path(&result))
         }
         "codegraph_cycles" => {
@@ -481,7 +483,8 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
             let from = req_str(args, "from")?;
             let to = req_str(args, "to")?;
             let depth = opt_usize(args, "depth", 8);
-            let report = query.cut(from, to, depth)?;
+            let include_indirect = opt_bool(args, "include_indirect", false);
+            let report = query.cut_with_options(from, to, depth, include_indirect)?;
             Ok(format::format_cut(&report))
         }
         "codegraph_overview" => {
@@ -708,7 +711,8 @@ fn tool_definitions() -> Value {
                     "from": { "type": "string" },
                     "to": { "type": "string" },
                     "relation": { "type": "string" },
-                    "max_depth": { "type": "integer" }
+                    "max_depth": { "type": "integer" },
+                    "include_indirect": { "type": "boolean" }
                 },
                 "required": ["from", "to"]
             }
@@ -785,7 +789,8 @@ fn tool_definitions() -> Value {
                     "repo": repo_prop(),
                     "from": { "type": "string" },
                     "to": { "type": "string" },
-                    "depth": { "type": "integer" }
+                    "depth": { "type": "integer" },
+                    "include_indirect": { "type": "boolean" }
                 },
                 "required": ["from", "to"]
             }
@@ -865,12 +870,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "codegraph_topology",
-            "description": "Math analysis: homology, hodge, sheaf, fca, mdl, slice, zset.",
+            "description": "Math analysis: homology, hodge, sheaf, fca, mdl, slice, zset, dowker, egraph, cochange, dbsp.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "repo": repo_prop(),
-                    "analysis": { "type": "string", "enum": ["homology", "hodge", "sheaf", "fca", "mdl", "slice", "zset"] },
+                    "analysis": { "type": "string", "enum": ["homology", "hodge", "sheaf", "fca", "mdl", "slice", "zset", "dowker", "egraph", "cochange", "dbsp"] },
                     "target": { "type": "string" },
                     "base_ref": { "type": "string" },
                     "high_sources": { "type": "array", "items": { "type": "string" } },
@@ -889,7 +894,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "repo": repo_prop(),
                     "action": { "type": "string", "enum": ["ingest", "summary"] },
-                    "format": { "type": "string", "enum": ["lcov", "scip-json", "lsp-calls", "witness"] },
+                    "format": { "type": "string", "enum": ["lcov", "scip", "scip-json", "lsp-calls", "witness"] },
                     "path": { "type": "string" },
                     "limit": { "type": "integer" }
                 }

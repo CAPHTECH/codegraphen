@@ -272,6 +272,12 @@ fn record_named_item(
         }
     }
     if scan_calls {
+        if let Some(params_node) = node.child_by_field_name("parameters") {
+            collect_trait_bound_refs(builder, params_node, &sym_id);
+        }
+        if let Some(tp_node) = node.child_by_field_name("type_parameters") {
+            collect_trait_bound_refs(builder, tp_node, &sym_id);
+        }
         if let Some(body) = node.child_by_field_name("body") {
             let mut var_types = BTreeMap::new();
             let params = node.child_by_field_name("parameters");
@@ -329,6 +335,11 @@ fn collect_calls(
         "call_expression" => {
             if let Some(func) = node.child_by_field_name("function") {
                 if let Some(target) = extract_callee(func, builder.source, owner_type, var_types) {
+                    if let Some(indirect) =
+                        extract_indirect_conversion_hint(func, builder.source, &target)
+                    {
+                        builder.add_ref(caller_id, "references", indirect);
+                    }
                     builder.add_ref(caller_id, "calls", target);
                 }
             }
@@ -987,6 +998,56 @@ fn extract_pattern_ident(pattern: Node<'_>, source: &str) -> Option<String> {
     let text = normalize_inline(node_text(pattern, source));
     let cleaned = text.strip_prefix("mut ").unwrap_or(&text).trim();
     is_ident(cleaned).then(|| cleaned.to_owned())
+}
+
+fn extract_indirect_conversion_hint(
+    func: Node<'_>,
+    source: &str,
+    target: &SymbolRefTarget,
+) -> Option<SymbolRefTarget> {
+    let raw = normalize_inline(node_text(func, source));
+    let method = target.name.rsplit("::").next().unwrap_or(&target.name);
+    if matches!(method, "parse" | "from_str" | "try_from" | "try_into") {
+        if let Some((_, generic_tail)) = raw.split_once("::<") {
+            if let Some((ty_arg, _)) = generic_tail.split_once('>') {
+                let ty = clean_simple_type(ty_arg);
+                if starts_uppercase(&ty) {
+                    let meth = if matches!(method, "parse" | "from_str") {
+                        "from_str"
+                    } else {
+                        "try_from"
+                    };
+                    return Some(SymbolRefTarget {
+                        name: format!("{ty}::{meth}"),
+                        is_self_call: false,
+                        is_method_call: false,
+                        receiver_type_hint: Some(ty),
+                        owner_type: target.owner_type.clone(),
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+fn collect_trait_bound_refs(builder: &mut FileBuilder<'_>, node: Node<'_>, sym_id: &str) {
+    let text = normalize_inline(node_text(node, builder.source));
+    for marker in ["impl ", "dyn "] {
+        let mut rest = text.as_str();
+        while let Some(idx) = rest.find(marker) {
+            let after = &rest[idx + marker.len()..];
+            let tok: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == ':')
+                .collect();
+            let clean = clean_simple_type(&tok);
+            if starts_uppercase(&clean) && clean != "Self" {
+                builder.add_plain_ref(sym_id, "references", clean);
+            }
+            rest = after;
+        }
+    }
 }
 
 fn extract_cfg_contexts(node: Node<'_>, source: &str) -> Vec<String> {

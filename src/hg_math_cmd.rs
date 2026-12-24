@@ -24,20 +24,26 @@ use higher_graphen_reasoning::optimization::{
     solve_pareto_optimization, solve_submodular_knapsack, Objective, ObjectiveDirection,
     OptimizationCandidate, OptimizationProblem, SubmodularCandidate, SubmodularProblem,
 };
-use higher_graphen_reasoning::sheaf::{analyze_sheaf_cohomology, CellularSheaf, EdgeRestriction};
+use higher_graphen_reasoning::sheaf::{
+    analyze_sheaf_cohomology, analyze_typed_effect_sheaf, CellularSheaf, EdgeRestriction,
+    EffectLayerSheafInput, TypedCallEdge, TypedNodeStalk, EFFECT_DB, EFFECT_IO, EFFECT_PANIC,
+    EFFECT_UNSAFE,
+};
 use higher_graphen_structure::morphism::{
     check_parallel_independence, evaluate_dpo_rule_in, DpoRule,
 };
 use higher_graphen_structure::space::{
-    check_noninterference_in, compute_backward_slice_in, compute_concept_lattice,
-    effective_resistance_in, hodge_decompose_1_chains, local_ppr_in, solve_semiring_paths_in,
-    summarize_graph_mdl_in, Cell, Complex, ComplexType, EffectiveResistanceInput,
+    analyze_cochange_hypergraph, check_noninterference_in, compute_backward_slice_in,
+    compute_concept_lattice, compute_quotient_from_signatures, effective_resistance_in,
+    hodge_decompose_1_chains, local_ppr_in, solve_semiring_paths_in, summarize_graph_mdl_in, Cell,
+    CochangeInput, CommitHyperedge, Complex, ComplexType, EffectiveResistanceInput,
     FiniteOrderRelationSet, FormalContext, HodgeDecompositionInput, InMemorySpaceStore,
-    LocalPprInput, MdlSummaryInput, OrderRelation, OrientedEdge, OrientedFace, SemiringPathInput,
-    Space, SpaceReader, TraversalDirection, WhyProvenance, ZSet,
+    IncrementalTransitiveClosure, LocalPprInput, MdlSummaryInput, OrderRelation, OrientedEdge,
+    OrientedFace, SemiringPathInput, Space, SpaceReader, TraversalDirection, WhyProvenance, ZSet,
 };
 use higher_graphen_structure::topology::{
-    persistence_distance, summarize_filtration, FiltrationStage, PersistenceDistanceRequest,
+    analyze_dowker_complex, persistence_distance, summarize_filtration, DowkerInput,
+    FiltrationStage, PersistenceDistanceRequest,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -886,12 +892,66 @@ pub fn compute_topology(
             })
         }
         "sheaf" => {
-            let (h1, witnesses) = build_crate_sheaf(db, space_id)?;
+            let (h0, h1, viol_count, lock_cycles, details, truncated) =
+                build_typed_sheaf(db, space_id, limit.clamp(16, 80))?;
             Ok(TopologyReport {
                 analysis: "sheaf".to_owned(),
-                summary: format!("sheaf H^1={h1} ({} witness edges)", witnesses.len()),
-                details: witnesses,
-                truncated: false,
+                summary: format!(
+                    "typed sheaf H^0={h0} H^1={h1} violations={viol_count} lock_cycles={lock_cycles}"
+                ),
+                details,
+                truncated,
+            })
+        }
+        "dowker" => {
+            let max_objs = limit.clamp(8, 32);
+            let (b0, b1, b2, euler, nv, ne, nt, details, truncated) =
+                build_dowker_report(db, max_objs)?;
+            Ok(TopologyReport {
+                analysis: "dowker".to_owned(),
+                summary: format!(
+                    "dowker betti=[{b0},{b1},{b2}] euler={euler} ({nv}v/{ne}e/{nt}t)"
+                ),
+                details,
+                truncated,
+            })
+        }
+        "egraph" => {
+            let max_cells = limit.clamp(8, 64);
+            let (orig, quot, collapsed, details) = build_egraph_report(db, max_cells)?;
+            Ok(TopologyReport {
+                analysis: "egraph".to_owned(),
+                summary: format!(
+                    "egraph quotient {orig}->{quot} cells ({collapsed} collapsed)"
+                ),
+                details,
+                truncated: orig >= max_cells,
+            })
+        }
+        "cochange" => {
+            let max_pairs = limit.clamp(5, 30);
+            let (commits, hyperedges, hidden, static_cnt, caveat, details, truncated) =
+                build_cochange_report(db, max_pairs)?;
+            Ok(TopologyReport {
+                analysis: "cochange".to_owned(),
+                summary: format!(
+                    "cochange commits={commits} hyperedges={hyperedges} hidden={hidden} static={static_cnt} | {caveat}"
+                ),
+                details,
+                truncated,
+            })
+        }
+        "dbsp" => {
+            let max_edges = limit.clamp(16, 200);
+            let (edges_cnt, reach_cnt, delta_added, delta_removed, parity_ok, details) =
+                build_dbsp_report(db, max_edges)?;
+            Ok(TopologyReport {
+                analysis: "dbsp".to_owned(),
+                summary: format!(
+                    "dbsp edges={edges_cnt} reach={reach_cnt} delta(+{delta_added}/-{delta_removed}) parity={parity_ok}"
+                ),
+                details,
+                truncated: edges_cnt >= max_edges,
             })
         }
         "fca" => {
@@ -1037,9 +1097,430 @@ pub fn compute_topology(
             })
         }
         other => Err(CodeGraphenError::InvalidInput(format!(
-            "unknown topology analysis {other:?}: expected homology|hodge|sheaf|fca|mdl|slice|zset"
+            "unknown topology analysis {other:?}: expected homology|hodge|sheaf|fca|mdl|slice|zset|dowker|egraph|cochange|dbsp"
         ))),
     }
+}
+
+fn infer_effect_and_locks(db: &CodeGraphDb, cell_id: &str) -> (u32, Vec<u32>, u32) {
+    let mut effects = 0u32;
+    let mut locks = Vec::new();
+    let mut layer_rank = 1u32;
+    if let Ok(Some(payload)) = db.load_payload(cell_id) {
+        let text = format!("{}\n{}", payload.signature, payload.snippet);
+        if text.contains("std::fs") || text.contains("File::") || text.contains("read_to_string") {
+            effects |= EFFECT_IO;
+        }
+        if text.contains("rusqlite") || text.contains(".execute(") || text.contains(".query_row(") {
+            effects |= EFFECT_DB;
+        }
+        if text.contains("unsafe ") || text.contains("unsafe{") {
+            effects |= EFFECT_UNSAFE;
+        }
+        if text.contains("panic!") || text.contains(".unwrap(") || text.contains(".expect(") {
+            effects |= EFFECT_PANIC;
+        }
+        if text.contains("Mutex") {
+            locks.push(1);
+        }
+        if text.contains("RwLock") {
+            locks.push(2);
+        }
+        let path = payload.rel_path.as_str();
+        layer_rank = if path.contains("main.rs") || path.contains("cli") {
+            0
+        } else if path.contains("mcp") || path.contains("query") {
+            1
+        } else if path.contains("storage") || path.contains("store") || path.contains("core") {
+            3
+        } else {
+            2
+        };
+    }
+    (effects, locks, layer_rank)
+}
+
+type TypedSheafSummary = (usize, usize, usize, usize, Vec<String>, bool);
+
+fn build_typed_sheaf(
+    db: &CodeGraphDb,
+    space_id: &Id,
+    max_edges: usize,
+) -> Result<TypedSheafSummary> {
+    let all_edges = db.load_typed_edges_by_types(&["calls"])?;
+    let mut selected = Vec::new();
+    let mut node_ids = BTreeSet::new();
+    for (from, to, _, _) in all_edges {
+        if from.starts_with("unresolved:") || to.starts_with("unresolved:") || from == to {
+            continue;
+        }
+        node_ids.insert(from.clone());
+        node_ids.insert(to.clone());
+        selected.push((from, to));
+        if selected.len() >= max_edges {
+            break;
+        }
+    }
+    let truncated = selected.len() >= max_edges;
+    if selected.is_empty() {
+        return Ok((0, 0, 0, 0, Vec::new(), false));
+    }
+
+    let mut nodes = Vec::new();
+    let mut effects_by_id: BTreeMap<String, u32> = BTreeMap::new();
+    let mut layers_by_id: BTreeMap<String, u32> = BTreeMap::new();
+    for nid in &node_ids {
+        let Ok(id) = Id::new(nid.clone()) else {
+            continue;
+        };
+        let (eff, locks, layer) = infer_effect_and_locks(db, nid);
+        effects_by_id.insert(nid.clone(), eff);
+        layers_by_id.insert(nid.clone(), layer);
+        nodes.push(TypedNodeStalk {
+            id,
+            layer_rank: layer,
+            effect_bits: eff,
+            lock_ranks: locks,
+        });
+    }
+
+    let mut edges = Vec::new();
+    for (idx, (from, to)) in selected.into_iter().enumerate() {
+        let (Ok(fid), Ok(tid)) = (Id::new(from.clone()), Id::new(to.clone())) else {
+            continue;
+        };
+        let src_eff = effects_by_id.get(&from).copied().unwrap_or(0);
+        let src_layer = layers_by_id.get(&from).copied().unwrap_or(2);
+        let dst_layer = layers_by_id.get(&to).copied().unwrap_or(2);
+        let allowed_effect_mask = if src_layer == 0 {
+            src_eff | EFFECT_IO | EFFECT_DB
+        } else {
+            src_eff
+        };
+        edges.push(TypedCallEdge {
+            edge_id: Id::new(format!("tsheaf:e:{idx}"))?,
+            from: fid,
+            to: tid,
+            allowed_effect_mask,
+            requires_monotone_layer: src_layer != dst_layer,
+        });
+    }
+
+    let rep = analyze_typed_effect_sheaf(&EffectLayerSheafInput {
+        space_id: space_id.clone(),
+        nodes,
+        edges,
+    })?;
+    let mut details: Vec<String> = rep
+        .violations
+        .iter()
+        .take(12)
+        .map(|v| format!("[{:?}] {} -> {}: {}", v.kind, v.from_id, v.to_id, v.detail))
+        .collect();
+    if details.is_empty() && rep.h1_dimension > 0 {
+        details.push(format!(
+            "non-zero sheaf obstruction H^1={}",
+            rep.h1_dimension
+        ));
+    }
+    Ok((
+        rep.h0_dimension,
+        rep.h1_dimension,
+        rep.violations.len(),
+        rep.lock_order_cycles.len(),
+        details,
+        truncated,
+    ))
+}
+
+type DowkerSummary = (
+    usize,
+    usize,
+    usize,
+    i64,
+    usize,
+    usize,
+    usize,
+    Vec<String>,
+    bool,
+);
+
+fn build_dowker_report(db: &CodeGraphDb, max_objects: usize) -> Result<DowkerSummary> {
+    let top = db.load_top_symbol_metrics(max_objects)?;
+    let top_set: BTreeSet<String> = top.into_iter().map(|r| r.0).collect();
+    let mut map: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
+    for (from, to, _, _) in db.load_typed_edges_by_types(&["calls"])? {
+        if top_set.contains(&from) && !to.starts_with("unresolved:") && from != to {
+            if let (Ok(f), Ok(t)) = (Id::new(from), Id::new(to)) {
+                map.entry(f).or_default().insert(t);
+            }
+        }
+    }
+    if map.is_empty() {
+        return Ok((0, 0, 0, 0, 0, 0, 0, Vec::new(), false));
+    }
+    let rep = analyze_dowker_complex(&DowkerInput {
+        context: FormalContext::new(map),
+        max_objects,
+        max_simplices: 256,
+    })?;
+    let details: Vec<String> = rep
+        .leaky_cycle_witnesses
+        .iter()
+        .take(8)
+        .map(|tri| {
+            let names: Vec<String> = tri
+                .iter()
+                .map(|id| {
+                    db.load_hop_node_meta(id.as_str(), 0, "dowker".into())
+                        .map(|n| n.label)
+                        .unwrap_or_else(|_| id.as_str().to_owned())
+                })
+                .collect();
+            format!("leaky_3ring[{}]", names.join(", "))
+        })
+        .collect();
+    Ok((
+        rep.betti_0,
+        rep.betti_1,
+        rep.betti_2,
+        rep.euler_characteristic,
+        rep.vertex_count,
+        rep.edge_count,
+        rep.triangle_count,
+        details,
+        rep.truncated,
+    ))
+}
+
+fn build_egraph_report(
+    db: &CodeGraphDb,
+    max_cells: usize,
+) -> Result<(usize, usize, usize, Vec<String>)> {
+    let top = db.load_top_symbol_metrics(max_cells)?;
+    let top_set: BTreeSet<String> = top.iter().map(|r| r.0.clone()).collect();
+    let mut callees_by_sym: BTreeMap<String, Vec<Id>> = BTreeMap::new();
+    for (from, to, _, _) in db.load_typed_edges_by_types(&["calls"])? {
+        if top_set.contains(&from) && !to.starts_with("unresolved:") && from != to {
+            if let Ok(tid) = Id::new(to) {
+                callees_by_sym.entry(from).or_default().push(tid);
+            }
+        }
+    }
+    let mut signatures: BTreeMap<Id, (String, Vec<Id>)> = BTreeMap::new();
+    for (cid, _, _, _) in top {
+        let Ok(id) = Id::new(cid.clone()) else {
+            continue;
+        };
+        let kind = db
+            .load_payload(&cid)?
+            .map(|p| p.kind)
+            .unwrap_or_else(|| "symbol".to_owned());
+        let mut children = callees_by_sym.remove(&cid).unwrap_or_default();
+        children.sort();
+        children.dedup();
+        signatures.insert(id, (kind, children));
+    }
+    if signatures.is_empty() {
+        return Ok((0, 0, 0, Vec::new()));
+    }
+    let rep = compute_quotient_from_signatures(&signatures, &[]);
+    let details: Vec<String> = rep
+        .clone_groups
+        .iter()
+        .take(10)
+        .map(|grp| {
+            let names: Vec<String> = grp
+                .iter()
+                .map(|id| {
+                    db.load_hop_node_meta(id.as_str(), 0, "egraph".into())
+                        .map(|n| n.label)
+                        .unwrap_or_else(|_| id.as_str().to_owned())
+                })
+                .collect();
+            format!("equiv[{}]", names.join(", "))
+        })
+        .collect();
+    Ok((
+        rep.original_cell_count,
+        rep.quotient_cell_count,
+        rep.collapsed_cell_count,
+        details,
+    ))
+}
+
+type CochangeSummary = (usize, usize, usize, usize, String, Vec<String>, bool);
+
+fn build_cochange_report(db: &CodeGraphDb, max_pairs: usize) -> Result<CochangeSummary> {
+    let Some(repo_root) = db.load_repo_root()? else {
+        return Ok((
+            0,
+            0,
+            0,
+            0,
+            "association-only (Unreviewed): no repo_root stored".to_owned(),
+            Vec::new(),
+            false,
+        ));
+    };
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(&repo_root)
+        .args([
+            "log",
+            "-n",
+            "100",
+            "--name-only",
+            "--pretty=format:COMMIT:%H",
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Ok((
+            0,
+            0,
+            0,
+            0,
+            "association-only (Unreviewed): git log unavailable".to_owned(),
+            Vec::new(),
+            false,
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut commits = Vec::new();
+    let mut cur_sha: Option<String> = None;
+    let mut cur_members: Vec<Id> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(sha) = trimmed.strip_prefix("COMMIT:") {
+            if let Some(prev) = cur_sha.take() {
+                if !cur_members.is_empty() {
+                    commits.push(CommitHyperedge {
+                        commit_id: prev,
+                        member_ids: std::mem::take(&mut cur_members),
+                    });
+                }
+            }
+            cur_sha = Some(sha.to_owned());
+        } else if !trimmed.is_empty() {
+            let norm = trimmed.replace('\\', "/");
+            if let Ok(id) = Id::new(format!("file:{norm}")) {
+                cur_members.push(id);
+            }
+        }
+    }
+    if let Some(prev) = cur_sha.take() {
+        if !cur_members.is_empty() {
+            commits.push(CommitHyperedge {
+                commit_id: prev,
+                member_ids: cur_members,
+            });
+        }
+    }
+    let mut static_edges = BTreeSet::new();
+    for (from, to, _, _) in db.load_typed_edges_by_types(&["depends_on"])? {
+        if from.starts_with("file:") && to.starts_with("file:") && from != to {
+            if let (Ok(fid), Ok(tid)) = (Id::new(from), Id::new(to)) {
+                static_edges.insert((fid, tid));
+            }
+        }
+    }
+    let rep = analyze_cochange_hypergraph(&CochangeInput {
+        commits,
+        static_edges,
+        min_cochange_count: 2,
+        max_pairs,
+    });
+    let details: Vec<String> = rep
+        .hidden_couplings
+        .iter()
+        .take(max_pairs)
+        .map(|c| {
+            let tag = if c.has_static_edge {
+                "static"
+            } else {
+                "hidden"
+            };
+            format!(
+                "[{tag}|Unreviewed] {} <-> {} (n={}, pmi={:.2}, P={:.2}/{:.2})",
+                c.left_id,
+                c.right_id,
+                c.cochange_count,
+                c.pmi,
+                c.conditional_prob_ab,
+                c.conditional_prob_ba
+            )
+        })
+        .collect();
+    Ok((
+        rep.total_commits,
+        rep.total_hyperedges,
+        rep.hidden_couplings
+            .iter()
+            .filter(|c| !c.has_static_edge)
+            .count(),
+        rep.static_confirmed_pairs,
+        rep.caveat,
+        details,
+        rep.truncated,
+    ))
+}
+
+type DbspSummary = (usize, usize, usize, usize, bool, Vec<String>);
+
+fn build_dbsp_report(db: &CodeGraphDb, max_edges: usize) -> Result<DbspSummary> {
+    let mut sample_edges = Vec::new();
+    for (from, to, _, _) in db.load_typed_edges_by_types(&["calls"])? {
+        if from.starts_with("unresolved:") || to.starts_with("unresolved:") || from == to {
+            continue;
+        }
+        if let (Ok(fid), Ok(tid)) = (Id::new(from), Id::new(to)) {
+            sample_edges.push((fid, tid));
+            if sample_edges.len() >= max_edges {
+                break;
+            }
+        }
+    }
+    if sample_edges.is_empty() {
+        return Ok((0, 0, 0, 0, true, Vec::new()));
+    }
+    let edges_cnt = sample_edges.len();
+    let split = edges_cnt.saturating_sub(1).max(1);
+    let base_edges = &sample_edges[..split];
+    let probe_edge = sample_edges.last().cloned();
+    let mut tc = IncrementalTransitiveClosure::from_edges(3, base_edges.iter().cloned());
+    let mut delta_added = 0usize;
+    let mut delta_removed = 0usize;
+    let mut parity_ok = true;
+    let mut details = Vec::new();
+    if let Some(edge) = probe_edge {
+        let mut ins = ZSet::empty();
+        ins.add_weight(edge.clone(), 1);
+        delta_added = tc.apply_edge_delta(&ins).len();
+        let full_with = IncrementalTransitiveClosure::from_edges(3, sample_edges.iter().cloned());
+        parity_ok = tc.reach_counts == full_with.reach_counts;
+        if edges_cnt > 1 {
+            let mut del = ZSet::empty();
+            del.add_weight(edge.clone(), -1);
+            delta_removed = tc.apply_edge_delta(&del).len();
+            let full_without =
+                IncrementalTransitiveClosure::from_edges(3, base_edges.iter().cloned());
+            parity_ok = parity_ok && (tc.reach_counts == full_without.reach_counts);
+            let _ = tc.apply_edge_delta(&ins);
+        }
+        details.push(format!(
+            "probe={} -> {} (insert_delta={delta_added}, delete_delta={delta_removed}, parity={parity_ok})",
+            edge.0, edge.1
+        ));
+    }
+    let reach_cnt = tc.reach_counts.len();
+    Ok((
+        edges_cnt,
+        reach_cnt,
+        delta_added,
+        delta_removed,
+        parity_ok,
+        details,
+    ))
 }
 
 /// Ingests LCOV, SCIP/LSP JSON, or generic witness JSON into `evidence_records`,
@@ -1059,16 +1540,24 @@ pub fn run_evidence(
         let path = file_path.ok_or_else(|| {
             CodeGraphenError::InvalidInput("`path` is required for evidence ingest".to_owned())
         })?;
-        let raw = std::fs::read_to_string(path)?;
         let fmt = format.unwrap_or("witness");
         let uri = path.to_string_lossy().to_string();
-        let records = match fmt {
-            "lcov" => parse_lcov_evidence(db, &raw, &uri, now)?,
-            "scip-json" | "lsp-calls" | "witness" => parse_json_evidence(db, &raw, fmt, &uri, now)?,
-            other => {
-                return Err(CodeGraphenError::InvalidInput(format!(
-                    "unsupported evidence format {other:?}: expected lcov|scip-json|lsp-calls|witness"
-                )));
+        let records = if fmt == "scip" {
+            let bytes = std::fs::read(path)?;
+            let index = crate::scip::decode_scip_index(&bytes)?;
+            crate::scip::scip_index_to_evidence(db, &index, &uri, now)?
+        } else {
+            let raw = std::fs::read_to_string(path)?;
+            match fmt {
+                "lcov" => parse_lcov_evidence(db, &raw, &uri, now)?,
+                "scip-json" | "lsp-calls" | "witness" => {
+                    parse_json_evidence(db, &raw, fmt, &uri, now)?
+                }
+                other => {
+                    return Err(CodeGraphenError::InvalidInput(format!(
+                        "unsupported evidence format {other:?}: expected lcov|scip|scip-json|lsp-calls|witness"
+                    )));
+                }
             }
         };
         for rec in &records {

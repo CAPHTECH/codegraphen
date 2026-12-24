@@ -395,7 +395,8 @@ impl CodeGraphQuery {
         )
     }
 
-    /// Computes the shortest directed path over `relation_type` using HigherGraphen's `reachable_in`.
+    /// Computes the shortest directed path over `relation_type` using HigherGraphen's `reachable_in`,
+    /// attaching a compact 1-line `bottleneck_summary` when reachable.
     pub fn path(
         &self,
         from_target: &str,
@@ -403,18 +404,34 @@ impl CodeGraphQuery {
         relation_type: &str,
         max_depth: usize,
     ) -> Result<CallPathResult> {
+        self.path_with_options(from_target, to_target, relation_type, max_depth, false)
+    }
+
+    /// Computes shortest path with optional indirect-edge inclusion (`possible_calls`/`implements_method`).
+    pub fn path_with_options(
+        &self,
+        from_target: &str,
+        to_target: &str,
+        relation_type: &str,
+        max_depth: usize,
+        include_indirect: bool,
+    ) -> Result<CallPathResult> {
         let from_id_str = self.db.resolve_target_cell(from_target)?;
         let to_id_str = self.db.resolve_target_cell(to_target)?;
+        let mut opts = TraversalOptions::new()
+            .with_relation_type(relation_type)
+            .with_max_depth(max_depth);
+        if include_indirect && relation_type == "calls" {
+            opts = opts
+                .with_relation_type("possible_calls")
+                .with_relation_type("implements_method");
+        }
         let query = ReachabilityQuery::new(
             self.space_id.clone(),
             Id::new(from_id_str)?,
             Id::new(to_id_str)?,
         )
-        .with_options(
-            TraversalOptions::new()
-                .with_relation_type(relation_type)
-                .with_max_depth(max_depth),
-        );
+        .with_options(opts);
         let res = reachable_in(self.db.space_store(), &query)?;
         match res.shortest_path {
             Some(path) => {
@@ -429,11 +446,50 @@ impl CodeGraphQuery {
                     .map(|step| step.incidence_id.to_string())
                     .collect();
                 let nodes = self.db.load_path_nodes(&cell_ids)?;
+                let bottleneck_summary = if relation_type == "calls" && cell_ids.len() >= 3 {
+                    hg_advanced::compute_cut_with_options(
+                        &self.db,
+                        &self.space_id,
+                        from_target,
+                        to_target,
+                        max_depth.min(8),
+                        include_indirect,
+                    )
+                    .ok()
+                    .map(|c| {
+                        let cuts: Vec<String> = c
+                            .min_cut_sets
+                            .iter()
+                            .take(2)
+                            .map(|s| {
+                                s.iter()
+                                    .map(|n| n.label.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("+")
+                            })
+                            .collect();
+                        let arts: Vec<&str> = c
+                            .articulation_points
+                            .iter()
+                            .take(4)
+                            .map(|n| n.label.as_str())
+                            .collect();
+                        format!(
+                            "min_cut=[{}] art=[{}] bridges={}",
+                            cuts.join(", "),
+                            arts.join(", "),
+                            c.bridge_count
+                        )
+                    })
+                } else {
+                    None
+                };
                 Ok(CallPathResult {
                     reachable: true,
                     cell_ids,
                     nodes,
                     incidence_ids,
+                    bottleneck_summary,
                 })
             }
             None => Ok(CallPathResult {
@@ -441,8 +497,27 @@ impl CodeGraphQuery {
                 cell_ids: Vec::new(),
                 nodes: Vec::new(),
                 incidence_ids: Vec::new(),
+                bottleneck_summary: None,
             }),
         }
+    }
+
+    /// Computes bounded minimum vertex-cut sets with optional indirect dispatch edges.
+    pub fn cut_with_options(
+        &self,
+        from: &str,
+        to: &str,
+        max_depth: usize,
+        include_indirect: bool,
+    ) -> Result<CutReport> {
+        hg_advanced::compute_cut_with_options(
+            &self.db,
+            &self.space_id,
+            from,
+            to,
+            max_depth,
+            include_indirect,
+        )
     }
 
     /// Detects simple directed cycles over `relation_type` directly over `SqliteSpaceStore`.

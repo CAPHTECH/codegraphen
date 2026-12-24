@@ -392,6 +392,9 @@ pub struct CallPathResult {
     pub nodes: Vec<PathStepNode>,
     /// Ordered incidence identifiers along the shortest path.
     pub incidence_ids: Vec<String>,
+    /// Optional 1-line min-cut / articulation summary computed when reachable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bottleneck_summary: Option<String>,
 }
 
 /// Cycle witness returned by `cycles`.
@@ -500,6 +503,21 @@ pub struct ImpactReport {
     /// Optional minimal test plan selected via weighted set cover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minimal_test_plan: Option<MinimalTestPlan>,
+    /// Compact closure/soundness certificate listing exact indirect dispatch sites.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soundness_certificate: Option<SoundnessCertificate>,
+}
+
+/// Compact closure certificate enumerating indirect dispatch sites so agents skip full file reads.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SoundnessCertificate {
+    /// Direct static call-graph closure status (`"closed"` or `"open"`).
+    pub direct_status: String,
+    /// Total indirect/trait/FromStr/closure sites touching this target.
+    pub indirect_site_count: usize,
+    /// Compact `file:line | snippet` entries for top indirect sites.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub indirect_sites: Vec<String>,
 }
 
 /// One prioritized symbol entry returned by `overview` / `codegraph_overview`.
@@ -856,6 +874,9 @@ pub struct DiffImpactReport {
     /// Optional persistence homology drift summary (`--topology`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topology_drift: Option<TopologyDriftSummary>,
+    /// Compact inline contract delta lines (signatures, structs, DDL) extracted from git diff.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contract_deltas: Vec<String>,
 }
 
 /// Two-endpoint bounded min-cut & bottleneck report powered by `analyze_subgraph_in`.
@@ -880,6 +901,9 @@ pub struct CutReport {
     /// True when this symbol belongs to a test file, `#[cfg(test)]` module, or `#[test]` fn.
     #[serde(default)]
     pub truncated: bool,
+    /// Optional closure/soundness certificate listing indirect sites touching the cone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soundness_certificate: Option<SoundnessCertificate>,
 }
 
 /// Compact why-provenance witness chain explaining why a caller is impacted.

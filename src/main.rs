@@ -153,6 +153,9 @@ enum Command {
         /// Maximum traversal depth.
         #[arg(long, default_value_t = 12)]
         max_depth: usize,
+        /// Include indirect edges (`possible_calls`, `implements_method`).
+        #[arg(long)]
+        include_indirect: bool,
     },
     /// Find simple directed cycles over a relation type.
     Cycles {
@@ -209,6 +212,9 @@ enum Command {
         /// Maximum forward traversal depth.
         #[arg(long, default_value_t = 8)]
         depth: usize,
+        /// Include indirect edges (`possible_calls`, `implements_method`).
+        #[arg(long)]
+        include_indirect: bool,
     },
     /// Compute a budgeted hierarchical overview powered by HigherGraphen projection.
     Overview {
@@ -318,9 +324,9 @@ enum Command {
         #[arg(long)]
         ref_b: Option<String>,
     },
-    /// Run HigherGraphen topology/math analysis (`homology|hodge|sheaf|fca|mdl|slice|zset`).
+    /// Run HigherGraphen topology/math analysis (`homology|hodge|sheaf|fca|mdl|slice|zset|dowker|egraph|cochange|dbsp`).
     Topology {
-        /// Analysis kind (`homology`, `hodge`, `sheaf`, `fca`, `mdl`, `slice`, `zset`).
+        /// Analysis kind (`homology`, `hodge`, `sheaf`, `fca`, `mdl`, `slice`, `zset`, `dowker`, `egraph`, `cochange`, `dbsp`).
         analysis: String,
         /// Optional target symbol (for `mdl` or `slice`).
         #[arg(long)]
@@ -346,7 +352,7 @@ enum Command {
         /// Action: `ingest` or `summary`.
         #[arg(long, default_value = "summary")]
         action: String,
-        /// Format for `ingest`: `lcov`, `scip-json`, `lsp-calls`, or `witness`.
+        /// Format for `ingest`: `lcov`, `scip`, `scip-json`, `lsp-calls`, or `witness`.
         #[arg(long)]
         format: Option<String>,
         /// Input file path for `ingest`.
@@ -575,10 +581,12 @@ fn run() -> Result<()> {
             to,
             relation,
             max_depth,
+            include_indirect,
         } => {
             let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
             let query = CodeGraphQuery::open(&db_path)?;
-            let result = query.path(&from, &to, &relation, max_depth)?;
+            let result =
+                query.path_with_options(&from, &to, &relation, max_depth, include_indirect)?;
             if cli.json {
                 print_json(&result)?;
             } else {
@@ -667,10 +675,15 @@ fn run() -> Result<()> {
                 println!("{}", format::format_diff_impact(&report));
             }
         }
-        Command::Cut { from, to, depth } => {
+        Command::Cut {
+            from,
+            to,
+            depth,
+            include_indirect,
+        } => {
             let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
             let query = CodeGraphQuery::open(&db_path)?;
-            let report = query.cut(&from, &to, depth)?;
+            let report = query.cut_with_options(&from, &to, depth, include_indirect)?;
             if cli.json {
                 print_json(&report)?;
             } else {

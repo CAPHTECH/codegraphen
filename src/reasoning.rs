@@ -452,6 +452,12 @@ pub fn compute_impact_full(
         None
     };
 
+    let soundness_certificate = Some(hg_advanced::build_soundness_certificate(
+        db,
+        &candidate_callers,
+        blocking_count == 0,
+    ));
+
     Ok(ImpactReport {
         target_id,
         target_label,
@@ -474,6 +480,7 @@ pub fn compute_impact_full(
         loss_regions: abs.loss_regions,
         recommended_observations,
         minimal_test_plan,
+        soundness_certificate,
     })
 }
 

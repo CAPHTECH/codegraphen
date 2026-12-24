@@ -408,6 +408,18 @@ pub fn format_impact(report: &ImpactReport) -> String {
         }
     }
 
+    if let Some(ref cert) = report.soundness_certificate {
+        if cert.indirect_site_count > 0 {
+            let _ = write!(
+                out,
+                "\nsoundness: direct={} | indirect_sites={}",
+                cert.direct_status, cert.indirect_site_count
+            );
+            for site in cert.indirect_sites.iter().take(4) {
+                let _ = write!(out, "\n  {site}");
+            }
+        }
+    }
     if !report.completion_candidates.is_empty() {
         let _ = write!(
             out,
@@ -606,6 +618,7 @@ pub fn format_diff_impact(report: &DiffImpactReport) -> String {
                     cell_ids: Vec::new(),
                     nodes: v.witness_nodes.clone(),
                     incidence_ids: Vec::new(),
+                    bottleneck_summary: None,
                 };
                 let _ = write!(out, " | witness: {}", format_path(&dummy));
             }
@@ -637,6 +650,12 @@ pub fn format_diff_impact(report: &DiffImpactReport) -> String {
     }
     if let Some(ref drift) = report.topology_drift {
         let _ = write!(out, "\ntopology: {}", drift.summary);
+    }
+    if !report.contract_deltas.is_empty() {
+        let _ = write!(out, "\ncontract deltas ({}):", report.contract_deltas.len());
+        for line in report.contract_deltas.iter().take(12) {
+            let _ = write!(out, "\n  {line}");
+        }
     }
     out
 }
@@ -680,6 +699,18 @@ pub fn format_cut(report: &CutReport) -> String {
             "\n{}",
             format_hops_grouped(&report.articulation_points)
         );
+    }
+    if let Some(ref cert) = report.soundness_certificate {
+        if cert.indirect_site_count > 0 {
+            let _ = write!(
+                out,
+                "\nsoundness: direct={} | indirect_sites={}",
+                cert.direct_status, cert.indirect_site_count
+            );
+            for site in cert.indirect_sites.iter().take(4) {
+                let _ = write!(out, "\n  {site}");
+            }
+        }
     }
     out
 }
@@ -824,6 +855,7 @@ pub fn format_verify(report: &VerifyReport) -> String {
             cell_ids: Vec::new(),
             nodes: report.witness_nodes.clone(),
             incidence_ids: Vec::new(),
+            bottleneck_summary: None,
         };
         let _ = write!(out, "\nwitness: {}", format_path(&dummy));
     }
@@ -879,6 +911,7 @@ pub fn format_audit(report: &AuditReport) -> String {
                     cell_ids: Vec::new(),
                     nodes: v.witness_nodes.clone(),
                     incidence_ids: Vec::new(),
+                    bottleneck_summary: None,
                 };
                 let _ = write!(out, " | witness: {}", format_path(&dummy));
             }
@@ -1009,7 +1042,11 @@ pub fn format_path(result: &CallPathResult) -> String {
         parts.push(format!("{} ({loc})", node.label));
         prev_path = cur_path;
     }
-    parts.join(" -> ")
+    let mut out = parts.join(" -> ");
+    if let Some(ref b) = result.bottleneck_summary {
+        let _ = write!(out, "\n{b}");
+    }
+    out
 }
 
 fn append_grouped_edges(
