@@ -2,8 +2,10 @@
 
 Incremental multi-language code graph indexer, query CLI, and stdio MCP server
 built on [HigherGraphen](https://github.com/CAPHTECH/higher-graphen) — designed
-to cut AI coding agent context-window token consumption by **90%–99%** compared
-to `rg` + full-file reads, while keeping queries in the single-digit millisecond range.
+to cut AI coding agent context-window token consumption by **84%–97%** during
+code exploration and impact scoping (and **~72%** end-to-end when including
+target-file reads for editing) compared to a realistic `rg` + windowed-read
+workflow, while keeping queries in the single-digit millisecond range.
 
 ## Supported Languages
 
@@ -27,44 +29,47 @@ unrelated languages).
 
 The primary performance goal of `codegraphen` is minimizing **AI agent token
 consumption** while preserving exact call-graph, test-caller, and specification
-context. All measurements below were collected with `v0.4.0` (`--release` on
+context. Token measurements below were collected with `v0.4.2` (`--release` on
 Linux, backed by [`higher-graphen-store-sqlite`](https://crates.io/crates/higher-graphen-store-sqlite)
-`0.10.0`) on [`CAPHTECH/higher-graphen`](https://github.com/CAPHTECH/higher-graphen)
-(`v0.10.0`: `317` indexed files including `.rs`, `.md`, and `.xry` with
-`.gitignore` and hidden dot-directories excluded; `6,176` defined symbols,
-`1,018` unresolved stubs, `29,088` incidences). Exact figures depend on hardware
+`0.10.1`) on [`CAPHTECH/higher-graphen`](https://github.com/CAPHTECH/higher-graphen)
+(`318` indexed files including `.rs`, `.md`, and `.xry` with `.gitignore` and
+hidden dot-directories excluded; `6,186` defined symbols, `1,006` unresolved
+stubs, `29,254` incidences). Storage/indexing/latency figures below were
+measured on `v0.4.0` (`store-sqlite 0.10.0`). Exact figures depend on hardware
 and repository size.
 
 ### AI Agent Token Consumption Reduction
 
 Tokens are estimated as `ceil(chars / 4)` for `codegraphen` output versus a
-baseline of running `rg -n` and reading the matching source, test, and spec
-files in full:
+realistic AI coding agent workflow without a code graph: `rg -n` plus targeted
+50–90-line windowed reads around matching definitions and call sites (not
+reading every matching file or the entire repository in full):
 
-| Task | Baseline (`rg` + files) | `codegraphen` | Reduction |
+| Task | Realistic Baseline (`rg` + windowed reads) | `codegraphen` | Reduction |
 | --- | ---: | ---: | ---: |
-| File structure survey (`outline store/patch.rs --signatures`) | ~4,526 tok (1 file) | ~426 tok | **90.6%** (10.6x) |
-| Symbol context + 2-hop callers (`brief validate_cell_references`) | ~9,758 tok (`rg` + 2 files) | ~475 tok | **95.1%** (20.5x) |
-| Symbol survey (`brief --signatures validate_cell_references`) | ~9,758 tok (`rg` + 2 files) | ~260 tok | **97.3%** (37.5x) |
-| Change impact incl. tests & specs (`impact apply_patch --depth 2`) | ~23,442 tok (`rg` + 6 files) | ~379 tok | **98.4%** (61.9x) |
-| Hub-symbol impact summary (`impact Id::new --depth 2 --summary`, 558 callers) | ~264,135 tok (`rg` + 70 files) / ~6,988 tok (raw impact) | ~313 tok | **99.9%** (843.9x) / **95.5%** (22.3x vs raw) |
-| Budgeted repo overview (`overview --budget 25`, 6,176 symbols) | ~557,351 tok (181 `.rs` files) | ~643 tok | **99.9%** (866.8x) |
-| Seeded neighborhood overview (`overview --seed apply_patch --depth 2 --budget 25`) | ~23,442 tok (`rg` + 6 files) | ~803 tok | **96.6%** (29.2x) |
-| Multi-hop call path (`path run_architecture_input_lift insert_cell`) | ~35,255 tok (`rg` + 7 files) | ~63 tok | **99.8%** (559.6x) |
-| Reachability verification (`verify --from ... --target ...`) | ~35,255 tok (`rg` + 7 files) | ~88 tok | **99.8%** (400.6x) |
-| **Combined (4 core tasks: outline + brief + impact + path)** | **~72,981 tok** | **~1,343 tok** (`~1,128` w/ `--signatures`) | **98.2%** (54.3x) / **98.5%** (64.7x) |
+| File structure survey (`outline store/patch.rs --signatures`) | ~4,526 tok (reading 1 file, 561 lines) | ~426 tok | **90.6%** (10.6x) |
+| Symbol context + 2-hop callers (`brief validate_cell_references --depth 2`) | ~4,438 tok (2-hop `rg` + 3 windowed reads) | ~475 tok | **89.3%** (9.3x) |
+| Symbol survey (`brief validate_cell_references --depth 2 --signatures`) | ~4,438 tok (2-hop `rg` + 3 windowed reads) | ~260 tok | **94.1%** (17.1x) |
+| Change impact incl. tests & specs (`impact apply_patch --depth 2`) | ~2,393 tok (`rg` + 3 windowed reads) | ~379 tok | **84.2%** (6.3x) |
+| Hub-symbol impact summary (`impact Id::new --depth 2 --summary`, 558 callers) | ~2,815 tok (`rg -n Id::new` only) / ~7,043 tok (raw call graph) | ~313 tok | **88.9%** (9.0x) / **95.6%** (22.5x vs raw) |
+| Budgeted repo overview (`overview --budget 25`) | ~19,049 tok (`Cargo.toml` + `.rs` tree + crate `lib.rs`) | ~646 tok | **96.6%** (29.5x) |
+| Seeded neighborhood overview (`overview --seed apply_patch --depth 2 --budget 25`) | ~2,393 tok (`rg` + 3 windowed reads) | ~804 tok | **66.4%** (3.0x) |
+| Multi-hop call path (`path run_architecture_input_lift insert_cell`) | ~2,019 tok (2 `rg` + 3 hop windows) | ~63 tok | **96.9%** (32.0x) |
+| Reachability verification (`verify --from ... --target ...`) | ~2,019 tok (2 `rg` + 3 hop windows) | ~88 tok | **95.6%** (22.9x) |
+| **Combined (4 core exploration tasks: outline + brief + impact + path)** | **~13,376 tok** | **~1,343 tok** (`~1,128` w/ `--signatures`) | **90.0%** (10.0x) / **91.6%** (11.9x) |
+| **End-to-end investigate + edit (2-hop `brief` + 120-line target read in both arms)** | **~5,525 tok** | **~1,562 tok** | **71.7%** (3.5x) |
 
 ### Why it saves tokens (and what HigherGraphen adds)
 
-1. **Base graph layer (`90–98%`)**: Returning exact symbol snippets (or
+1. **Base graph layer (`84–94%`)**: Returning exact symbol snippets (or
    signatures via `--signatures`), `file:line` locations, and file-grouped call
-   relations instead of full file bodies provides the foundational savings
-   shared by pre-indexed call-graph stores.
-2. **HigherGraphen layer (`98% → 99.9%` & stopping repeated fallback `rg` loops)**:
+   relations instead of repeated `rg` outputs and surrounding code windows
+   provides the foundational savings shared by pre-indexed call-graph stores.
+2. **HigherGraphen layer (`94% → 97%` & stopping repeated fallback `rg` loops)**:
    - **Hub compression (`analyze_subgraph_in`)**: Extracts local dominators and
      cut-boundary callers directly on SQLite without loading the full space —
      compressing high-fanin hubs like `Id::new` (`558` callers) by an additional
-     **95.5%** beyond raw `impact` (`~6,988 → ~313 tok`).
+     **95.6%** beyond raw `impact` (`~7,043 → ~313 tok`).
    - **Budgeted projection with explicit `loss_metrics` (`project_budgeted_in`)**:
      Selects the highest-priority hub and boundary symbols within an explicit
      item budget while reporting coverage ratio and omitted count, preventing
@@ -74,11 +79,10 @@ files in full:
      answers reachability and ordering invariants directly (`~88 tok`), and
      persists confirmed edge resolutions across syncs, turns, and subagents so
      the same verification work is never repeated.
-3. **Benchmark scope (honest caveat)**: The baseline measures exploration,
-   architectural scoping, change-impact analysis, and subagent onboarding (`rg`
-   plus reading candidate files). Editing code still requires reading the target
-   files directly — the win is keeping the discovery phase from blowing up the
-   context window.
+3. **Benchmark scope (honest caveat)**: Even after adding a 120-line target-file
+   read for editing to both arms, the net task-level reduction is **~71.7%
+   (3.5x)**. For trivial single-file symbol lookups where the location is
+   already known, `rg` alone is already sufficient.
 
 ### Indexing, Storage & Sync Latency
 
