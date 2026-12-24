@@ -196,6 +196,9 @@ enum Command {
         /// Optional maximum number of tests selected by weighted set cover.
         #[arg(long)]
         max_tests: Option<usize>,
+        /// Include finite homology and persistence drift summary.
+        #[arg(long)]
+        topology: bool,
     },
     /// Compute bounded minimum vertex-cut sets and articulation points separating two symbols.
     Cut {
@@ -224,6 +227,9 @@ enum Command {
         /// Show signature lines instead of `kind name`.
         #[arg(long)]
         signatures: bool,
+        /// Overview mode (`budgeted` default or `mdl` supernode compression).
+        #[arg(long)]
+        mode: Option<String>,
     },
     /// Persist an accepted call/relation resolution and immediately upgrade the graph edge.
     Resolve {
@@ -296,6 +302,59 @@ enum Command {
         /// Skip files with syntax or UTF-8 errors during auto-sync and default `codegraph_sync`.
         #[arg(long)]
         lenient: bool,
+    },
+    /// Run DPO `what-if` or concurrent branch `conflicts` critical-pair analysis.
+    Scenario {
+        /// Submode: `what-if` or `conflicts`.
+        #[arg(long, default_value = "what-if")]
+        mode: String,
+        /// Target symbol for `what-if` removal simulation.
+        #[arg(long)]
+        target: Option<String>,
+        /// Base git ref A for `conflicts`.
+        #[arg(long)]
+        ref_a: Option<String>,
+        /// Base git ref B for `conflicts`.
+        #[arg(long)]
+        ref_b: Option<String>,
+    },
+    /// Run HigherGraphen topology/math analysis (`homology|hodge|sheaf|fca|mdl|slice|zset`).
+    Topology {
+        /// Analysis kind (`homology`, `hodge`, `sheaf`, `fca`, `mdl`, `slice`, `zset`).
+        analysis: String,
+        /// Optional target symbol (for `mdl` or `slice`).
+        #[arg(long)]
+        target: Option<String>,
+        /// Optional base git ref (for `homology` drift).
+        #[arg(long)]
+        base_ref: Option<String>,
+        /// High-sensitivity sources for noninterference check (`slice` mode).
+        #[arg(long = "high-source", value_delimiter = ',')]
+        high_sources: Vec<String>,
+        /// Low-sensitivity sinks for noninterference check (`slice` mode).
+        #[arg(long = "low-sink", value_delimiter = ',')]
+        low_sinks: Vec<String>,
+        /// Sanitizer symbols blocking taint flow (`slice` mode).
+        #[arg(long = "sanitizer", value_delimiter = ',')]
+        sanitizers: Vec<String>,
+        /// Maximum output items / subgraph cap.
+        #[arg(long, default_value_t = 24)]
+        limit: usize,
+    },
+    /// Ingest LCOV/SCIP/witness evidence or summarize persisted evidence records.
+    Evidence {
+        /// Action: `ingest` or `summary`.
+        #[arg(long, default_value = "summary")]
+        action: String,
+        /// Format for `ingest`: `lcov`, `scip-json`, `lsp-calls`, or `witness`.
+        #[arg(long)]
+        format: Option<String>,
+        /// Input file path for `ingest`.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Maximum items shown in summary.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
     },
     /// Agent lifecycle hook handler: reads hook JSON from stdin, resolves the edited file's
     /// git worktree root, incrementally syncs its index, and prints `{}`.
@@ -581,6 +640,7 @@ fn run() -> Result<()> {
             git_diff,
             depth,
             max_tests,
+            topology,
         } => {
             let repo_root = cli
                 .repo
@@ -593,12 +653,13 @@ fn run() -> Result<()> {
                 });
             let db_path = resolve_db_path(cli.db.as_deref(), repo_root.as_deref());
             let query = CodeGraphQuery::open(&db_path)?;
-            let report = query.diff_impact(
+            let report = query.diff_impact_with_topology(
                 repo_root.as_deref(),
                 &targets,
                 git_diff.as_deref(),
                 depth,
                 max_tests,
+                topology,
             )?;
             if cli.json {
                 print_json(&report)?;
@@ -622,15 +683,96 @@ fn run() -> Result<()> {
             budget,
             level,
             signatures,
+            mode,
         } => {
             let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
             let query = CodeGraphQuery::open(&db_path)?;
-            let report =
-                query.overview_with_level(seed.as_deref(), depth, budget, level.as_deref())?;
+            if mode.as_deref() == Some("mdl") {
+                let mdl = query.overview_mdl(seed.as_deref(), budget.max(12))?;
+                if cli.json {
+                    print_json(&mdl)?;
+                } else {
+                    println!("{}", format::format_mdl_overview(&mdl));
+                }
+            } else {
+                let report =
+                    query.overview_with_level(seed.as_deref(), depth, budget, level.as_deref())?;
+                if cli.json {
+                    print_json(&report)?;
+                } else {
+                    println!("{}", format::format_overview(&report, signatures));
+                }
+            }
+        }
+        Command::Scenario {
+            mode,
+            target,
+            ref_a,
+            ref_b,
+        } => {
+            let repo_root = cli
+                .repo
+                .clone()
+                .map(|r| worktree::resolve_repo_root(&r))
+                .or_else(|| {
+                    std::env::current_dir()
+                        .ok()
+                        .and_then(|cwd| worktree::find_repo_root(&cwd))
+                });
+            let db_path = resolve_db_path(cli.db.as_deref(), repo_root.as_deref());
+            let query = CodeGraphQuery::open(&db_path)?;
+            let report = query.scenario(
+                repo_root.as_deref(),
+                &mode,
+                target.as_deref(),
+                ref_a.as_deref(),
+                ref_b.as_deref(),
+            )?;
             if cli.json {
                 print_json(&report)?;
             } else {
-                println!("{}", format::format_overview(&report, signatures));
+                println!("{}", format::format_scenario(&report));
+            }
+        }
+        Command::Topology {
+            analysis,
+            target,
+            base_ref,
+            high_sources,
+            low_sinks,
+            sanitizers,
+            limit,
+        } => {
+            let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
+            let query = CodeGraphQuery::open(&db_path)?;
+            let report = query.topology(
+                &analysis,
+                target.as_deref(),
+                base_ref.as_deref(),
+                &high_sources,
+                &low_sinks,
+                &sanitizers,
+                limit,
+            )?;
+            if cli.json {
+                print_json(&report)?;
+            } else {
+                println!("{}", format::format_topology(&report));
+            }
+        }
+        Command::Evidence {
+            action,
+            format,
+            path,
+            limit,
+        } => {
+            let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
+            let query = CodeGraphQuery::open(&db_path)?;
+            let report = query.evidence(&action, format.as_deref(), path.as_deref(), limit)?;
+            if cli.json {
+                print_json(&report)?;
+            } else {
+                println!("{}", format::format_evidence(&report));
             }
         }
         Command::Resolve {

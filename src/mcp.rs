@@ -508,6 +508,33 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
             let report = query.audit_with_repo(target_repo.as_deref(), check_test_coverage)?;
             Ok(format::format_audit(&report))
         }
+        "codegraph_scenario" => {
+            let mode = opt_str(args, "mode").unwrap_or("what-if");
+            let target = opt_str(args, "target");
+            let ref_a = opt_str(args, "ref_a");
+            let ref_b = opt_str(args, "ref_b");
+            let report = query.scenario(target_repo.as_deref(), mode, target, ref_a, ref_b)?;
+            Ok(format::format_scenario(&report))
+        }
+        "codegraph_topology" => {
+            let analysis = req_str(args, "analysis")?;
+            let target = opt_str(args, "target");
+            let base_ref = opt_str(args, "base_ref");
+            let limit = opt_usize(args, "limit", 24);
+            let hs = opt_str_vec(args, "high_sources");
+            let ls = opt_str_vec(args, "low_sinks");
+            let san = opt_str_vec(args, "sanitizers");
+            let report = query.topology(analysis, target, base_ref, &hs, &ls, &san, limit)?;
+            Ok(format::format_topology(&report))
+        }
+        "codegraph_evidence" => {
+            let action = opt_str(args, "action").unwrap_or("summary");
+            let fmt = opt_str(args, "format");
+            let path = opt_str(args, "path").map(Path::new);
+            let limit = opt_usize(args, "limit", 20);
+            let report = query.evidence(action, fmt, path, limit)?;
+            Ok(format::format_evidence(&report))
+        }
         other => Err(CodeGraphenError::InvalidInput(format!(
             "unknown tool: {other}"
         ))),
@@ -535,6 +562,18 @@ fn opt_usize(args: &Value, key: &str, default: usize) -> usize {
     args.get(key)
         .and_then(Value::as_u64)
         .map_or(default, |v| v as usize)
+}
+
+fn opt_str_vec(args: &Value, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn extract_targets(args: &Value) -> Result<Vec<String>> {
@@ -801,12 +840,58 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "codegraph_audit",
-            "description": "Audit graph consistency, ambiguities, and coverage gaps.",
+            "description": "Audit graph consistency, Hodge/FCA/Sheaf health, and coverage gaps.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "repo": repo_prop(),
                     "check_test_coverage": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "codegraph_scenario",
+            "description": "DPO what-if removal or concurrent ref critical-pair conflict check.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": repo_prop(),
+                    "mode": { "type": "string", "enum": ["what-if", "conflicts"] },
+                    "target": { "type": "string" },
+                    "ref_a": { "type": "string" },
+                    "ref_b": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "codegraph_topology",
+            "description": "Math analysis: homology, hodge, sheaf, fca, mdl, slice, zset.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": repo_prop(),
+                    "analysis": { "type": "string", "enum": ["homology", "hodge", "sheaf", "fca", "mdl", "slice", "zset"] },
+                    "target": { "type": "string" },
+                    "base_ref": { "type": "string" },
+                    "high_sources": { "type": "array", "items": { "type": "string" } },
+                    "low_sinks": { "type": "array", "items": { "type": "string" } },
+                    "sanitizers": { "type": "array", "items": { "type": "string" } },
+                    "limit": { "type": "integer" }
+                },
+                "required": ["analysis"]
+            }
+        },
+        {
+            "name": "codegraph_evidence",
+            "description": "Ingest LCOV/SCIP/witness evidence or summarize confidence.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": repo_prop(),
+                    "action": { "type": "string", "enum": ["ingest", "summary"] },
+                    "format": { "type": "string", "enum": ["lcov", "scip-json", "lsp-calls", "witness"] },
+                    "path": { "type": "string" },
+                    "limit": { "type": "integer" }
                 }
             }
         }

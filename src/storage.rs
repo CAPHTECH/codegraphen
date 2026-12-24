@@ -132,7 +132,24 @@ CREATE TABLE IF NOT EXISTS mod_path_aliases (
     target_rel_path TEXT NOT NULL,
     PRIMARY KEY (declaring_file, mod_name)
 );
+CREATE TABLE IF NOT EXISTS symbol_metrics (
+    cell_id TEXT PRIMARY KEY,
+    in_deg INTEGER NOT NULL DEFAULT 0,
+    out_deg INTEGER NOT NULL DEFAULT 0,
+    two_hop_in INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS evidence_records (
+    evidence_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    subject_cell_id TEXT NOT NULL,
+    target_cell_id TEXT,
+    confidence REAL NOT NULL,
+    source_uri TEXT NOT NULL,
+    witness_json TEXT NOT NULL,
+    recorded_at INTEGER NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_symbol_payloads_rel_path ON symbol_payloads(rel_path);
+CREATE INDEX IF NOT EXISTS idx_evidence_subject ON evidence_records(subject_cell_id);
 ";
 
 impl CodeGraphDb {
@@ -895,7 +912,7 @@ impl CodeGraphDb {
         )?;
         let defined: i64 = self.store.connection().query_row(
             "SELECT COUNT(*) FROM hg_cells c LEFT JOIN hg_uris u ON u.uri_pk = c.uri_pk
-             WHERE c.space_pk = ?1 AND c.cell_type != 'code.crate' AND NOT (COALESCE(u.uri, '') = 'codegraphen://unresolved' OR c.cell_type = 'code.unresolved')",
+             WHERE c.space_pk = ?1 AND c.cell_type NOT IN ('code.crate', 'code.module_face') AND NOT (COALESCE(u.uri, '') = 'codegraphen://unresolved' OR c.cell_type = 'code.unresolved')",
             params![sp_pk],
             |row| row.get(0),
         )?;
@@ -1335,6 +1352,7 @@ impl CodeGraphDb {
                         "DELETE FROM symbol_payloads;
                          DELETE FROM indexed_files;
                          DELETE FROM mod_path_aliases;
+                         DELETE FROM symbol_metrics;
                          DROP TABLE IF EXISTS graph_incidences;
                          DROP TABLE IF EXISTS graph_cells;
                          DROP TABLE IF EXISTS meta;",
@@ -1372,6 +1390,10 @@ impl CodeGraphDb {
             )
             .map_err(|err| {
                 higher_graphen_core::CoreError::storage_failure("sidecar_updates", err.to_string())
+            })?;
+
+            refresh_symbol_metrics_sql(tx.connection(), &space_id).map_err(|err| {
+                higher_graphen_core::CoreError::storage_failure("symbol_metrics", err.to_string())
             })?;
 
             for key in commit.stale_resolution_keys {
@@ -2308,12 +2330,12 @@ fn to_storage_err(err: CodeGraphenError) -> higher_graphen_core::CoreError {
 fn sidecar_schema_ready(conn: &rusqlite::Connection) -> Result<bool> {
     let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master
-         WHERE (type = 'table' AND name IN ('indexed_files', 'symbol_payloads', 'mod_path_aliases'))
-            OR (type = 'index' AND name = 'idx_symbol_payloads_rel_path')",
+         WHERE (type = 'table' AND name IN ('indexed_files', 'symbol_payloads', 'mod_path_aliases', 'symbol_metrics', 'evidence_records'))
+            OR (type = 'index' AND name IN ('idx_symbol_payloads_rel_path', 'idx_evidence_subject'))",
         [],
         |row| row.get(0),
     )?;
-    if count < 4 {
+    if count < 7 {
         return Ok(false);
     }
     let mut stmt = conn.prepare("PRAGMA table_info(symbol_payloads)")?;
@@ -2453,6 +2475,127 @@ fn current_utc_timestamp() -> String {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + i64::from(month <= 2);
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn refresh_symbol_metrics_sql(conn: &rusqlite::Connection, space_id: &Id) -> Result<()> {
+    let sp_pk: Option<i64> = conn
+        .query_row(
+            "SELECT space_pk FROM hg_spaces WHERE space_id = ?1",
+            params![space_id.as_str()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(sp_pk) = sp_pk else {
+        return Ok(());
+    };
+    conn.execute("DELETE FROM symbol_metrics", [])?;
+    conn.execute(
+        "WITH call_edges AS (
+            SELECT i.from_pk, i.to_pk
+            FROM hg_incidences i
+            WHERE i.space_pk = ?1 AND i.relation_type = 'calls'
+        ),
+        in_deg AS (SELECT to_pk AS pk, COUNT(*) AS cnt FROM call_edges GROUP BY to_pk),
+        out_deg AS (SELECT from_pk AS pk, COUNT(*) AS cnt FROM call_edges GROUP BY from_pk),
+        two_hop AS (
+            SELECT e.to_pk AS pk, SUM(COALESCE(id.cnt, 0)) AS cnt
+            FROM call_edges e
+            LEFT JOIN in_deg id ON id.pk = e.from_pk
+            GROUP BY e.to_pk
+        )
+        INSERT INTO symbol_metrics(cell_id, in_deg, out_deg, two_hop_in)
+        SELECT c.cell_id,
+               COALESCE(id.cnt, 0),
+               COALESCE(od.cnt, 0),
+               COALESCE(th.cnt, 0)
+        FROM hg_cells c
+        LEFT JOIN in_deg id ON id.pk = c.cell_pk
+        LEFT JOIN out_deg od ON od.pk = c.cell_pk
+        LEFT JOIN two_hop th ON th.pk = c.cell_pk
+        WHERE c.space_pk = ?1
+          AND c.cell_type IN ('code.function', 'code.method', 'code.struct', 'code.enum', 'code.trait', 'code.class', 'code.interface')
+          AND (COALESCE(id.cnt, 0) > 0 OR COALESCE(od.cnt, 0) > 0)",
+        params![sp_pk],
+    )?;
+    Ok(())
+}
+
+impl CodeGraphDb {
+    /// Loads precomputed Z-set-equivalent degree/2-hop metrics sorted by fan-in descending.
+    pub fn load_top_symbol_metrics(&self, limit: usize) -> Result<Vec<(String, i64, i64, i64)>> {
+        let mut stmt = self.store.connection().prepare(
+            "SELECT cell_id, in_deg, out_deg, two_hop_in
+             FROM symbol_metrics
+             ORDER BY in_deg DESC, two_hop_in DESC, out_deg DESC, cell_id ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit.max(1) as i64], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// Upserts one persisted evidence record (never silently promotes review status).
+    pub fn upsert_evidence_record(&self, rec: &crate::model::EvidenceRecord) -> Result<()> {
+        self.store.connection().execute(
+            "INSERT INTO evidence_records(evidence_id, kind, subject_cell_id, target_cell_id, confidence, source_uri, witness_json, recorded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(evidence_id) DO UPDATE SET
+               kind = excluded.kind,
+               subject_cell_id = excluded.subject_cell_id,
+               target_cell_id = excluded.target_cell_id,
+               confidence = excluded.confidence,
+               source_uri = excluded.source_uri,
+               witness_json = excluded.witness_json,
+               recorded_at = excluded.recorded_at",
+            params![
+                rec.evidence_id,
+                rec.kind,
+                rec.subject_cell_id,
+                rec.target_cell_id,
+                rec.confidence,
+                rec.source_uri,
+                rec.witness_json,
+                rec.recorded_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Lists stored evidence records ordered deterministically by `evidence_id`.
+    pub fn list_evidence_records(&self, limit: usize) -> Result<Vec<crate::model::EvidenceRecord>> {
+        let mut stmt = self.store.connection().prepare(
+            "SELECT evidence_id, kind, subject_cell_id, target_cell_id, confidence, source_uri, witness_json, recorded_at
+             FROM evidence_records
+             ORDER BY evidence_id
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit.max(1) as i64], |r| {
+            Ok(crate::model::EvidenceRecord {
+                evidence_id: r.get(0)?,
+                kind: r.get(1)?,
+                subject_cell_id: r.get(2)?,
+                target_cell_id: r.get(3)?,
+                confidence: r.get(4)?,
+                source_uri: r.get(5)?,
+                witness_json: r.get(6)?,
+                recorded_at: r.get(7)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// Counts stored evidence records.
+    pub fn count_evidence_records(&self) -> Result<usize> {
+        let n: i64 = self.store.connection().query_row(
+            "SELECT COUNT(*) FROM evidence_records",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as usize)
+    }
 }
 
 pub(crate) fn is_test_rel_path(rel_path: &str) -> bool {

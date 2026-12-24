@@ -246,13 +246,15 @@ fn record_named_item(
 ) -> Option<String> {
     let name = node_name(node, builder.source)?;
     let qualified = qualify(scope_prefix, &name);
-    let sym_id = builder.add_symbol(
+    let cfg_contexts = extract_cfg_contexts(node, builder.source);
+    let sym_id = builder.add_symbol_with_contexts(
         node,
         owner_id,
         kind,
         name.clone(),
         qualified.clone(),
         is_test,
+        cfg_contexts,
     );
     if kind == SymbolKind::Method {
         if let Some((type_trait, method_name)) = qualified.rsplit_once("::") {
@@ -985,6 +987,47 @@ fn extract_pattern_ident(pattern: Node<'_>, source: &str) -> Option<String> {
     let text = normalize_inline(node_text(pattern, source));
     let cleaned = text.strip_prefix("mut ").unwrap_or(&text).trim();
     is_ident(cleaned).then(|| cleaned.to_owned())
+}
+
+fn extract_cfg_contexts(node: Node<'_>, source: &str) -> Vec<String> {
+    let mut ctxs = BTreeSet::new();
+    let mut prev = node.prev_sibling();
+    while let Some(sib) = prev {
+        match sib.kind() {
+            "attribute_item" => {
+                let text = normalize_inline(node_text(sib, source));
+                if let Some(inner) = text
+                    .strip_prefix("#[cfg(")
+                    .and_then(|s| s.strip_suffix(")]"))
+                {
+                    parse_cfg_clause(inner, &mut ctxs);
+                }
+                prev = sib.prev_sibling();
+            }
+            "line_comment" | "block_comment" => prev = sib.prev_sibling(),
+            _ => break,
+        }
+    }
+    ctxs.into_iter().collect()
+}
+
+fn parse_cfg_clause(raw: &str, out: &mut BTreeSet<String>) {
+    let t = raw.trim();
+    if t == "test" {
+        out.insert("context:cfg:test".to_owned());
+        return;
+    }
+    if let Some((k, v)) = t.split_once('=') {
+        let key = k.trim();
+        let val = v.trim().trim_matches('"');
+        if matches!(
+            key,
+            "feature" | "target_os" | "target_arch" | "target_family"
+        ) && !val.is_empty()
+        {
+            out.insert(format!("context:cfg:{key}:{val}"));
+        }
+    }
 }
 
 fn extract_mod_path_attr(node: Node<'_>, source: &str) -> Option<String> {

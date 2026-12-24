@@ -488,6 +488,89 @@ impl CodeGraphQuery {
         })
     }
 
+    /// Computes MDL graph summarization around `seed` (or highest-degree hub when omitted).
+    pub fn overview_mdl(
+        &self,
+        seed: Option<&str>,
+        max_cells: usize,
+    ) -> Result<crate::model::MdlOverviewReport> {
+        crate::hg_math_cmd::compute_mdl_overview(&self.db, &self.space_id, seed, max_cells)
+    }
+
+    /// Computes `diff-impact` with optional homology/persistence drift summary.
+    pub fn diff_impact_with_topology(
+        &self,
+        repo_root: Option<&Path>,
+        targets: &[String],
+        git_ref: Option<&str>,
+        max_depth: usize,
+        max_tests: Option<usize>,
+        include_topology: bool,
+    ) -> Result<DiffImpactReport> {
+        let mut report = self.diff_impact(repo_root, targets, git_ref, max_depth, max_tests)?;
+        if include_topology {
+            report.topology_drift =
+                crate::hg_math_cmd::compute_topology_drift(&self.db, &self.space_id, git_ref).ok();
+        }
+        Ok(report)
+    }
+
+    /// Runs DPO `what-if` or concurrent `conflicts` critical-pair analysis.
+    pub fn scenario(
+        &self,
+        repo_root: Option<&Path>,
+        mode: &str,
+        target: Option<&str>,
+        ref_a: Option<&str>,
+        ref_b: Option<&str>,
+    ) -> Result<crate::model::ScenarioReport> {
+        crate::hg_math_cmd::compute_scenario(
+            &self.db,
+            &self.space_id,
+            mode,
+            target,
+            ref_a,
+            ref_b,
+            repo_root,
+        )
+    }
+
+    /// Runs HigherGraphen topology/math analysis across `homology|hodge|sheaf|fca|mdl|slice|zset`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn topology(
+        &self,
+        analysis: &str,
+        target: Option<&str>,
+        base_ref: Option<&str>,
+        high_sources: &[String],
+        low_sinks: &[String],
+        sanitizers: &[String],
+        limit: usize,
+    ) -> Result<crate::model::TopologyReport> {
+        crate::hg_math_cmd::compute_topology(
+            &self.db,
+            &self.space_id,
+            analysis,
+            target,
+            base_ref,
+            high_sources,
+            low_sinks,
+            sanitizers,
+            limit,
+        )
+    }
+
+    /// Ingests LCOV/SCIP/witness evidence or summarizes stored evidence records.
+    pub fn evidence(
+        &self,
+        action: &str,
+        format: Option<&str>,
+        file_path: Option<&Path>,
+        limit: usize,
+    ) -> Result<crate::model::EvidenceSummaryReport> {
+        crate::hg_math_cmd::run_evidence(&self.db, action, format, file_path, limit)
+    }
+
     fn expand_hops(
         &self,
         root_id: &str,

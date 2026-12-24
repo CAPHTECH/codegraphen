@@ -399,14 +399,54 @@ pub fn recommend_next_observations(
 
     let options = InformationGainOptions::new().with_max_recommended_actions(limit);
     let report = score_multi_claim_information_gain(&states, &actions, &options)?;
+    let ordered_ids: Vec<Id> = if states.len() >= 2 && actions.len() >= 2 {
+        let batch = higher_graphen_reasoning::optimization::plan_batch_voi(
+            &states,
+            &actions,
+            (limit.max(1) as f64) * 5.0,
+            limit,
+        )?;
+        if !batch.steps.is_empty() {
+            let mut ids: Vec<Id> = batch.steps.into_iter().map(|s| s.action_id).collect();
+            for s in &report.aggregate_action_scores {
+                if !ids.contains(&s.action_id) {
+                    ids.push(s.action_id.clone());
+                }
+            }
+            ids
+        } else {
+            report
+                .aggregate_action_scores
+                .iter()
+                .map(|s| s.action_id.clone())
+                .collect()
+        }
+    } else {
+        report
+            .aggregate_action_scores
+            .iter()
+            .map(|s| s.action_id.clone())
+            .collect()
+    };
+    let score_by_id: BTreeMap<
+        &Id,
+        &higher_graphen_reasoning::uncertainty::MultiClaimObservationScore,
+    > = report
+        .aggregate_action_scores
+        .iter()
+        .map(|s| (&s.action_id, s))
+        .collect();
 
     let repo_root = db.load_repo_root().ok().flatten();
     let mut out = Vec::new();
-    for score in &report.aggregate_action_scores {
+    for action_id in &ordered_ids {
         if out.len() >= limit {
             break;
         }
-        let Some((cand, downstream)) = meta_by_action.get(&score.action_id) else {
+        let Some(score) = score_by_id.get(action_id) else {
+            continue;
+        };
+        let Some((cand, downstream)) = meta_by_action.get(action_id) else {
             continue;
         };
         let reason = if *downstream > 0 {
@@ -1357,6 +1397,9 @@ pub fn compute_diff_impact(
             recommended_observations: Vec::new(),
             invariant_violations: Vec::new(),
             spec_correspondences: Vec::new(),
+            why_chains: Vec::new(),
+            pareto_note: None,
+            topology_drift: None,
         });
     }
 
@@ -1477,6 +1520,56 @@ pub fn compute_diff_impact(
         evaluate_repo_invariants(db, space_id, invariants, Some(&focus_set))?;
     let spec_correspondences = compute_spec_correspondences(db, &target_ids)?;
 
+    let seed_ids_for_ppr: Vec<Id> = target_ids
+        .iter()
+        .filter_map(|s| Id::new(s.clone()).ok())
+        .collect();
+    if prod_callers.len() > 1 && !seed_ids_for_ppr.is_empty() {
+        if let Ok(ppr_scores) =
+            crate::hg_math_cmd::compute_ppr_scores_u64(db, space_id, &seed_ids_for_ppr, 256)
+        {
+            prod_callers.sort_by(|a, b| {
+                let sa = Id::new(a.id.clone())
+                    .ok()
+                    .and_then(|id| ppr_scores.get(&id).copied())
+                    .unwrap_or(0);
+                let sb = Id::new(b.id.clone())
+                    .ok()
+                    .and_then(|id| ppr_scores.get(&id).copied())
+                    .unwrap_or(0);
+                a.depth
+                    .cmp(&b.depth)
+                    .then_with(|| sb.cmp(&sa))
+                    .then_with(|| a.label.cmp(&b.label))
+            });
+        }
+    }
+
+    let top_caller_ids: Vec<String> = prod_callers.iter().take(5).map(|c| c.id.clone()).collect();
+    let why_chains =
+        crate::hg_math_cmd::compute_why_chains(db, space_id, &target_ids, &top_caller_ids, 5)
+            .unwrap_or_default();
+    let test_inputs: Vec<(String, String, BTreeMap<String, f64>, f64)> = minimal_test_plan
+        .selected_tests
+        .iter()
+        .map(|t| {
+            let cov = t
+                .covers_labels
+                .iter()
+                .map(|lbl| (lbl.clone(), 1.0))
+                .collect();
+            let file = t.rel_path.clone().unwrap_or_default();
+            (t.id.clone(), file, cov, (t.min_depth.max(1)) as f64)
+        })
+        .collect();
+    let pareto_note = crate::hg_math_cmd::select_tests_with_pareto(
+        &test_inputs,
+        (test_inputs.len().max(1) as f64) * 3.0,
+        test_inputs.len().max(1),
+    )
+    .ok()
+    .map(|(_, note)| note);
+
     Ok(DiffImpactReport {
         targets,
         source,
@@ -1491,6 +1584,9 @@ pub fn compute_diff_impact(
         recommended_observations,
         invariant_violations,
         spec_correspondences,
+        why_chains,
+        pareto_note,
+        topology_drift: None,
     })
 }
 

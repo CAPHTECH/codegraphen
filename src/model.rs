@@ -134,6 +134,8 @@ pub struct ExtractedSymbol {
     pub snippet: String,
     /// Whether this symbol belongs to test code.
     pub is_test: bool,
+    /// Conditional compilation / higher-order context IDs (e.g. `context:cfg:feature:foo`).
+    pub cfg_contexts: Vec<String>,
 }
 
 /// Target of an extracted relation edge.
@@ -691,6 +693,9 @@ pub struct AuditReport {
     /// Structural spec/code/test correspondence findings.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spec_correspondences: Vec<CorrespondenceFinding>,
+    /// Mathematical health summary (Hodge, FCA, Sheaf H^1, Pullback, order monotonicity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub math_summary: Option<AuditMathSummary>,
 }
 
 /// Top value-of-information observation recommended to resolve uncertainty fastest.
@@ -842,6 +847,15 @@ pub struct DiffImpactReport {
     /// Structural spec/code/test correspondence findings.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spec_correspondences: Vec<CorrespondenceFinding>,
+    /// Compact why-provenance chains explaining top impacted production callers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub why_chains: Vec<WhyChain>,
+    /// Pareto / submodular test-selection tradeoff note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pareto_note: Option<String>,
+    /// Optional persistence homology drift summary (`--topology`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology_drift: Option<TopologyDriftSummary>,
 }
 
 /// Two-endpoint bounded min-cut & bottleneck report powered by `analyze_subgraph_in`.
@@ -863,6 +877,154 @@ pub struct CutReport {
     pub bridge_count: usize,
     /// Number of cells inspected in the bounded subgraph.
     pub subgraph_cells: usize,
-    /// True when `max_depth` or `max_cells` truncated the subgraph.
+    /// True when this symbol belongs to a test file, `#[cfg(test)]` module, or `#[test]` fn.
+    #[serde(default)]
     pub truncated: bool,
+}
+
+/// Compact why-provenance witness chain explaining why a caller is impacted.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WhyChain {
+    /// Target symbol label being explained.
+    pub target_label: String,
+    /// Minimal ordered incidence/symbol witness labels (`a -> b -> c`).
+    pub path_labels: Vec<String>,
+}
+
+/// Structural homology persistence drift summary between base and current graph.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TopologyDriftSummary {
+    /// Base git ref compared against (if supplied).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+    /// Number of 0-cells / 1-cells / 2-cells in the current complex.
+    pub cell_counts: [usize; 3],
+    /// Betti numbers `[b0, b1, b2]` over `Z_2`.
+    pub betti: [usize; 3],
+    /// Euler characteristic.
+    pub euler_characteristic: i64,
+    /// Bottleneck persistence distance against base (`0.0` if no base).
+    pub bottleneck_distance: f64,
+    /// Wasserstein-1 persistence distance against base (`0.0` if no base).
+    pub wasserstein_distance: f64,
+    /// Human-readable drift note.
+    pub summary: String,
+}
+
+/// Compact mathematical health summary emitted inside `audit`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct AuditMathSummary {
+    /// Hodge gradient flow ratio (`0.0..=1.0`, acyclic layered share).
+    pub hodge_gradient_ratio: f64,
+    /// Hodge curl flow ratio (`0.0..=1.0`, local cycle share).
+    pub hodge_curl_ratio: f64,
+    /// Top curl edge labels when curl > 0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_curl_edges: Vec<String>,
+    /// FCA duplicate-responsibility or redundant-test equivalence groups.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fca_clusters: Vec<String>,
+    /// Cellular sheaf `H^1` inconsistency dimension.
+    pub sheaf_h1_dimension: usize,
+    /// Spec <-> Code pullback matched count when `context:spec` exists.
+    pub spec_pullback_matched: usize,
+    /// Order monotonicity violations across crate layers.
+    pub layer_order_violations: usize,
+    /// Persisted evidence record count.
+    pub evidence_count: usize,
+}
+
+/// MDL graph summarization report backing `overview --mode mdl` and `topology mdl`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct MdlOverviewReport {
+    /// Total cells summarized.
+    pub cell_count: usize,
+    /// Resulting supernodes (members + internal edges).
+    pub supernodes: Vec<(String, Vec<String>, usize)>,
+    /// Dense super-edges `(from, to, density_bps)`.
+    pub super_edges: Vec<(String, String, u32)>,
+    /// Positive exception edge count.
+    pub positive_corrections: usize,
+    /// Negative exception edge count.
+    pub negative_corrections: usize,
+    /// Bits before summarization.
+    pub bits_before: f64,
+    /// Bits after summarization.
+    pub bits_after: f64,
+    /// Compression ratio (`bits_after / bits_before`).
+    pub compression_ratio: f64,
+    /// True when corrections reconstruct the bounded subgraph exactly.
+    pub exact_reconstruction: bool,
+    /// True when bounded caps truncated expansion.
+    pub truncated: bool,
+}
+
+/// Result of `codegraphen scenario` (`what-if` DPO check or `conflicts` critical pairs).
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ScenarioReport {
+    /// Mode (`"what_if"` or `"conflicts"`).
+    pub mode: String,
+    /// True when safe / conflict-free.
+    pub safe: bool,
+    /// Concise summary line.
+    pub summary: String,
+    /// Dangling edge / conflict witnesses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<String>,
+    /// Affected caller labels (for `what_if`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub affected_callers: Vec<String>,
+}
+
+/// Result of `codegraphen topology` across 7 mathematical modes.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TopologyReport {
+    /// Analysis mode (`homology`, `hodge`, `sheaf`, `fca`, `mdl`, `slice`, `zset`).
+    pub analysis: String,
+    /// Concise headline summary.
+    pub summary: String,
+    /// Structured lines for compact text rendering.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<String>,
+    /// True if bounded limits truncated the computation.
+    pub truncated: bool,
+}
+
+/// One persisted evidence record ingested from LCOV, SCIP/LSP JSON, or witness JSON.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct EvidenceRecord {
+    /// Stable evidence identifier.
+    pub evidence_id: String,
+    /// Kind (`"lcov"`, `"scip"`, `"lsp_call"`, `"witness"`).
+    pub kind: String,
+    /// Primary subject cell ID.
+    pub subject_cell_id: String,
+    /// Optional target cell ID for edge evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_cell_id: Option<String>,
+    /// Evidence confidence (`0.0..=1.0`).
+    pub confidence: f64,
+    /// Origin URI / file path.
+    pub source_uri: String,
+    /// Compact witness payload JSON.
+    pub witness_json: String,
+    /// Unix epoch seconds when recorded.
+    pub recorded_at: i64,
+}
+
+/// Summary returned by `codegraphen evidence`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct EvidenceSummaryReport {
+    /// Action (`"ingest"` or `"summary"`).
+    pub action: String,
+    /// Count of records ingested or currently stored.
+    pub record_count: usize,
+    /// Count of distinct covered symbols.
+    pub distinct_symbols: usize,
+    /// Breakdown by evidence kind.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_kind: BTreeMap<String, usize>,
+    /// Top causal/evidence hotspot lines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hotspots: Vec<String>,
 }

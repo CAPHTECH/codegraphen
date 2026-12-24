@@ -246,6 +246,7 @@ fn add_line_span_symbol(
         signature: normalize_inline(&signature),
         snippet,
         is_test: false,
+        cfg_contexts: Vec::new(),
     });
     builder.relations.push(crate::model::ExtractedRelation {
         from_id: owner_id.to_owned(),

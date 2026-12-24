@@ -1,0 +1,1208 @@
+//! Higher-order HigherGraphen v0.13.0 mathematical workflows for `codegraphen`:
+//! - Local PPR ranking & Effective Resistance coupling
+//! - Submodular knapsack + Pareto frontier minimal test selection
+//! - Semiring `WhyProvenance` minimal witness chains
+//! - MDL graph summarization (`overview --mode mdl`, `topology mdl`)
+//! - Discrete Hodge 1-chain flow decomposition (`audit`, `topology hodge`)
+//! - Formal Concept Analysis (`audit`, `topology fca`)
+//! - Cellular sheaf `H^0`/`H^1` cohomology (`audit`, `topology sheaf`)
+//! - Homology & persistence drift (`diff-impact --topology`, `topology homology`)
+//! - Backward slicing & noninterference (`impact --slice`/`--taint-to`, `topology slice`)
+//! - Z-set incremental delta preview (`topology zset`)
+//! - DPO what-if & concurrent Critical Pair conflict checks (`scenario`)
+//! - Evidence ingestion & Bayesian summary (`evidence`)
+
+use crate::error::{CodeGraphenError, Result};
+use crate::model::{
+    AuditMathSummary, EvidenceRecord, EvidenceSummaryReport, MdlOverviewReport, ScenarioReport,
+    TopologyDriftSummary, TopologyReport, WhyChain,
+};
+use crate::storage::CodeGraphDb;
+use higher_graphen_core::{Confidence, Id};
+use higher_graphen_evidence::confidence::EvidenceLikelihood;
+use higher_graphen_reasoning::optimization::{
+    solve_pareto_optimization, solve_submodular_knapsack, Objective, ObjectiveDirection,
+    OptimizationCandidate, OptimizationProblem, SubmodularCandidate, SubmodularProblem,
+};
+use higher_graphen_reasoning::sheaf::{analyze_sheaf_cohomology, CellularSheaf, EdgeRestriction};
+use higher_graphen_structure::morphism::{
+    check_parallel_independence, evaluate_dpo_rule_in, DpoRule,
+};
+use higher_graphen_structure::space::{
+    check_noninterference_in, compute_backward_slice_in, compute_concept_lattice,
+    effective_resistance_in, hodge_decompose_1_chains, local_ppr_in, solve_semiring_paths_in,
+    summarize_graph_mdl_in, Cell, Complex, ComplexType, EffectiveResistanceInput,
+    FiniteOrderRelationSet, FormalContext, HodgeDecompositionInput, InMemorySpaceStore,
+    LocalPprInput, MdlSummaryInput, OrderRelation, OrientedEdge, OrientedFace, SemiringPathInput,
+    Space, SpaceReader, TraversalDirection, WhyProvenance, ZSet,
+};
+use higher_graphen_structure::topology::{
+    persistence_distance, summarize_filtration, FiltrationStage, PersistenceDistanceRequest,
+};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Computes Local PPR scores anchored at `seed_ids` (incoming callers), scaled to `u64`
+/// micro-units (`1_000_000 = 1.0`) for injection into `BudgetedProjectionInput::custom_scores`.
+pub fn compute_ppr_scores_u64(
+    db: &CodeGraphDb,
+    space_id: &Id,
+    seed_ids: &[Id],
+    max_pushes: usize,
+) -> Result<BTreeMap<Id, u64>> {
+    if seed_ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let input = LocalPprInput::new(space_id.clone(), seed_ids.iter().cloned())
+        .in_direction(TraversalDirection::Incoming)
+        .with_relation_types(["calls".to_owned()])
+        .with_params(0.15, 1e-3)
+        .with_max_pushes(max_pushes);
+    let rep = local_ppr_in(db.space_store(), &input)?;
+    Ok(rep
+        .scores
+        .into_iter()
+        .map(|s| (s.cell_id, (s.score * 1_000_000.0).round() as u64))
+        .collect())
+}
+
+/// Computes bounded effective resistance coupling from `seed_ids` to `target_ids`.
+pub fn compute_resistance_map(
+    db: &CodeGraphDb,
+    space_id: &Id,
+    seed_ids: &[Id],
+    target_ids: &[Id],
+) -> Result<BTreeMap<(String, String), f64>> {
+    if seed_ids.is_empty() || target_ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let input = EffectiveResistanceInput::new(
+        space_id.clone(),
+        seed_ids.iter().take(4).cloned(),
+        target_ids.iter().take(12).cloned(),
+    )
+    .with_relation_types(["calls".to_owned()])
+    .with_max_cells(96);
+    let rep = effective_resistance_in(db.space_store(), &input)?;
+    Ok(rep
+        .pair_resistances
+        .into_iter()
+        .filter(|p| p.connected)
+        .map(|p| {
+            (
+                (
+                    p.source_cell_id.as_str().to_owned(),
+                    p.target_cell_id.as_str().to_owned(),
+                ),
+                p.resistance,
+            )
+        })
+        .collect())
+}
+
+/// Computes compact why-provenance chains explaining why `caller_ids` reach `target_ids`.
+pub fn compute_why_chains(
+    db: &CodeGraphDb,
+    space_id: &Id,
+    target_ids: &[String],
+    caller_ids: &[String],
+    limit: usize,
+) -> Result<Vec<WhyChain>> {
+    if target_ids.is_empty() || caller_ids.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let seeds: Vec<Id> = target_ids
+        .iter()
+        .filter_map(|s| Id::new(s.clone()).ok())
+        .collect();
+    if seeds.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rep = solve_semiring_paths_in(
+        db.space_store(),
+        &SemiringPathInput {
+            space_id: space_id.clone(),
+            seed_cell_ids: seeds,
+            relation_types: vec!["calls".to_owned()],
+            direction: TraversalDirection::Incoming,
+            max_depth: 3,
+            max_cells: 96,
+        },
+        |inc| WhyProvenance::witness(inc.id.clone()),
+    )?;
+    let mut chains = Vec::new();
+    for cid_str in caller_ids {
+        if chains.len() >= limit {
+            break;
+        }
+        let Ok(cid) = Id::new(cid_str.clone()) else {
+            continue;
+        };
+        let Some(why) = rep.values.get(&cid) else {
+            continue;
+        };
+        let Some(monomial) = why.monomials.first() else {
+            continue;
+        };
+        if monomial.is_empty() {
+            continue;
+        }
+        let mut labels = Vec::new();
+        for inc_id in monomial.iter().take(4) {
+            if let Some(inc) = db.space_store().get_incidence(inc_id)? {
+                let f = db
+                    .load_hop_node_meta(inc.from_cell_id.as_str(), 0, "calls".into())?
+                    .label;
+                let t = db
+                    .load_hop_node_meta(inc.to_cell_id.as_str(), 0, "calls".into())?
+                    .label;
+                labels.push(format!("{f}->{t}"));
+            }
+        }
+        if !labels.is_empty() {
+            let target_label = db.load_hop_node_meta(cid_str, 0, "calls".into())?.label;
+            chains.push(WhyChain {
+                target_label,
+                path_labels: labels,
+            });
+        }
+    }
+    Ok(chains)
+}
+
+/// Runs HG submodular knapsack + Pareto frontier analysis over candidate tests and returns
+/// `(selected_ids, pareto_note)`.
+pub fn select_tests_with_pareto(
+    test_covers: &[(String, String, BTreeMap<String, f64>, f64)], // (id, file, covers_weights, cost)
+    budget: f64,
+    max_items: usize,
+) -> Result<(Vec<String>, String)> {
+    if test_covers.is_empty() {
+        return Ok((Vec::new(), "no candidate tests".to_owned()));
+    }
+    let mut group_caps: BTreeMap<String, usize> = BTreeMap::new();
+    let mut sub_cands = Vec::with_capacity(test_covers.len());
+    let mut opt_cands = Vec::with_capacity(test_covers.len());
+    for (tid, file, cov, cost) in test_covers {
+        let Ok(id) = Id::new(tid.clone()) else {
+            continue;
+        };
+        let mut cov_map = BTreeMap::new();
+        let mut cov_sum = 0.0;
+        for (target, &w) in cov {
+            if let Ok(t_id) = Id::new(target.clone()) {
+                cov_map.insert(t_id, w);
+                cov_sum += w;
+            }
+        }
+        group_caps.entry(file.clone()).or_insert(2);
+        sub_cands.push(SubmodularCandidate {
+            id: id.clone(),
+            covers: cov_map,
+            cost: (*cost).max(0.5),
+            group: Some(file.clone()),
+        });
+        opt_cands.push(OptimizationCandidate {
+            id,
+            scores: BTreeMap::from([
+                (Id::new("obj:cov")?, cov_sum),
+                (Id::new("obj:cost")?, (*cost).max(0.5)),
+            ]),
+            violated_hard_constraints: Vec::new(),
+        });
+    }
+    let sub_rep = solve_submodular_knapsack(&SubmodularProblem {
+        candidates: sub_cands,
+        budget: budget.max(1.0),
+        max_items: Some(max_items.max(1)),
+        group_caps,
+    })?;
+    let pareto_rep = solve_pareto_optimization(&OptimizationProblem {
+        id: Id::new("opt:tests")?,
+        objectives: vec![
+            Objective {
+                id: Id::new("obj:cov")?,
+                direction: ObjectiveDirection::Maximize,
+                weight: 1.0,
+                priority: 0,
+            },
+            Objective {
+                id: Id::new("obj:cost")?,
+                direction: ObjectiveDirection::Minimize,
+                weight: 0.25,
+                priority: 1,
+            },
+        ],
+        candidates: opt_cands,
+        max_selected: Some(max_items.max(1)),
+    })?;
+    let note = format!(
+        "submodular(gain={:.1}, approx>={:.2}) pareto_frontier={}/{}",
+        sub_rep.total_gain,
+        sub_rep.approximation_guarantee,
+        pareto_rep.pareto_frontier.len(),
+        test_covers.len()
+    );
+    Ok((
+        sub_rep
+            .selected_ids
+            .into_iter()
+            .map(|id| id.as_str().to_owned())
+            .collect(),
+        note,
+    ))
+}
+
+/// Computes MDL graph summarization around `seed` (or highest-degree hub if `None`).
+pub fn compute_mdl_overview(
+    db: &CodeGraphDb,
+    space_id: &Id,
+    seed: Option<&str>,
+    max_cells: usize,
+) -> Result<MdlOverviewReport> {
+    let seed_id = match seed {
+        Some(s) => Id::new(db.resolve_target_cell(s)?)?,
+        None => {
+            let top = db.load_top_symbol_metrics(1)?;
+            let first =
+                top.into_iter().next().map(|r| r.0).ok_or_else(|| {
+                    CodeGraphenError::InvalidInput("graph has no symbols".to_owned())
+                })?;
+            Id::new(first)?
+        }
+    };
+    let rep = summarize_graph_mdl_in(
+        db.space_store(),
+        &MdlSummaryInput {
+            space_id: space_id.clone(),
+            seed_cell_ids: vec![seed_id],
+            relation_types: vec!["calls".to_owned()],
+            max_cells: max_cells.clamp(6, 48),
+            max_supernodes: 8,
+            max_merges: 24,
+        },
+    )?;
+    let cell_count = rep.supernodes.iter().map(|s| s.member_cell_ids.len()).sum();
+    let supernodes = rep
+        .supernodes
+        .into_iter()
+        .map(|s| {
+            let members = s
+                .member_cell_ids
+                .into_iter()
+                .map(|m| {
+                    db.load_hop_node_meta(m.as_str(), 0, "mdl".into())
+                        .map(|n| n.label)
+                        .unwrap_or_else(|_| m.as_str().to_owned())
+                })
+                .collect();
+            (s.id.as_str().to_owned(), members, s.internal_edge_count)
+        })
+        .collect();
+    let super_edges = rep
+        .super_edges
+        .into_iter()
+        .map(|e| {
+            (
+                e.from_supernode.as_str().to_owned(),
+                e.to_supernode.as_str().to_owned(),
+                e.density_bps,
+            )
+        })
+        .collect();
+    Ok(MdlOverviewReport {
+        cell_count,
+        supernodes,
+        super_edges,
+        positive_corrections: rep.positive_corrections.len(),
+        negative_corrections: rep.negative_corrections.len(),
+        bits_before: rep.bits_before,
+        bits_after: rep.bits_after,
+        compression_ratio: rep.compression_ratio,
+        exact_reconstruction: rep.exact_reconstruction,
+        truncated: rep.truncated,
+    })
+}
+
+fn build_crate_hodge(
+    db: &CodeGraphDb,
+    space_id: &Id,
+) -> Result<(f64, f64, Vec<String>, usize, usize, usize)> {
+    let edges = db.load_typed_edges_by_types(&["depends_on"])?;
+    let mut crate_edges = Vec::new();
+    let mut vertices = BTreeSet::new();
+    for (from, to, _, _) in edges {
+        if from.starts_with("crate:") && to.starts_with("crate:") && from != to {
+            vertices.insert(from.clone());
+            vertices.insert(to.clone());
+            crate_edges.push((from, to));
+        }
+    }
+    let _ = space_id;
+    if crate_edges.is_empty() {
+        return Ok((1.0, 0.0, Vec::new(), vertices.len(), 0, 0));
+    }
+    let vlist: Vec<Id> = vertices
+        .into_iter()
+        .filter_map(|s| Id::new(s).ok())
+        .collect();
+    let vidx: BTreeMap<Id, usize> = vlist
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(i, id)| (id, i))
+        .collect();
+    let mut edges_1 = Vec::new();
+    let mut flow = Vec::new();
+    let mut edge_lookup: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    for (idx, (from, to)) in crate_edges.iter().enumerate() {
+        let (Ok(fid), Ok(tid)) = (Id::new(from.clone()), Id::new(to.clone())) else {
+            continue;
+        };
+        let (Some(&fi), Some(&ti)) = (vidx.get(&fid), vidx.get(&tid)) else {
+            continue;
+        };
+        let ei = edges_1.len();
+        edges_1.push(OrientedEdge {
+            edge_id: Id::new(format!("e:{idx}:{from}->{to}"))?,
+            from_idx: fi,
+            to_idx: ti,
+        });
+        flow.push(1.0);
+        edge_lookup.insert((fi, ti), ei);
+    }
+    let mut faces_2 = Vec::new();
+    let mut f_idx = 0usize;
+    for &(a, b) in edge_lookup.keys() {
+        for &(b2, c) in edge_lookup.keys() {
+            if b2 != b || c == a {
+                continue;
+            }
+            if let (Some(&e1), Some(&e2), Some(&e3)) = (
+                edge_lookup.get(&(a, b)),
+                edge_lookup.get(&(b, c)),
+                edge_lookup.get(&(c, a)),
+            ) {
+                faces_2.push(OrientedFace {
+                    face_id: Id::new(format!("f:tri:{f_idx}"))?,
+                    boundary_edges: vec![(e1, 1), (e2, 1), (e3, 1)],
+                });
+                f_idx += 1;
+                if f_idx >= 32 {
+                    break;
+                }
+            }
+        }
+        if f_idx >= 32 {
+            break;
+        }
+    }
+    let rep = hodge_decompose_1_chains(&HodgeDecompositionInput {
+        cell_ids_0: vlist.clone(),
+        edges_1: edges_1.clone(),
+        faces_2: faces_2.clone(),
+        edge_flow: flow,
+        max_iterations: 120,
+        tolerance: 1e-6,
+    })?;
+    let top_curl = rep
+        .top_curl_edges
+        .into_iter()
+        .take(5)
+        .map(|w| format!("{} ({:.2})", w.edge_id, w.curl_value))
+        .collect();
+    Ok((
+        rep.gradient_ratio,
+        rep.curl_ratio,
+        top_curl,
+        vlist.len(),
+        edges_1.len(),
+        faces_2.len(),
+    ))
+}
+
+fn build_crate_sheaf(db: &CodeGraphDb, space_id: &Id) -> Result<(usize, Vec<String>)> {
+    let edges = db.load_typed_edges_by_types(&["depends_on"])?;
+    let mut vdims = BTreeMap::new();
+    let mut edims = BTreeMap::new();
+    let mut restrictions = Vec::new();
+    for (idx, (from, to, _, _)) in edges.into_iter().enumerate() {
+        if !(from.starts_with("crate:") && to.starts_with("crate:") && from != to) {
+            continue;
+        }
+        if restrictions.len() >= 64 {
+            break;
+        }
+        let (Ok(fv), Ok(tv)) = (Id::new(from), Id::new(to)) else {
+            continue;
+        };
+        let eid = Id::new(format!("sheaf:e:{idx}"))?;
+        vdims.insert(fv.clone(), 1);
+        vdims.insert(tv.clone(), 1);
+        edims.insert(eid.clone(), 1);
+        restrictions.push(EdgeRestriction {
+            edge_id: eid,
+            from_vertex: fv,
+            to_vertex: tv,
+            from_matrix: vec![vec![1]],
+            to_matrix: vec![vec![1]],
+        });
+    }
+    if restrictions.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+    let rep = analyze_sheaf_cohomology(&CellularSheaf {
+        space_id: space_id.clone(),
+        vertex_stalk_dims: vdims,
+        edge_stalk_dims: edims,
+        restrictions,
+    })?;
+    let witnesses = rep
+        .inconsistent_edge_witnesses
+        .into_iter()
+        .take(8)
+        .map(|id| id.as_str().to_owned())
+        .collect();
+    Ok((rep.h1_dimension, witnesses))
+}
+
+fn build_fca_clusters(db: &CodeGraphDb, limit: usize) -> Result<Vec<String>> {
+    let top = db.load_top_symbol_metrics(24)?;
+    let mut map: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
+    let top_set: BTreeSet<String> = top.into_iter().map(|r| r.0).collect();
+    for (from, to, _, _) in db.load_typed_edges_by_types(&["calls"])? {
+        if top_set.contains(&from) && !to.starts_with("unresolved:") && from != to {
+            if let (Ok(f), Ok(t)) = (Id::new(from), Id::new(to)) {
+                map.entry(f).or_default().insert(t);
+            }
+        }
+    }
+    if map.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ctx = FormalContext::new(map);
+    let rep = compute_concept_lattice(&ctx, 64)?;
+    let mut out = Vec::new();
+    for grp in rep.object_equivalence_groups.into_iter().take(limit) {
+        let names: Vec<String> = grp
+            .members
+            .iter()
+            .map(|id| {
+                db.load_hop_node_meta(id.as_str(), 0, "fca".into())
+                    .map(|n| n.label)
+                    .unwrap_or_else(|_| id.as_str().to_owned())
+            })
+            .collect();
+        out.push(format!(
+            "equiv[{}] ({} shared callees)",
+            names.join(", "),
+            grp.shared_signature.len()
+        ));
+    }
+    Ok(out)
+}
+
+fn compute_layer_order_violations(db: &CodeGraphDb, space_id: &Id) -> Result<usize> {
+    let mut set =
+        FiniteOrderRelationSet::new(space_id.clone(), space_id.clone(), "depends_on", [])?;
+    let mut elems = BTreeSet::new();
+    for (idx, (from, to, _, _)) in db
+        .load_typed_edges_by_types(&["depends_on"])?
+        .into_iter()
+        .enumerate()
+    {
+        if !(from.starts_with("crate:") && to.starts_with("crate:") && from != to) {
+            continue;
+        }
+        let (Ok(fid), Ok(tid)) = (Id::new(from), Id::new(to)) else {
+            continue;
+        };
+        elems.insert(fid.clone());
+        elems.insert(tid.clone());
+        set = set.with_relation(OrderRelation::new(
+            Id::new(format!("ord:{idx}"))?,
+            space_id.clone(),
+            "depends_on",
+            fid,
+            tid,
+        )?);
+    }
+    if elems.is_empty() {
+        return Ok(0);
+    }
+    set.element_ids = elems.into_iter().collect();
+    Ok(set.analyze()?.obstructions.len())
+}
+
+/// Computes compact mathematical health metrics included inside `audit`.
+pub fn compute_audit_math_summary(db: &CodeGraphDb, space_id: &Id) -> Result<AuditMathSummary> {
+    let (grad_r, curl_r, top_curl, _, _, _) = build_crate_hodge(db, space_id)?;
+    let (sheaf_h1, _) = build_crate_sheaf(db, space_id)?;
+    let fca_clusters = build_fca_clusters(db, 5)?;
+    let layer_order_violations = compute_layer_order_violations(db, space_id)?;
+    let spec_pullback_matched = db
+        .load_typed_edges_by_types(&["references"])?
+        .into_iter()
+        .filter(|(f, _, _, _)| f.contains(".md:") || f.contains(".xry:"))
+        .count();
+    let evidence_count = db.count_evidence_records()?;
+    Ok(AuditMathSummary {
+        hodge_gradient_ratio: grad_r,
+        hodge_curl_ratio: curl_r,
+        top_curl_edges: top_curl,
+        fca_clusters,
+        sheaf_h1_dimension: sheaf_h1,
+        spec_pullback_matched,
+        layer_order_violations,
+        evidence_count,
+    })
+}
+
+/// Computes finite homology + optional persistence drift over the crate-level complex.
+pub fn compute_topology_drift(
+    db: &CodeGraphDb,
+    space_id: &Id,
+    base_ref: Option<&str>,
+) -> Result<TopologyDriftSummary> {
+    let (mut mem, complex_id, stage_base_cells, stage_full_cells) =
+        build_crate_complex(db, space_id)?;
+    let _ = &mut mem;
+    let stage_ids = vec![Id::new("stage:base")?, Id::new("stage:full")?];
+    let stages = vec![
+        FiltrationStage::new(stage_ids[0].clone(), stage_base_cells.clone()),
+        FiltrationStage::new(stage_ids[1].clone(), stage_full_cells.clone()),
+    ];
+    let pers = summarize_filtration(&mem, &complex_id, &stages)?;
+    let last_topo = pers.stages.last().map(|s| &s.topology);
+    let b0 = last_topo.map_or(0, |t| t.homology.betti_number(0));
+    let b1 = last_topo.map_or(0, |t| t.homology.betti_number(1));
+    let b2 = last_topo.map_or(0, |t| t.homology.betti_number(2));
+    let euler = last_topo.map_or(0, |t| t.homology.euler_characteristic);
+    let (c0, c1, c2) = count_dims(&mem, &stage_full_cells);
+
+    let (bottleneck, wasserstein) = if base_ref.is_some() && !pers.intervals.is_empty() {
+        let base_intervals: Vec<_> = pers
+            .intervals
+            .iter()
+            .filter(|i| i.birth_stage_index == 0)
+            .cloned()
+            .collect();
+        let req =
+            PersistenceDistanceRequest::new(stage_ids, base_intervals, pers.intervals.clone());
+        match persistence_distance(&req) {
+            Ok(d) => {
+                let bn = d
+                    .dimensions
+                    .iter()
+                    .map(|x| x.bottleneck_doubled)
+                    .max()
+                    .unwrap_or(0) as f64
+                    / 2.0;
+                let ws = d.dimensions.iter().map(|x| x.wasserstein(1)).sum::<f64>();
+                (bn, ws)
+            }
+            Err(_) => (0.0, 0.0),
+        }
+    } else {
+        (0.0, 0.0)
+    };
+    let summary = format!("complex=[{c0},{c1},{c2}] betti=[{b0},{b1},{b2}] euler={euler} bn={bottleneck:.2} w1={wasserstein:.2}");
+    Ok(TopologyDriftSummary {
+        base_ref: base_ref.map(str::to_owned),
+        cell_counts: [c0, c1, c2],
+        betti: [b0, b1, b2],
+        euler_characteristic: euler,
+        bottleneck_distance: bottleneck,
+        wasserstein_distance: wasserstein,
+        summary,
+    })
+}
+
+fn count_dims(store: &InMemorySpaceStore, cells: &[Id]) -> (usize, usize, usize) {
+    let (mut c0, mut c1, mut c2) = (0, 0, 0);
+    for id in cells {
+        if let Ok(Some(c)) = store.get_cell(id) {
+            match c.dimension {
+                0 => c0 += 1,
+                1 => c1 += 1,
+                _ => c2 += 1,
+            }
+        }
+    }
+    (c0, c1, c2)
+}
+
+fn build_crate_complex(
+    db: &CodeGraphDb,
+    space_id: &Id,
+) -> Result<(InMemorySpaceStore, Id, Vec<Id>, Vec<Id>)> {
+    let mut mem = InMemorySpaceStore::new();
+    mem.insert_space(Space::new(space_id.clone(), "crate_topology"))?;
+    let edges = db.load_typed_edges_by_types(&["depends_on"])?;
+    let mut vset = BTreeSet::new();
+    let mut eset = Vec::new();
+    for (f, t, _, _) in edges {
+        if f.starts_with("crate:") && t.starts_with("crate:") && f != t {
+            vset.insert(f.clone());
+            vset.insert(t.clone());
+            eset.push((f, t));
+        }
+    }
+    let mut base_cells = Vec::new();
+    let mut full_cells = Vec::new();
+    for v in &vset {
+        let vid = Id::new(v.clone())?;
+        mem.insert_cell(Cell::new(vid.clone(), space_id.clone(), 0, "crate.vertex"))?;
+        base_cells.push(vid.clone());
+        full_cells.push(vid);
+    }
+    let mut edge_ids = Vec::new();
+    for (idx, (f, t)) in eset.iter().enumerate() {
+        let eid = Id::new(format!("edge:dep:{idx}"))?;
+        let fid = Id::new(f.clone())?;
+        let tid = Id::new(t.clone())?;
+        let c = Cell::new(eid.clone(), space_id.clone(), 1, "crate.edge")
+            .with_boundary_cell(fid)
+            .with_boundary_cell(tid);
+        mem.insert_cell(c)?;
+        full_cells.push(eid.clone());
+        edge_ids.push(eid);
+    }
+    let complex_id = Id::new("complex:crates")?;
+    let mut complex = Complex::new(
+        complex_id.clone(),
+        space_id.clone(),
+        "crates",
+        ComplexType::CellComplex,
+    );
+    complex.cell_ids = full_cells.clone();
+    mem.insert_complex(complex)?;
+    Ok((mem, complex_id, base_cells, full_cells))
+}
+
+/// Runs `codegraphen scenario` (`what-if` DPO gluing check or `conflicts` critical pairs).
+pub fn compute_scenario(
+    db: &CodeGraphDb,
+    space_id: &Id,
+    mode: &str,
+    target: Option<&str>,
+    ref_a: Option<&str>,
+    ref_b: Option<&str>,
+    repo_root: Option<&Path>,
+) -> Result<ScenarioReport> {
+    match mode {
+        "what-if" | "what_if" => {
+            let tgt = target.ok_or_else(|| {
+                CodeGraphenError::InvalidInput(
+                    "`target` is required for scenario what-if".to_owned(),
+                )
+            })?;
+            let cell_id_str = db.resolve_target_cell(tgt)?;
+            let cell_id = Id::new(cell_id_str.clone())?;
+            let rule = DpoRule {
+                id: Id::new("dpo:what_if_delete")?,
+                space_id: space_id.clone(),
+                delete_cell_ids: vec![cell_id],
+                preserve_cell_ids: Vec::new(),
+                add_cells: Vec::new(),
+                delete_incidence_ids: Vec::new(),
+                preserve_incidence_ids: Vec::new(),
+                add_incidences: Vec::new(),
+            };
+            let rep = evaluate_dpo_rule_in(db.space_store(), &rule)?;
+            let mut findings = Vec::new();
+            let mut affected = BTreeSet::new();
+            for obs in &rep.obstructions {
+                findings.push(format!("{:?}: {}", obs.kind, obs.reason));
+                if let Some(inc) = db.space_store().get_incidence(&obs.element_id)? {
+                    let other = if inc.from_cell_id.as_str() == cell_id_str {
+                        inc.to_cell_id.as_str()
+                    } else {
+                        inc.from_cell_id.as_str()
+                    };
+                    if let Ok(meta) = db.load_hop_node_meta(other, 1, inc.relation_type) {
+                        affected.insert(meta.label);
+                    }
+                }
+            }
+            let summary = if rep.applicable {
+                format!("safe: deleting {tgt} leaves 0 dangling incidences")
+            } else {
+                format!(
+                    "unsafe: deleting {tgt} breaks {} incident edges",
+                    rep.obstructions.len()
+                )
+            };
+            Ok(ScenarioReport {
+                mode: "what_if".to_owned(),
+                safe: rep.applicable,
+                summary,
+                findings,
+                affected_callers: affected.into_iter().collect(),
+            })
+        }
+        "conflicts" => {
+            let root = repo_root.ok_or_else(|| {
+                CodeGraphenError::InvalidInput(
+                    "`repo` is required for scenario conflicts".to_owned(),
+                )
+            })?;
+            let a = ref_a.unwrap_or("HEAD~1");
+            let b = ref_b.unwrap_or("HEAD");
+            let cells_a = git_changed_symbols(db, root, a)?;
+            let cells_b = git_changed_symbols(db, root, b)?;
+            let rule_a = DpoRule {
+                id: Id::new("dpo:branch_a")?,
+                space_id: space_id.clone(),
+                delete_cell_ids: cells_a.clone(),
+                preserve_cell_ids: Vec::new(),
+                add_cells: Vec::new(),
+                delete_incidence_ids: Vec::new(),
+                preserve_incidence_ids: Vec::new(),
+                add_incidences: Vec::new(),
+            };
+            let rule_b = DpoRule {
+                id: Id::new("dpo:branch_b")?,
+                space_id: space_id.clone(),
+                delete_cell_ids: cells_b.clone(),
+                preserve_cell_ids: cells_b.clone(),
+                add_cells: Vec::new(),
+                delete_incidence_ids: Vec::new(),
+                preserve_incidence_ids: Vec::new(),
+                add_incidences: Vec::new(),
+            };
+            // Evaluate structural overlap via DPO parallel independence.
+            let mut clean_b = rule_b;
+            let set_b: BTreeSet<Id> = cells_b.iter().cloned().collect();
+            clean_b.delete_cell_ids = Vec::new();
+            clean_b.preserve_cell_ids = set_b.into_iter().collect();
+            let pi = check_parallel_independence(&rule_a, &clean_b);
+            let findings: Vec<String> = pi
+                .conflicts
+                .into_iter()
+                .map(|c| format!("{:?}: {} ({})", c.kind, c.element_id, c.reason))
+                .collect();
+            let summary = if pi.parallel_independent {
+                format!(
+                    "parallel_independent: {a} ({} syms) vs {b} ({} syms) have 0 conflicts",
+                    cells_a.len(),
+                    cells_b.len()
+                )
+            } else {
+                format!(
+                    "conflict: {} critical pairs between {a} and {b}",
+                    findings.len()
+                )
+            };
+            Ok(ScenarioReport {
+                mode: "conflicts".to_owned(),
+                safe: pi.parallel_independent,
+                summary,
+                findings,
+                affected_callers: Vec::new(),
+            })
+        }
+        other => Err(CodeGraphenError::InvalidInput(format!(
+            "unknown scenario mode {other:?}: expected what-if or conflicts"
+        ))),
+    }
+}
+
+fn git_changed_symbols(db: &CodeGraphDb, repo_root: &Path, git_ref: &str) -> Result<Vec<Id>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["diff", "--name-only", git_ref])
+        .output()?;
+    if !out.status.success() {
+        return Ok(Vec::new());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut ids = BTreeSet::new();
+    for line in text.lines() {
+        let rel = line.trim();
+        if rel.is_empty() {
+            continue;
+        }
+        for cid in db.load_symbols_in_line_ranges(rel, &[])? {
+            if let Ok(id) = Id::new(cid) {
+                ids.insert(id);
+            }
+        }
+    }
+    Ok(ids.into_iter().collect())
+}
+
+/// Runs `codegraphen topology` across 7 mathematical modes.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_topology(
+    db: &CodeGraphDb,
+    space_id: &Id,
+    analysis: &str,
+    target: Option<&str>,
+    base_ref: Option<&str>,
+    high_sources: &[String],
+    low_sinks: &[String],
+    sanitizers: &[String],
+    limit: usize,
+) -> Result<TopologyReport> {
+    match analysis {
+        "homology" => {
+            let drift = compute_topology_drift(db, space_id, base_ref)?;
+            Ok(TopologyReport {
+                analysis: "homology".to_owned(),
+                summary: drift.summary,
+                details: vec![
+                    format!(
+                        "cells=[{},{},{}]",
+                        drift.cell_counts[0], drift.cell_counts[1], drift.cell_counts[2]
+                    ),
+                    format!(
+                        "betti=[{},{},{}] euler={}",
+                        drift.betti[0], drift.betti[1], drift.betti[2], drift.euler_characteristic
+                    ),
+                    format!(
+                        "distance: bottleneck={:.2} wasserstein_1={:.2}",
+                        drift.bottleneck_distance, drift.wasserstein_distance
+                    ),
+                ],
+                truncated: false,
+            })
+        }
+        "hodge" => {
+            let (grad, curl, top, nv, ne, nf) = build_crate_hodge(db, space_id)?;
+            Ok(TopologyReport {
+                analysis: "hodge".to_owned(),
+                summary: format!(
+                    "gradient={:.1}% curl={:.1}% ({nv}v/{ne}e/{nf}f)",
+                    grad * 100.0,
+                    curl * 100.0
+                ),
+                details: top,
+                truncated: nf >= 32,
+            })
+        }
+        "sheaf" => {
+            let (h1, witnesses) = build_crate_sheaf(db, space_id)?;
+            Ok(TopologyReport {
+                analysis: "sheaf".to_owned(),
+                summary: format!("sheaf H^1={h1} ({} witness edges)", witnesses.len()),
+                details: witnesses,
+                truncated: false,
+            })
+        }
+        "fca" => {
+            let clusters = build_fca_clusters(db, limit.max(1))?;
+            Ok(TopologyReport {
+                analysis: "fca".to_owned(),
+                summary: format!(
+                    "{} duplicate-responsibility equivalence groups",
+                    clusters.len()
+                ),
+                details: clusters,
+                truncated: false,
+            })
+        }
+        "mdl" => {
+            let mdl = compute_mdl_overview(db, space_id, target, limit.clamp(6, 48))?;
+            let details: Vec<String> = mdl
+                .supernodes
+                .iter()
+                .map(|(id, members, internal)| {
+                    format!(
+                        "{id} ({} nodes, {internal} internal): {}",
+                        members.len(),
+                        members
+                            .iter()
+                            .take(4)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                })
+                .collect();
+            Ok(TopologyReport {
+                analysis: "mdl".to_owned(),
+                summary: format!(
+                    "{} supernodes, {} super-edges, ratio={:.2} ({:.1}->{:.1} bits, +{} -{} exc)",
+                    mdl.supernodes.len(),
+                    mdl.super_edges.len(),
+                    mdl.compression_ratio,
+                    mdl.bits_before,
+                    mdl.bits_after,
+                    mdl.positive_corrections,
+                    mdl.negative_corrections
+                ),
+                details,
+                truncated: mdl.truncated,
+            })
+        }
+        "slice" => {
+            if !high_sources.is_empty() && !low_sinks.is_empty() {
+                let hs: Vec<Id> = high_sources
+                    .iter()
+                    .filter_map(|s| db.resolve_target_cell(s).ok().and_then(|c| Id::new(c).ok()))
+                    .collect();
+                let ls: Vec<Id> = low_sinks
+                    .iter()
+                    .filter_map(|s| db.resolve_target_cell(s).ok().and_then(|c| Id::new(c).ok()))
+                    .collect();
+                let san: Vec<Id> = sanitizers
+                    .iter()
+                    .filter_map(|s| db.resolve_target_cell(s).ok().and_then(|c| Id::new(c).ok()))
+                    .collect();
+                let ni = check_noninterference_in(
+                    db.space_store(),
+                    space_id,
+                    &hs,
+                    &ls,
+                    &san,
+                    &["calls".to_owned()],
+                    160,
+                )?;
+                let details: Vec<String> = ni
+                    .witness_paths
+                    .iter()
+                    .map(|p| {
+                        p.iter()
+                            .map(|id| id.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" -> ")
+                    })
+                    .collect();
+                return Ok(TopologyReport {
+                    analysis: "slice".to_owned(),
+                    summary: format!(
+                        "noninterference={:?} paths={}",
+                        ni.status,
+                        ni.witness_paths.len()
+                    ),
+                    details,
+                    truncated: ni.truncated,
+                });
+            }
+            let tgt = target.ok_or_else(|| {
+                CodeGraphenError::InvalidInput("`target` required for topology slice".to_owned())
+            })?;
+            let tid = Id::new(db.resolve_target_cell(tgt)?)?;
+            let sl = compute_backward_slice_in(
+                db.space_store(),
+                space_id,
+                &[tid],
+                &["calls".to_owned()],
+                120,
+            )?;
+            let details: Vec<String> = sl
+                .slice_cell_ids
+                .iter()
+                .take(limit.max(1))
+                .filter_map(|id| {
+                    db.load_hop_node_meta(id.as_str(), 0, "slice".into())
+                        .ok()
+                        .map(|n| n.label)
+                })
+                .collect();
+            Ok(TopologyReport {
+                analysis: "slice".to_owned(),
+                summary: format!(
+                    "slice={} (data={}, ctrl={})",
+                    sl.slice_cell_ids.len(),
+                    sl.data_dependent_cell_ids.len(),
+                    sl.control_dependent_cell_ids.len()
+                ),
+                details,
+                truncated: sl.truncated,
+            })
+        }
+        "zset" => {
+            let top = db.load_top_symbol_metrics(limit.max(1))?;
+            let mut z = ZSet::empty();
+            let mut details = Vec::new();
+            for (cid, ind, outd, two) in top {
+                z.add_weight(cid.clone(), ind);
+                let label = db
+                    .load_hop_node_meta(&cid, 0, "zset".into())
+                    .map(|n| n.label)
+                    .unwrap_or(cid);
+                details.push(format!("{label}: in={ind} out={outd} 2hop_in={two}"));
+            }
+            Ok(TopologyReport {
+                analysis: "zset".to_owned(),
+                summary: format!("zset support={} cached symbol metrics", z.distinct()),
+                details,
+                truncated: false,
+            })
+        }
+        other => Err(CodeGraphenError::InvalidInput(format!(
+            "unknown topology analysis {other:?}: expected homology|hodge|sheaf|fca|mdl|slice|zset"
+        ))),
+    }
+}
+
+/// Ingests LCOV, SCIP/LSP JSON, or generic witness JSON into `evidence_records`,
+/// or summarizes persisted evidence with Bayesian confidence aggregation.
+pub fn run_evidence(
+    db: &CodeGraphDb,
+    action: &str,
+    format: Option<&str>,
+    file_path: Option<&Path>,
+    limit: usize,
+) -> Result<EvidenceSummaryReport> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if action == "ingest" {
+        let path = file_path.ok_or_else(|| {
+            CodeGraphenError::InvalidInput("`path` is required for evidence ingest".to_owned())
+        })?;
+        let raw = std::fs::read_to_string(path)?;
+        let fmt = format.unwrap_or("witness");
+        let uri = path.to_string_lossy().to_string();
+        let records = match fmt {
+            "lcov" => parse_lcov_evidence(db, &raw, &uri, now)?,
+            "scip-json" | "lsp-calls" | "witness" => parse_json_evidence(db, &raw, fmt, &uri, now)?,
+            other => {
+                return Err(CodeGraphenError::InvalidInput(format!(
+                    "unsupported evidence format {other:?}: expected lcov|scip-json|lsp-calls|witness"
+                )));
+            }
+        };
+        for rec in &records {
+            db.upsert_evidence_record(rec)?;
+        }
+        return build_evidence_summary(db, "ingest", records.len(), limit);
+    }
+    if action == "summary" {
+        let count = db.count_evidence_records()?;
+        return build_evidence_summary(db, "summary", count, limit);
+    }
+    Err(CodeGraphenError::InvalidInput(format!(
+        "unknown evidence action {action:?}: expected ingest|summary"
+    )))
+}
+
+fn parse_lcov_evidence(
+    db: &CodeGraphDb,
+    raw: &str,
+    uri: &str,
+    now: i64,
+) -> Result<Vec<EvidenceRecord>> {
+    let mut out = Vec::new();
+    let mut current_file: Option<String> = None;
+    for line in raw.lines() {
+        if let Some(sf) = line.strip_prefix("SF:") {
+            current_file = Some(sf.trim().replace('\\', "/"));
+        } else if let Some(fn_hit) = line.strip_prefix("FNDA:") {
+            let Some((hits_s, fn_name)) = fn_hit.split_once(',') else {
+                continue;
+            };
+            let hits = hits_s.trim().parse::<u64>().unwrap_or(0);
+            if hits == 0 {
+                continue;
+            }
+            if let Ok(cell_id) = db.resolve_target_cell(fn_name.trim()) {
+                let lik = EvidenceLikelihood::new(Confidence::new(0.9)?, Confidence::new(0.2)?)?;
+                let conf =
+                    (lik.likelihood_ratio() / (lik.likelihood_ratio() + 1.0)).clamp(0.0, 1.0);
+                out.push(EvidenceRecord {
+                    evidence_id: format!("ev:lcov:{cell_id}"),
+                    kind: "lcov".to_owned(),
+                    subject_cell_id: cell_id,
+                    target_cell_id: None,
+                    confidence: conf,
+                    source_uri: current_file.clone().unwrap_or_else(|| uri.to_owned()),
+                    witness_json: format!("{{\"hits\":{hits}}}"),
+                    recorded_at: now,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_json_evidence(
+    db: &CodeGraphDb,
+    raw: &str,
+    fmt: &str,
+    uri: &str,
+    now: i64,
+) -> Result<Vec<EvidenceRecord>> {
+    let val: Value = serde_json::from_str(raw)
+        .map_err(|e| CodeGraphenError::InvalidInput(format!("invalid evidence JSON: {e}")))?;
+    let items = val
+        .as_array()
+        .cloned()
+        .or_else(|| val.get("records").and_then(Value::as_array).cloned())
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        let Some(subj_raw) = item
+            .get("subject")
+            .or_else(|| item.get("from"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let subject_cell_id = db
+            .resolve_target_cell(subj_raw)
+            .unwrap_or_else(|_| subj_raw.to_owned());
+        let target_cell_id = item
+            .get("target")
+            .or_else(|| item.get("to"))
+            .and_then(Value::as_str)
+            .map(|t| db.resolve_target_cell(t).unwrap_or_else(|_| t.to_owned()));
+        let confidence = item
+            .get("confidence")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.85)
+            .clamp(0.0, 1.0);
+        out.push(EvidenceRecord {
+            evidence_id: format!("ev:{fmt}:{idx}:{subject_cell_id}"),
+            kind: fmt.to_owned(),
+            subject_cell_id,
+            target_cell_id,
+            confidence,
+            source_uri: uri.to_owned(),
+            witness_json: serde_json::to_string(item).unwrap_or_else(|_| "{}".to_owned()),
+            recorded_at: now,
+        });
+    }
+    Ok(out)
+}
+
+fn build_evidence_summary(
+    db: &CodeGraphDb,
+    action: &str,
+    count: usize,
+    limit: usize,
+) -> Result<EvidenceSummaryReport> {
+    let records = db.list_evidence_records(limit.max(20))?;
+    let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
+    let mut syms = BTreeSet::new();
+    let mut hotspots = Vec::new();
+    for rec in records {
+        *by_kind.entry(rec.kind.clone()).or_insert(0) += 1;
+        syms.insert(rec.subject_cell_id.clone());
+        if hotspots.len() < limit.max(5) {
+            let label = db
+                .load_hop_node_meta(&rec.subject_cell_id, 0, "ev".into())
+                .map(|n| n.label)
+                .unwrap_or(rec.subject_cell_id);
+            hotspots.push(format!(
+                "[{}] {label} (conf={:.2})",
+                rec.kind, rec.confidence
+            ));
+        }
+    }
+    Ok(EvidenceSummaryReport {
+        action: action.to_owned(),
+        record_count: count,
+        distinct_symbols: syms.len(),
+        by_kind,
+        hotspots,
+    })
+}

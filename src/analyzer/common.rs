@@ -229,6 +229,7 @@ impl<'a> FileBuilder<'a> {
             signature: rel_path.to_owned(),
             snippet: truncate_snippet(source, 8000),
             is_test: file_is_test,
+            cfg_contexts: Vec::new(),
         };
         Self {
             rel_path,
@@ -253,6 +254,29 @@ impl<'a> FileBuilder<'a> {
         name: String,
         qualified_name: String,
         is_test: bool,
+    ) -> String {
+        self.add_symbol_with_contexts(
+            node,
+            owner_id,
+            kind,
+            name,
+            qualified_name,
+            is_test,
+            Vec::new(),
+        )
+    }
+
+    /// Adds a symbol with explicit higher-order context IDs (e.g. `context:cfg:feature:foo`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_symbol_with_contexts(
+        &mut self,
+        node: Node<'_>,
+        owner_id: &str,
+        kind: SymbolKind,
+        name: String,
+        qualified_name: String,
+        is_test: bool,
+        cfg_contexts: Vec<String>,
     ) -> String {
         let base_id = format!("sym:{}:{}:{}", self.rel_path, kind.as_str(), qualified_name);
         let count = self.seen_ids.entry(base_id.clone()).or_insert(0);
@@ -281,6 +305,7 @@ impl<'a> FileBuilder<'a> {
             signature,
             snippet: truncate_snippet(snippet, 4000),
             is_test,
+            cfg_contexts,
         });
         self.relations.push(ExtractedRelation {
             from_id: owner_id.to_owned(),

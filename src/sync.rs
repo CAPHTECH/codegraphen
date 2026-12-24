@@ -63,7 +63,7 @@ const DEPENDS_SOURCE_URI: &str = "codegraphen://depends";
 /// Bump whenever AST extraction, symbol IDs, edge semantics, context mapping, or
 /// storage schema change so existing `.codegraphen/index.db` files rebuild cleanly
 /// on the next sync.
-pub const EXTRACTOR_VERSION: &str = "10";
+pub const EXTRACTOR_VERSION: &str = "11";
 
 struct DiskFile {
     rel_path: String,
@@ -309,12 +309,16 @@ pub fn sync_repository_with_options(
                 "context:code"
             };
             let cell_dim = if sym.kind == SymbolKind::File { 1 } else { 0 };
-            new_defined_cells.push(
-                Cell::new(cell_id, space_id.clone(), cell_dim, sym.kind.cell_type())
-                    .with_label(sym.qualified_name.clone())
-                    .with_context(Id::new(context_name)?)
-                    .with_provenance(prov),
-            );
+            let mut cell = Cell::new(cell_id, space_id.clone(), cell_dim, sym.kind.cell_type())
+                .with_label(sym.qualified_name.clone())
+                .with_context(Id::new(context_name)?)
+                .with_provenance(prov);
+            for cfg_ctx in &sym.cfg_contexts {
+                if let Ok(ctx_id) = Id::new(cfg_ctx.clone()) {
+                    cell = cell.with_context(ctx_id);
+                }
+            }
+            new_defined_cells.push(cell);
             new_payloads.push(SymbolPayload {
                 id: sym.id.clone(),
                 rel_path: extracted.rel_path.clone(),
@@ -337,7 +341,7 @@ pub fn sync_repository_with_options(
             cell.cell_type != "code.unresolved"
                 && cell.cell_type != "code.crate"
                 && (deleted_set.contains(cell_source_uri(cell))
-                    || !keep_cell_ids.contains(&cell.id))
+                    || (cell.cell_type != "code.module_face" && !keep_cell_ids.contains(&cell.id)))
         })
         .map(|cell| cell.id)
         .collect();
@@ -600,6 +604,22 @@ pub fn sync_repository_with_options(
         }
     }
 
+    // Reconcile compact Dimension(2) module faces (`code.module_face`) binding file-level symbols.
+    let mut face_cells: Vec<Cell> = Vec::new();
+    for extracted in &parsed_files {
+        if extracted.symbols.len() < 3 {
+            continue;
+        }
+        let file_id = Id::new(format!("file:{}", extracted.rel_path))?;
+        let face_id = Id::new(format!("face:mod:{}", extracted.rel_path))?;
+        let mut face = Cell::new(face_id, space_id.clone(), 2, "code.module_face")
+            .with_label(extracted.rel_path.clone())
+            .with_context(Id::new("context:code")?)
+            .with_provenance(code_provenance_uri_only(&extracted.rel_path)?);
+        face = face.with_boundary_cell(file_id);
+        face_cells.push(face);
+    }
+
     // Build ONE atomic SpacePatch in dependency-safe order.
     let mut patch = SpacePatch::new(space_id.clone()).with_dangling_policy(DanglingPolicy::Reject);
     for inc_id in drop_inc_ids {
@@ -611,13 +631,19 @@ pub fn sync_repository_with_options(
     for cell in new_defined_cells {
         patch = patch.upsert_cell(cell);
     }
+    for face in face_cells {
+        patch = patch.upsert_cell(face);
+    }
     for stub in needed_stubs.into_values() {
         patch = patch.upsert_cell(stub);
     }
     for inc in new_incidences.into_values() {
         patch = patch.upsert_incidence(inc);
     }
-    for cell_id in doomed_cell_ids {
+    let mut doomed_vec: Vec<Id> = doomed_cell_ids.into_iter().collect();
+    // Remove higher-dimensional `face:mod:*` 2-cells before their boundary `file:*` 1-cells.
+    doomed_vec.sort_by_key(|id| (!id.as_str().starts_with("face:mod:"), id.clone()));
+    for cell_id in doomed_vec {
         patch = patch.remove_cell(cell_id);
     }
 
@@ -631,6 +657,9 @@ pub fn sync_repository_with_options(
         .collect();
     let replace_payload_files: Vec<String> =
         parsed_files.iter().map(|f| f.rel_path.clone()).collect();
+    if !needs_full_reindex {
+        let _zdelta = patch.to_zset_delta(db.space_store())?;
+    }
     let receipt = db.commit_sync(SyncCommit {
         space_id: &space_id,
         upserted_files: &upserted_files,

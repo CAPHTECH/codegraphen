@@ -621,6 +621,23 @@ pub fn format_diff_impact(report: &DiffImpactReport) -> String {
             let _ = write!(out, "\n  [{}] {}", c.polarity, c.summary);
         }
     }
+    if let Some(ref note) = report.pareto_note {
+        let _ = write!(out, "\ntest optimization: {note}");
+    }
+    if !report.why_chains.is_empty() {
+        let _ = write!(out, "\nwhy:");
+        for w in report.why_chains.iter().take(5) {
+            let _ = write!(
+                out,
+                "\n  {} <= {}",
+                w.target_label,
+                w.path_labels.join(" | ")
+            );
+        }
+    }
+    if let Some(ref drift) = report.topology_drift {
+        let _ = write!(out, "\ntopology: {}", drift.summary);
+    }
     out
 }
 
@@ -876,6 +893,100 @@ pub fn format_audit(report: &AuditReport) -> String {
         for c in report.spec_correspondences.iter().take(10) {
             let _ = write!(out, "\n  [{}] {}", c.polarity, c.summary);
         }
+    }
+    if let Some(ref math) = report.math_summary {
+        let _ = write!(
+            out,
+            "\nmath: hodge(grad={:.0}%, curl={:.0}%) | sheaf_h1={} | fca_groups={} | layer_violations={} | spec_links={} | evidence={}",
+            math.hodge_gradient_ratio * 100.0,
+            math.hodge_curl_ratio * 100.0,
+            math.sheaf_h1_dimension,
+            math.fca_clusters.len(),
+            math.layer_order_violations,
+            math.spec_pullback_matched,
+            math.evidence_count
+        );
+        for c in math.fca_clusters.iter().take(3) {
+            let _ = write!(out, "\n  {c}");
+        }
+    }
+    out
+}
+
+/// Formats an MDL overview summary compactly.
+#[must_use]
+pub fn format_mdl_overview(report: &crate::model::MdlOverviewReport) -> String {
+    let mut out = format!(
+        "mdl overview | cells={} | supernodes={} | super_edges={} | bits={:.1}->{:.1} (ratio={:.2}) | exc=+{}/-{}",
+        report.cell_count,
+        report.supernodes.len(),
+        report.super_edges.len(),
+        report.bits_before,
+        report.bits_after,
+        report.compression_ratio,
+        report.positive_corrections,
+        report.negative_corrections
+    );
+    for (id, members, internal) in &report.supernodes {
+        let sample: Vec<&str> = members.iter().take(4).map(String::as_str).collect();
+        let more = if members.len() > 4 {
+            format!(" (+{})", members.len() - 4)
+        } else {
+            String::new()
+        };
+        let _ = write!(
+            out,
+            "\n  {id} ({} nodes, {internal} int): {}{more}",
+            members.len(),
+            sample.join(", ")
+        );
+    }
+    out
+}
+
+/// Formats a `scenario` report compactly.
+#[must_use]
+pub fn format_scenario(report: &crate::model::ScenarioReport) -> String {
+    let mut out = format!("[scenario:{}] {}", report.mode, report.summary);
+    for f in report.findings.iter().take(12) {
+        let _ = write!(out, "\n  - {f}");
+    }
+    if !report.affected_callers.is_empty() {
+        let _ = write!(out, "\naffected: {}", report.affected_callers.join(", "));
+    }
+    out
+}
+
+/// Formats a `topology` report compactly.
+#[must_use]
+pub fn format_topology(report: &crate::model::TopologyReport) -> String {
+    let mut out = format!("[topology:{}] {}", report.analysis, report.summary);
+    for line in report.details.iter().take(20) {
+        let _ = write!(out, "\n  {line}");
+    }
+    if report.truncated {
+        out.push_str("\n(truncated at bound)");
+    }
+    out
+}
+
+/// Formats an `evidence` report compactly.
+#[must_use]
+pub fn format_evidence(report: &crate::model::EvidenceSummaryReport) -> String {
+    let mut out = format!(
+        "[evidence:{}] records={} distinct_symbols={}",
+        report.action, report.record_count, report.distinct_symbols
+    );
+    if !report.by_kind.is_empty() {
+        let parts: Vec<String> = report
+            .by_kind
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        let _ = write!(out, " | {}", parts.join(", "));
+    }
+    for h in report.hotspots.iter().take(15) {
+        let _ = write!(out, "\n  {h}");
     }
     out
 }

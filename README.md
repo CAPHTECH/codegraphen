@@ -91,34 +91,39 @@ reading every matching file or the entire repository in full):
 
 ### Indexing, Storage & Sync Latency
 
-| Operation / Metric | Value (`v0.6.0`) | vs `v0.5.3` / `v0.5.2` |
+| Operation / Metric | Value (`v0.7.0`) | vs `v0.6.0` / `v0.5.2` |
 | --- | ---: | ---: |
-| SQLite index size (`store-sqlite 0.12.0` Schema v3 integer surrogates + disk `snippet`) | **14.28 MB** | **-57.9%** vs 33.95 MB / **-79.3%** vs 68.91 MB |
-| Cold full `index` (parallel parsing + atomic `SpacePatch` on `SqliteSpaceStore`) | **~3.00 s** | +18.7% (vs 2.25 s; integer surrogate interning) |
-| Incremental no-op `sync` (SHA-256 fast-path, median of 5 runs) | **~8.23 ms** | **-15.7%** vs 9.76 ms |
-| MCP `tools/list` schema overhead (17 tools) | **~1,891 tok** | **-12.9%** vs 2,172 tok |
+| SQLite index size (346 files, 8,236 defined, 31,881 incidences, Schema v3 + 2-cells + `symbol_metrics`) | **16.23 MB** | +1.95 MB (new 2-cells & caches) / **-76.4%** vs 68.91 MB |
+| Cold full `index` (parallel parsing + atomic `SpacePatch` on `SqliteSpaceStore`) | **~3.37 s** | +12% (2-cells + `symbol_metrics`) |
+| Incremental no-op `sync` (SHA-256 fast-path, median of 5 runs) | **~9.95 ms** | ~flat |
+| MCP `tools/list` schema overhead (20 tools) | **~2,324 tok** | +433 tok (+3 new math tools) |
 
 ### Warm MCP Query Latency
 
-Median of 5 runs over a single warm stdio MCP session (`v0.6.0`, including live
+Median of 5 runs over a single warm stdio MCP session (`v0.7.0`, including live
 disk reads for verbatim symbol snippets and VOI inline call-site snippets):
 
-| Tool | Time | vs `v0.5.3` |
+| Tool | Time | vs `v0.6.0` |
 | --- | ---: | ---: |
-| `codegraph_outline` (`store/patch.rs`, `signatures_only: true`) | ~0.10 ms | ~flat |
-| `codegraph_brief` (`validate_cell_references`, `depth: 2`) | ~3.65 ms (`--signatures`: ~3.56 ms) | ~flat |
-| `codegraph_search` (`apply_patch`) | ~4.82 ms | ~flat |
-| `codegraph_path` (`run_architecture_input_lift -> Id::new`, integer `cell_pk` BFS) | **~11.22 ms** | **-20.1%** |
-| `codegraph_verify` (`ModelChecker`, `run_architecture_input_lift -> Id::new`) | **~18.67 ms** | **-15.1%** |
-| `codegraph_overview` (`level: crates`, `budget: 25`) | ~20.58 ms | ~flat |
-| `codegraph_overview` (`level: files`, `budget: 25`) | ~24.14 ms | ~flat |
-| `codegraph_cut` (exact `s-t` intersection, untruncated, 2 min-cuts + 5 articulations) | **~30.05 ms** | exact (was truncated) |
-| `codegraph_impact` (`apply_patch`, `depth: 2`, w/ inline VOI snippet) | ~34.81 ms | ~flat |
-| `codegraph_audit` (`IncidenceConsistencyEngine`) | ~38.36 ms | ~flat |
-| `codegraph_overview` (`seed: apply_patch`, `depth: 2`, `budget: 25`) | ~52.18 ms | ~flat |
-| `codegraph_impact` (`Id::new`, `depth: 2`, `--summary`, shared `ReverseCallGraph`) | **~78.16 ms** | **-57.3%** (2.3x faster) |
-| `codegraph_diff_impact` (`git_diff: HEAD~1`, 88 targets, `depth: 3`, ~2,831 tok) | **~81.28 ms** | **-74.4%** (3.9x faster) |
-| `codegraph_overview` (`level: symbols`, `budget: 25`) | **~194.58 ms** | **-21.1%** |
+| `codegraph_outline` (`store/patch.rs`) | ~0.08 ms | ~flat |
+| `codegraph_topology` (`zset`) | **~0.36 ms** (~108 tok) | new |
+| `codegraph_topology` (`hodge` / `sheaf` / `homology`) | **0.73–0.97 ms** (13–42 tok) | new |
+| `codegraph_overview` (`level: symbols`, `budget: 25`, `symbol_metrics`) | **~2.79 ms** | **-98.6%** (**69.7× faster**) |
+| `codegraph_brief` (`apply_patch`, `depth: 2`) | ~3.62 ms | ~flat |
+| `codegraph_scenario` (`what-if` DPO dangling check) | **~3.86 ms** (~741 tok) | new |
+| `codegraph_search` (`apply_patch`) | ~4.99 ms | ~flat |
+| `codegraph_path` (`run_architecture_input_lift -> Id::new`) | ~12.46 ms | ~flat |
+| `codegraph_topology` (`mdl`, ratio `0.78`, `173.0 → 135.0 bits`) | **~14.78 ms** (~156 tok) | new |
+| `codegraph_verify` (`ModelChecker`, `run_architecture_input_lift -> Id::new`) | ~19.63 ms | ~flat |
+| `codegraph_topology` (`fca`) | **~20.33 ms** (~27 tok) | new |
+| `codegraph_overview` (`level: crates`, `budget: 25`) | ~22.50 ms | ~flat |
+| `codegraph_overview` (`level: files`, `budget: 25`) | ~25.09 ms | ~flat |
+| `codegraph_cut` (exact `s-t` intersection, untruncated) | ~31.55 ms | ~flat |
+| `codegraph_impact` (`apply_patch`, `depth: 2`, batch VOI + inline snippet) | ~38.66 ms | ~flat |
+| `codegraph_overview` (`seed: apply_patch`, `depth: 2`, Local PPR) | ~55.65 ms | ~flat |
+| `codegraph_audit` (`IncidenceConsistencyEngine` + Hodge/FCA/Sheaf/order) | ~65.30 ms (~323 tok) | +math summary |
+| `codegraph_impact` (`Id::new`, `depth: 2`, `--summary`) | ~80.37 ms | ~flat |
+| `codegraph_diff_impact` (`HEAD~1`, `depth: 3`, Local PPR + Why + Pareto) | ~103.37 ms | +math signals |
 
 ### Real AI Agent A/B Benchmark (Claude Code)
 
@@ -127,20 +132,20 @@ end-to-end session savings honestly, we ran **Claude Code** (`claude-opus-5-6`,
 `claude -p --output-format stream-json --strict-mcp-config`, read-only tools)
 on [`CAPHTECH/higher-graphen`](https://github.com/CAPHTECH/higher-graphen)
 across 3 multi-file engineering tasks comparing **Baseline** (`Read`/`Grep`/`Glob`/`Bash`,
-no MCP servers) vs **`codegraphen v0.6.0` MCP** (17 tools, `~1,891 tok` schema):
+no MCP servers) vs **`codegraphen v0.7.0` MCP** (20 tools, `~2,324 tok` schema):
 
-| Task | Arm | Turns | Tools | Wall Time | API Cost | Total Tokens | Output Tok | Delta (Tok / Cost) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| T1: `apply_patch` impact + minimal tests | Baseline | 16 | 15 | 152.44 s | $0.9842 | 461,217 | 6,761 | — |
-| T1: `apply_patch` impact + minimal tests | `codegraphen` | 16 | 15 | **55.43 s** | **$0.8012** | **320,845** | 5,093 | **-30.4% / -18.6%** |
-| T2: `arch_lift -> Id::new` exact path + cut | Baseline | 14 | 13 | 48.31 s | $0.8668 | 492,168 | 5,694 | — |
-| T2: `arch_lift -> Id::new` exact path + cut | `codegraphen` | **11** | **10** | **31.56 s** | **$0.4438** | **218,074** | **3,437** | **-55.7% / -48.8%** |
-| T3: Commit `5605421` blast radius + tests | Baseline | 15 | 14 | 57.91 s | $0.9475 | 437,290 | 7,045 | — |
-| T3: Commit `5605421` blast radius + tests | `codegraphen` | 16 | 15 | **56.11 s** | **$0.8371** | 450,748 | 6,410 | +3.1% / **-11.7%** |
-| **Total (3 tasks)** | **Baseline** | **45** | **42** | **258.66 s** | **$2.7985** | **1,390,675** | **19,500** | — |
-| **Total (3 tasks)** | **`codegraphen`** | **43** | **40** | **143.10 s** | **$2.0821** | **989,667** | **14,940** | **-28.8% / -25.6%** |
+| Task | Arm | Turns | Tools | Wall Time | API Cost | Total Tokens | Delta (Tok / Cost) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| T1: `apply_patch` impact + minimal tests | Baseline | 12 | 11 | 45.29 s | $0.6741 | 410,172 | — |
+| T1: `apply_patch` impact + minimal tests | `codegraphen` | 12 | 11 | **35.33 s** | **$0.5816** | **302,957** | **-26.1% / -13.7%** |
+| T2: `arch_lift -> Id::new` exact path + cut | Baseline | 7 | 6 | 23.91 s | $0.3711 | 167,886 | — |
+| T2: `arch_lift -> Id::new` exact path + cut | `codegraphen` | 11 | 10 | 37.96 s | $0.5321 | 354,014 | +110.9% / +43.4% |
+| T3: Commit `5605421` blast radius + tests | Baseline | 15 | 14 | 95.43 s | $1.0003 | 545,954 | — |
+| T3: Commit `5605421` blast radius + tests | `codegraphen` | **11** | **10** | **70.28 s** | **$0.7791** | **319,677** | **-41.4% / -22.1%** |
+| **Total (3 tasks)** | **Baseline** | **34** | **31** | **164.63 s** | **$2.0455** | **1,124,012** | — |
+| **Total (3 tasks)** | **`codegraphen`** | **34** | **31** | **143.57 s** | **$1.8928** | **976,648** | **-13.1% / -7.5%** |
 
-> Notes: `Total Tokens = input + cache_creation + cache_read + output`. With exact `s-t` `cut` in `v0.6.0`, T2 eliminated **every** file `Read` call (cutting **-55.7% tokens**, **-48.8% API cost**, **-34.7% wall time**, and **-23.1% tool calls**). Across all 3 tasks, cache-creation tokens dropped **-25.6%** (`273,610 → 203,609`), output tokens dropped **-23.4%** (`19,500 → 14,940`), and `codegraphen` won on API cost in **3/3 tasks** (mean **-25.6%**; `v0.5.3` measured **-29.6% tok / -25.2% cost** on commit `0483988`). Single-run per task — treat exact percentages as directional.
+> Notes: `Total Tokens = input + cache_creation + cache_read + output`. With Local PPR ranking, `WhyProvenance` witness chains, and submodular/Pareto minimal tests in `v0.7.0`, **T3** flipped from `+3.1%` (`v0.6.0`) to **`-41.4% tokens / -22.1% API cost / -26.4% wall / -4 turns`**. Single-run per task — T2 showed high variance (`v0.6.0` measured `-55.7% tok / -48.8% cost` on T2 vs baseline completing in 7 turns here). Treat exact percentages as directional.
 
 ### Minimal Test Selection (`diff-impact`)
 

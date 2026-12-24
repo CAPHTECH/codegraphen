@@ -1,5 +1,51 @@
 # Release Notes
 
+## v0.7.0
+
+Upgrades to **`higher-graphen v0.13.0`** (adding `higher-graphen-evidence`),
+wires higher-order `#[cfg(...)]` contexts, Dimension-2 `code.module_face`
+2-cells, precomputed `symbol_metrics` (**69.7× faster `overview symbols`**),
+and 3 new CLI/MCP tools (`codegraph_scenario`, `codegraph_topology`,
+`codegraph_evidence`; 20 tools total). `EXTRACTOR_VERSION = "11"` (auto-rebuilds
+& `VACUUM`s existing indexes):
+
+1. **Higher-order extraction & fast `symbol_metrics` cache**:
+   - Extracts Rust `#[cfg(feature = "...")]`, `#[cfg(target_os = "...")]`, and
+     `#[cfg(test)]` attributes into `hg_cell_contexts` (`context:cfg:*`).
+   - Materializes compact Dimension-2 `code.module_face` 2-cells bound to
+     file 1-cells (removed safely before boundary files during incremental sync).
+   - Adds `symbol_metrics` (degree + 2-hop fan-in cache) and `evidence_records`
+     sidecar tables; invokes `SpacePatch::to_zset_delta` on incremental sync.
+   - `overview symbols`: **`194.58 → 2.79 ms` (69.7× faster)**!
+   - `higher-graphen` DB size (346 files / 8,236 defined / 31,881 incidences):
+     **`16.23 MB`** (including new 2-cells, `#[cfg]` contexts, and sidecars).
+2. **Upgraded `diff-impact`, `impact`, `overview`, and `audit`**:
+   - `diff-impact`: Local PPR caller ranking, `WhyProvenance` minimal witness
+     chains (`why:`), submodular knapsack + Pareto frontier tradeoff note, and
+     optional `--topology` persistence drift (Bottleneck / Wasserstein-1).
+   - `impact`: non-redundant batch VOI observation planning (`plan_batch_voi`).
+   - `overview`: `--mode mdl` lossless supernode compression (`173.0 → 135.0
+     bits`, ratio `0.78` on `apply_patch`), plus Local PPR `custom_scores` for
+     seeded `symbols` views.
+   - `audit`: compact Hodge gradient/curl ratio, FCA duplicate-responsibility
+     clusters, cellular sheaf `H^1`, crate layer order violations, spec links,
+     and evidence count (`65.30 ms`, `323 tok`).
+3. **3 new CLI/MCP tools (total 20 tools, `~2,324 tok` schema)**:
+   - `codegraph_scenario` (`what-if` DPO dangling check / `conflicts` critical
+     pairs across concurrent git refs; `3.86 ms`).
+   - `codegraph_topology` (`homology|hodge|sheaf|fca|mdl|slice|zset`;
+     `0.36–20.33 ms`).
+   - `codegraph_evidence` (`ingest` LCOV / SCIP-JSON / LSP-calls / witness
+     JSON & Bayesian `summary`).
+4. **Claude Code A/B benchmark (`claude-opus-5-6`, 3 tasks)**:
+   - **T3 (`commit 5605421` blast radius + tests)**: **`545,954 → 319,677 tok`
+     (-41.4% tok / -22.1% cost / -26.4% wall / -4 turns)**.
+   - **T1 (`apply_patch` impact + minimal tests)**: **`410,172 → 302,957 tok`
+     (-26.1% tok / -13.7% cost / -22.0% wall)**.
+   - **Total (3 tasks)**: `1,124,012 → 976,648 tok` (**-13.1% tok / -7.5%
+     cost / -12.8% wall**; T2 had single-run variance on baseline 7 turns vs
+     11 turns).
+
 ## v0.6.0
 
 Upgrades to **`higher-graphen v0.12.0`** (Schema v3 integer surrogate keys,

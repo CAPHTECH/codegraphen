@@ -519,6 +519,68 @@ pub fn compute_overview_with_level(
         _ => "symbols",
     };
 
+    // Fast path for unseeded `symbols` overview backed by precomputed `symbol_metrics`.
+    if eff_level == "symbols" && seed_id.is_none() {
+        let cached = db.load_top_symbol_metrics(budget)?;
+        if !cached.is_empty() {
+            let mut entries = Vec::with_capacity(cached.len());
+            for (rank, (cid, in_deg, out_deg, _two_hop)) in cached.into_iter().enumerate() {
+                let payload = db.load_payload(&cid)?;
+                let kind = payload
+                    .as_ref()
+                    .map(|p| p.kind.clone())
+                    .unwrap_or_else(|| "symbol".to_owned());
+                let label = payload
+                    .as_ref()
+                    .map(|p| p.qualified_name.clone())
+                    .unwrap_or_else(|| cid.clone());
+                entries.push(OverviewEntry {
+                    priority_rank: rank,
+                    id: cid,
+                    kind,
+                    label,
+                    rel_path: payload.as_ref().map(|p| p.rel_path.clone()),
+                    start_line: payload.as_ref().map(|p| p.start_line),
+                    end_line: payload.as_ref().map(|p| p.end_line),
+                    signature: payload.map(|p| p.signature),
+                    is_seed: false,
+                    is_boundary: false,
+                    connectivity: (in_deg + out_deg).max(0) as usize,
+                    depth: None,
+                    unresolved: false,
+                    dimension: 0,
+                });
+            }
+            let total = defined_total_all;
+            let included = entries.len();
+            let omitted = total.saturating_sub(included);
+            let coverage_ratio = if total == 0 {
+                1.0
+            } else {
+                included as f64 / total as f64
+            };
+            return Ok(OverviewReport {
+                space_id: space_id.as_str().to_owned(),
+                seed_id: None,
+                seed_label: None,
+                depth: None,
+                budget,
+                level: eff_level.to_owned(),
+                entries,
+                loss_metrics: OverviewLossMetrics {
+                    included,
+                    total,
+                    coverage_ratio,
+                    omitted_count: omitted,
+                    truncated: omitted > 0,
+                    information_loss: vec![format!(
+                        "fast symbol_metrics projection retained top {included} of {total} defined cells"
+                    )],
+                },
+            });
+        }
+    }
+
     let mut input = BudgetedProjectionInput::new(space_id.clone(), budget)
         .with_excluded_cell_type("code.unresolved")?
         .in_direction(TraversalDirection::Both);
@@ -540,9 +602,19 @@ pub fn compute_overview_with_level(
         }
     }
     if let Some(ref sid) = seed_id {
+        let sid_id = Id::new(sid.clone())?;
         input = input
-            .with_seed_cell_ids([Id::new(sid.clone())?])
+            .with_seed_cell_ids([sid_id.clone()])
             .with_max_depth(depth);
+        if eff_level == "symbols" {
+            if let Ok(ppr_scores) =
+                crate::hg_math_cmd::compute_ppr_scores_u64(db, space_id, &[sid_id], 256)
+            {
+                if !ppr_scores.is_empty() {
+                    input = input.with_custom_scores(ppr_scores);
+                }
+            }
+        }
     }
 
     let report = project_budgeted_in(db.space_store(), &input)?;
@@ -841,6 +913,7 @@ pub fn audit_repository_with_config(
         hg_advanced::evaluate_repo_invariants(db, space_id, invariants, None)?;
     let spec_targets: Vec<String> = prod_callables.iter().take(20).cloned().collect();
     let spec_correspondences = hg_advanced::compute_spec_correspondences(db, &spec_targets)?;
+    let math_summary = crate::hg_math_cmd::compute_audit_math_summary(db, space_id).ok();
 
     Ok(AuditReport {
         space_id: space_id.as_str().to_owned(),
@@ -853,6 +926,7 @@ pub fn audit_repository_with_config(
         ambiguous_call_edges,
         invariant_violations,
         spec_correspondences,
+        math_summary,
     })
 }
 
