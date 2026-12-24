@@ -259,6 +259,19 @@ proptest! {
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn new_analyzers_never_panic_on_arbitrary_source(source in ".*") {
+        use codegraphen::analyzer::{c, cpp, csharp, java, LanguageAnalyzer};
+        let _ = java::JavaAnalyzer::new().extract_file("Fuzz.java", &source);
+        let _ = c::CAnalyzer::new().extract_file("fuzz.c", &source);
+        let _ = cpp::CppAnalyzer::new().extract_file("fuzz.cpp", &source);
+        let _ = csharp::CSharpAnalyzer::new().extract_file("Fuzz.cs", &source);
+    }
+}
+
+proptest! {
     #![proptest_config(ProptestConfig::with_cases(16))]
 
     #[test]

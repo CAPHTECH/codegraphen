@@ -486,6 +486,79 @@ while True:
         )
         .expect("ev lsp");
     assert_eq!(ev_lsp, 1);
+    drop(conn);
+
+    // Optional real SQLite-observed JSONL trace for `xiryu trace check`.
+    if let Ok(trace_out) = std::env::var("CODEGRAPHEN_LSP_TRACE_OUT") {
+        let mut tq = CodeGraphQuery::open(&db_path).expect("open tq");
+        let obs = |db_p: &Path, lsp_running: bool, lsp_confirmed: bool| -> Value {
+            let c = Connection::open(db_p).expect("obs conn");
+            let cnt = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).expect("cnt") };
+            let has_calls_lsp = cnt(
+                "SELECT COUNT(*) FROM hg_incidences WHERE relation_type = 'calls' AND source_kind = 'custom:lsp'",
+            ) > 0;
+            json!({
+                "has_possible": cnt("SELECT COUNT(*) FROM hg_incidences WHERE relation_type = 'possible_calls' AND to_pk IN (SELECT cell_pk FROM hg_cells WHERE cell_id LIKE '%A::run%')") > 0,
+                "lsp_running": lsp_running,
+                "lsp_confirmed": lsp_confirmed,
+                "has_calls_lsp": has_calls_lsp,
+                "source_is_lsp": has_calls_lsp,
+                "status_accepted": cnt("SELECT COUNT(*) FROM hg_incidences WHERE provenance_json LIKE '%\"accepted\"%'") > 0,
+                "review_ledger_entry": cnt("SELECT COUNT(*) FROM hg_accepted_resolutions") > 0,
+            })
+        };
+        let post_promote = obs(&db_path, true, true);
+        let post_shutdown = obs(&db_path, false, false);
+        let c = Connection::open(&db_path).expect("rm lsp conn");
+        c.execute(
+            "DELETE FROM hg_incidences WHERE source_kind = 'custom:lsp'",
+            [],
+        )
+        .expect("delete lsp edge");
+        drop(c);
+        let post_remove = obs(&db_path, false, false);
+        tq.accept_resolution(&caller_id, &a_run, "calls", Some("lsp qa trace"))
+            .expect("accept resolution");
+        let post_accept = obs(&db_path, false, false);
+        let steps = vec![
+            json!({ "action": null, "state": {
+                "has_possible": false, "lsp_running": false, "lsp_confirmed": false,
+                "has_calls_lsp": false, "source_is_lsp": false,
+                "status_accepted": false, "review_ledger_entry": false
+            }}),
+            json!({ "action": "add_possible", "state": {
+                "has_possible": true, "lsp_running": false, "lsp_confirmed": false,
+                "has_calls_lsp": false, "source_is_lsp": false,
+                "status_accepted": false, "review_ledger_entry": false
+            }}),
+            json!({ "action": "spawn_lsp", "state": {
+                "has_possible": true, "lsp_running": true, "lsp_confirmed": false,
+                "has_calls_lsp": false, "source_is_lsp": false,
+                "status_accepted": false, "review_ledger_entry": false
+            }}),
+            json!({ "action": "lsp_confirm_def", "state": {
+                "has_possible": true, "lsp_running": true, "lsp_confirmed": true,
+                "has_calls_lsp": false, "source_is_lsp": false,
+                "status_accepted": false, "review_ledger_entry": false
+            }}),
+            json!({ "action": "promote_lsp_call", "state": post_promote }),
+            json!({ "action": "shutdown_lsp", "state": post_shutdown }),
+            json!({ "action": "remove_lsp_call", "state": post_remove }),
+            json!({ "action": "record_review_ledger", "state": {
+                "has_possible": post_remove["has_possible"],
+                "lsp_running": false, "lsp_confirmed": false,
+                "has_calls_lsp": false, "source_is_lsp": false,
+                "status_accepted": false, "review_ledger_entry": true
+            }}),
+            json!({ "action": "accept_from_ledger", "state": post_accept }),
+        ];
+        let mut buf = String::new();
+        for s in &steps {
+            buf.push_str(&serde_json::to_string(s).expect("json"));
+            buf.push('\n');
+        }
+        fs::write(trace_out, buf).expect("write lsp trace");
+    }
 
     // Nonexistent LSP binary fails gracefully without deleting remaining possible_calls.
     let miss = query

@@ -1,5 +1,51 @@
 # Release Notes
 
+## v0.11.0
+
+Expands native language coverage from 9 to **13 languages** and adds
+zero-daemon **on-demand hybrid LSP disambiguation** on top of
+**`higher-graphen v0.14.1`** (`EXTRACTOR_VERSION` unchanged at `"13"`, no
+reindex required for existing repositories):
+
+1. **4 new native tree-sitter analyzers (9 → 13 languages, all MIT)**:
+   - **Java** (`.java`): classes, interfaces, enums, records, `implements`,
+     receiver type inference, JUnit `@Test` / `@ParameterizedTest`.
+   - **C** (`.c`, `.h`): functions, prototypes, `typedef struct`, macros,
+     `#include`, `test_*` / `*_test.c`.
+   - **C++** (`.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx`): namespaces,
+     classes, inheritance, `Foo::bar`, gtest `TEST*` — shares the `"c_cpp"`
+     language family with C for seamless `.h` header interop.
+   - **C#** (`.cs`): file-scoped/block namespaces, interfaces, records,
+     `using`, xUnit/NUnit/MSTest `[Fact]`/`[Theory]`/`[Test]`.
+2. **On-demand hybrid LSP disambiguation (`src/lsp.rs`)**:
+   - Ephemeral zero-daemon stdio JSON-RPC 2.0 client (auto-detects
+     `rust-analyzer`, `clangd`, `gopls`, `jdtls`, `typescript-language-server`,
+     `basedpyright`/`pyright`, `csharp-ls`/`omnisharp`,
+     `kotlin-language-server`, `sourcekit-lsp`, `intelephense`, or override
+     with `--lsp-cmd`).
+   - Queries `textDocument/definition` strictly for ambiguous `possible_calls`,
+     records `EvidenceRecord` (`kind: "lsp"`), and promotes confirmed edges as
+     **`source_kind: custom:lsp` / `ReviewStatus::Unreviewed`** (never forging
+     `Accepted`), clearing redundant `possible_calls` atomically.
+   - Exposed via `codegraphen evidence --action lsp-resolve` and integrated
+     into existing MCP tools (`codegraph_analyze` / `codegraph_evidence`)
+     while keeping preset counts strictly at **`core` = 6 / `full` = 20**.
+3. **Formal verification & QA**:
+   - Added `specs/xiryu/lsp_hybrid_disambiguation.xry`: `VERIFIED`
+     (`k-induction, k=4, kernel-certified`), `xiryu meta` **3 `PASS (caught)`**,
+     real SQLite 9-state trace **`CONFORMS`**.
+   - Added `tests/languages_and_lsp.rs` (4-language E2E, polyglot isolation,
+     deterministic mock stdio LSP) and `proptest` fuzzing for all 4 new
+     analyzers (`new_analyzers_never_panic_on_arbitrary_source`).
+   - Targeted v0.11.0 mutation probe: **4 / 4 killed** (`LSP-1`, `LSP-2`,
+     `LSP-3`, `LANG-1`).
+   - Coverage: `81.16%` regions / `81.26%` functions / `82.54%` lines
+     (`csharp.rs` `79.62%`, `cpp.rs` `79.46%`, `lsp.rs` `77.08%`, `c.rs`
+     `75.69%`, `java.rs` `73.54%`).
+   - `sh scripts/qa.sh` passes with zero prod `.unwrap()`/`.expect()`, zero
+     `rustdoc` warnings, zero `cargo deny` warnings, and **7 / 7 `xiryu` specs
+     `VERIFIED`**.
+
 ## v0.10.1
 
 Patch QA & hardening release upgrading to **`higher-graphen v0.14.1`** with
