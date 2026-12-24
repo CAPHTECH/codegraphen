@@ -108,7 +108,7 @@ savings add only milliseconds of latency):
 
 ## Install
 
-### Prebuilt Binary (No Rust / `cargo` Required)
+### Prebuilt Binary (Recommended, No Rust / `cargo` Required)
 
 Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`):
 
@@ -121,7 +121,11 @@ SHA-256 checksum against `SHA256SUMS.txt`, and installs into `~/.local/bin`
 (override with `CODEGRAPHEN_INSTALL_DIR` and `CODEGRAPHEN_VERSION`). Windows
 (`x86_64-pc-windows-msvc`) `.zip` archives are also attached to every release.
 
-### `cargo-binstall` (Prebuilt Binary)
+### `cargo-binstall` (Optional — Requires [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall))
+
+Requires the third-party `cargo-binstall` subcommand to be installed separately
+(if you see `no such command: binstall`, use the `install.sh` command above
+instead).
 
 ```sh
 cargo binstall codegraphen
@@ -142,10 +146,10 @@ cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.4.2
 1. **Upgrade the binary**
 
    ```sh
-   # Prebuilt binary (no Rust/cargo required)
+   # Prebuilt binary (recommended; no Rust/cargo required; pass CODEGRAPHEN_INSTALL_DIR=~/.cargo/bin if replacing a cargo-installed binary)
    curl -fsSL https://raw.githubusercontent.com/CAPHTECH/codegraphen/main/install.sh | sh
 
-   # Or via cargo-binstall
+   # Or via cargo-binstall (only if cargo-binstall is installed)
    cargo binstall codegraphen
 
    # Or rebuild from source
