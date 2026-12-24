@@ -891,3 +891,123 @@ fn very_deep_test() {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn cut_uses_st_intersection_to_avoid_fanout_truncation() {
+    let dir = temp_dir("cut_st_intersect");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    let mut src = String::from(
+        "pub fn sink() {}\npub fn gate() { sink(); }\npub fn entry() {\n    gate();\n",
+    );
+    for i in 0..70 {
+        src.push_str(&format!("    dead_{i:02}();\n"));
+    }
+    src.push_str("}\n");
+    for i in 0..70 {
+        src.push_str(&format!("pub fn dead_{i:02}() {{}}\n"));
+    }
+    write(&repo, "src/lib.rs", &src);
+
+    sync_repository(&repo, &db, &registry).expect("sync");
+    let q = CodeGraphQuery::open(&db).expect("query");
+    let cut = q.cut("entry", "sink", 8).expect("cut");
+    assert!(cut.reachable);
+    assert!(
+        !cut.truncated,
+        "expected exact s-t cut untruncated: {cut:?}"
+    );
+    assert!(
+        cut.min_cut_sets
+            .iter()
+            .any(|set| set.len() == 1 && set[0].label == "gate"),
+        "expected [gate] min cut despite 70 dead-end callees: {:?}",
+        cut.min_cut_sets
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn voi_next_best_check_includes_inline_site_snippet() {
+    let dir = temp_dir("voi_inline_snippet");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        "src/lib.rs",
+        r#"
+pub struct Service;
+impl Service {
+    pub fn execute(&self) {}
+}
+
+pub fn dynamic_dispatch<T>(svc: T) {
+    svc.execute();
+}
+"#,
+    );
+
+    sync_repository(&repo, &db, &registry).expect("sync");
+    let q = CodeGraphQuery::open(&db).expect("query");
+    let imp = q.impact("Service::execute", 2).expect("impact");
+    assert!(!imp.recommended_observations.is_empty());
+    let top = &imp.recommended_observations[0];
+    let snip = top
+        .site_snippet
+        .as_deref()
+        .expect("expected inline site_snippet on VOI recommendation");
+    assert!(
+        snip.contains("dynamic_dispatch"),
+        "unexpected snippet: {snip:?}"
+    );
+    let formatted = codegraphen::format::format_impact(&imp);
+    assert!(
+        formatted.contains(snip),
+        "expected formatted impact to inline snippet:\n{formatted}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn diff_impact_formats_large_target_sets_compactly() {
+    let dir = temp_dir("compact_diff_fmt");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    let mut src = String::new();
+    let mut targets = Vec::new();
+    for i in 0..10 {
+        src.push_str(&format!("pub fn fn_{i}() {{}}\n"));
+        targets.push(format!("fn_{i}"));
+    }
+    src.push_str("#[test]\nfn covers_all() {\n");
+    for i in 0..10 {
+        src.push_str(&format!("    fn_{i}();\n"));
+    }
+    src.push_str("}\n");
+    write(&repo, "src/lib.rs", &src);
+
+    sync_repository(&repo, &db, &registry).expect("sync");
+    let q = CodeGraphQuery::open(&db).expect("query");
+    let rep = q
+        .diff_impact(Some(&repo), &targets, None, 3, None)
+        .expect("diff_impact");
+    let formatted = codegraphen::format::format_diff_impact(&rep);
+    assert!(
+        formatted.contains("10 targets across 1 files: lib.rs (10)"),
+        "expected compact file-grouped target summary:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("(+5 more)"),
+        "expected capped covers list with (+5 more):\n{formatted}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}

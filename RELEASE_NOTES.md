@@ -1,5 +1,42 @@
 # Release Notes
 
+## v0.6.0
+
+Upgrades to **`higher-graphen v0.12.0`** (Schema v3 integer surrogate keys,
+WAL cold-open retry, and exact `s-t` path-intersection `cut`), drops SQLite DB
+size by **79.3%** vs `v0.5.2` (`68.91 → 14.28 MB`), speeds up `diff-impact`
+by **3.9×–5.1×**, and cuts Claude Code T2 path/cut tokens by **55.7%**
+(`EXTRACTOR_VERSION = "10"`, auto-rebuilds & `VACUUM`s existing indexes):
+
+1. **Integer surrogate keys (`higher-graphen-store-sqlite 0.12.0` Schema v3)**:
+   - Adapts all SQL queries and `find_shortest_path` bidirectional BFS to
+     integer `space_pk`, `cell_pk`, `uri_pk`, `from_pk`, `to_pk` keys and
+     `hg_uris` interning.
+   - `higher-graphen` DB size: `68.91 MB (v0.5.2) → 33.95 MB (v0.5.3) →`
+     **`14.28 MB (v0.6.0)`** (`-79.3%`; `hg_incidences` `14.94 → 2.25 MB`,
+     `idx_hg_inc_to` `10.12 → 1.39 MB`, `idx_hg_inc_from` `10.35 → 1.35 MB`).
+   - WAL cold-open retry eliminates `set_journal_mode_wal: database is locked`
+     under simultaneous multi-process startup.
+2. **Exact `s-t` path-intersection `cut` (`with_between_seeds_only(true)`)**:
+   - Eliminates dead-end fan-out truncation on `cut`:
+     `run_architecture_input_lift -> Id::new` now returns exact untruncated
+     `subgraph: 34 cells`, 2 min-cut sets, 5 articulation points, and 20
+     bridges in `30.05 ms` (cutting Claude Code T2 by **-55.7% tokens / -48.8%
+     API cost / -34.7% wall time** with zero file `Read` calls).
+3. **Shared `ReverseCallGraph` (2.3×–3.9× faster analysis)**:
+   - Loads `calls`, `possible_calls`, `references`, and `implements_method`
+     once per `impact`/`diff-impact` and shares it across `prod_callers`,
+     abstract interpretation, and minimal-test selection.
+   - `impact Id::new --summary`: `183.23 → 78.16 ms` (`-57.3%`).
+   - `diff-impact HEAD~1 d3`: `317.39 → 81.28 ms` (`-74.4%`, `5.1×` vs `v0.5.2`).
+4. **Inline VOI call-site snippet, compact `diff-impact`, tighter MCP schemas**:
+   - `RecommendedObservation::site_snippet` attaches a compact 1-line source
+     snippet directly on top-3 `next best check` items.
+   - `format_diff_impact` summarizes `>8` targets by file and deduplicates
+     `covers=[... (+N more)]` (`16,158 → 11,322 chars` on `HEAD~1`).
+   - Tightened MCP tool descriptions preserve all 17 tool names/schemas while
+     cutting `tools/list` overhead `2,172 → 1,891 tok` (`-12.9%`).
+
 ## v0.5.3
 
 Compresses the SQLite index by **>50%** (speeding up both cold indexing and

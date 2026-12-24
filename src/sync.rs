@@ -63,7 +63,7 @@ const DEPENDS_SOURCE_URI: &str = "codegraphen://depends";
 /// Bump whenever AST extraction, symbol IDs, edge semantics, context mapping, or
 /// storage schema change so existing `.codegraphen/index.db` files rebuild cleanly
 /// on the next sync.
-pub const EXTRACTOR_VERSION: &str = "9";
+pub const EXTRACTOR_VERSION: &str = "10";
 
 struct DiskFile {
     rel_path: String,

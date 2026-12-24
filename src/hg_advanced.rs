@@ -39,9 +39,87 @@ use std::path::Path;
 use std::process::Command;
 
 const ABSTRACT_MAX_NODES: usize = 240;
-const CUT_MAX_CELLS: usize = 48;
+const CUT_MAX_CELLS: usize = 64;
 const CUT_MAX_DEPTH: usize = 8;
 const DIFF_SUBGRAPH_MAX_CELLS: usize = 200;
+
+/// Shared in-memory reverse call graph loaded once per `impact` or `diff-impact` request
+/// so `prod_callers`, abstract interpretation, and minimal-test selection never repeat SQL queries.
+pub struct ReverseCallGraph {
+    /// Reverse adjacency for `calls`, `possible_calls`, and `references` (`is_definite = rel == "calls"`).
+    pub rev_calls: HashMap<String, Vec<(String, bool)>>,
+    /// Reverse adjacency including `implements_method` edges (used by abstract interpretation).
+    pub rev_with_impl: HashMap<String, Vec<(String, bool)>>,
+    /// Outgoing `implements_method` edges (`concrete_method -> trait_method`).
+    pub implements_outgoing: HashMap<String, Vec<String>>,
+}
+
+impl ReverseCallGraph {
+    /// Loads all relevant edges once from `db` into deterministic in-memory adjacency maps.
+    pub fn load(db: &CodeGraphDb) -> Result<Self> {
+        let mut calls_raw: HashMap<String, HashMap<String, bool>> = HashMap::new();
+        let mut impl_raw: HashMap<String, HashMap<String, bool>> = HashMap::new();
+        let mut implements_outgoing: HashMap<String, Vec<String>> = HashMap::new();
+
+        for (from_id, to_id, rel, _conf) in db.load_typed_edges_by_types(&[
+            "calls",
+            "possible_calls",
+            "references",
+            "implements_method",
+        ])? {
+            if from_id.starts_with("unresolved:")
+                || to_id.starts_with("unresolved:")
+                || from_id == to_id
+            {
+                continue;
+            }
+            if rel == "implements_method" {
+                implements_outgoing
+                    .entry(from_id.clone())
+                    .or_default()
+                    .push(to_id.clone());
+                impl_raw
+                    .entry(to_id)
+                    .or_default()
+                    .entry(from_id)
+                    .or_insert(false);
+            } else {
+                let is_definite = rel == "calls";
+                calls_raw
+                    .entry(to_id.clone())
+                    .or_default()
+                    .entry(from_id.clone())
+                    .and_modify(|d| *d = *d || is_definite)
+                    .or_insert(is_definite);
+                impl_raw
+                    .entry(to_id)
+                    .or_default()
+                    .entry(from_id)
+                    .and_modify(|d| *d = *d || is_definite)
+                    .or_insert(is_definite);
+            }
+        }
+
+        let finalize = |raw: HashMap<String, HashMap<String, bool>>| {
+            raw.into_iter()
+                .map(|(k, map)| {
+                    let mut list: Vec<(String, bool)> = map.into_iter().collect();
+                    list.sort_by(|a, b| a.0.cmp(&b.0));
+                    (k, list)
+                })
+                .collect()
+        };
+        for list in implements_outgoing.values_mut() {
+            list.sort();
+            list.dedup();
+        }
+        Ok(Self {
+            rev_calls: finalize(calls_raw),
+            rev_with_impl: finalize(impl_raw),
+            implements_outgoing,
+        })
+    }
+}
 
 /// Result of multi-hop abstract-interpretation propagation over the reverse call graph.
 pub struct AbstractImpactSummary {
@@ -57,6 +135,26 @@ pub struct AbstractImpactSummary {
 /// HigherGraphen's monotone least-fixpoint solver (`run_fixpoint` + `demote_definite`).
 pub fn propagate_abstract_impact(
     db: &CodeGraphDb,
+    target_ids: &[String],
+    definite_ids: &BTreeSet<String>,
+    max_depth: usize,
+    has_incomplete_index: bool,
+) -> Result<AbstractImpactSummary> {
+    let graph = ReverseCallGraph::load(db)?;
+    propagate_abstract_impact_with_graph(
+        db,
+        &graph,
+        target_ids,
+        definite_ids,
+        max_depth,
+        has_incomplete_index,
+    )
+}
+
+/// Variant of [`propagate_abstract_impact`] reusing a preloaded [`ReverseCallGraph`].
+pub fn propagate_abstract_impact_with_graph(
+    db: &CodeGraphDb,
+    rev_graph: &ReverseCallGraph,
     target_ids: &[String],
     definite_ids: &BTreeSet<String>,
     max_depth: usize,
@@ -96,26 +194,20 @@ pub fn propagate_abstract_impact(
         if depth >= max_depth {
             continue;
         }
-        let mut incoming: Vec<(String, bool)> = Vec::new();
-        for (cid, _kind, _label, rel, _path, _line, _conf, _is_test, _ctx) in db
-            .load_typed_incoming(
-                &cur,
-                &["calls", "possible_calls", "references", "implements_method"],
-            )?
-        {
-            if cid.starts_with("unresolved:") || cid == cur {
-                continue;
-            }
-            let is_definite = rel == "calls";
-            incoming.push((cid, is_definite));
-        }
+        let mut incoming: Vec<(String, bool)> = rev_graph
+            .rev_with_impl
+            .get(&cur)
+            .cloned()
+            .unwrap_or_default();
         // Also expand concrete trait impl callers as possible-only edges.
-        for trait_method_id in db.load_typed_outgoing_ids(&cur, "implements_method")? {
-            for (cid, _kind, _label, _rel, _path, _line, _conf, _is_test, _ctx) in db
-                .load_typed_incoming(&trait_method_id, &["calls", "possible_calls", "references"])?
-            {
-                if cid != cur && !cid.starts_with("unresolved:") {
-                    incoming.push((cid, false));
+        if let Some(trait_methods) = rev_graph.implements_outgoing.get(&cur) {
+            for trait_method_id in trait_methods {
+                if let Some(callers) = rev_graph.rev_calls.get(trait_method_id) {
+                    for (cid, _) in callers {
+                        if cid != &cur {
+                            incoming.push((cid.clone(), false));
+                        }
+                    }
                 }
             }
         }
@@ -308,6 +400,7 @@ pub fn recommend_next_observations(
     let options = InformationGainOptions::new().with_max_recommended_actions(limit);
     let report = score_multi_claim_information_gain(&states, &actions, &options)?;
 
+    let repo_root = db.load_repo_root().ok().flatten();
     let mut out = Vec::new();
     for score in &report.aggregate_action_scores {
         if out.len() >= limit {
@@ -327,6 +420,11 @@ pub fn recommend_next_observations(
                 cand.relation_type, cand.confidence_pct
             )
         };
+        let site_snippet = load_call_site_line(
+            repo_root.as_deref(),
+            cand.rel_path.as_deref(),
+            cand.start_line,
+        );
         out.push(RecommendedObservation {
             cell_id: cand.id.clone(),
             label: cand.label.clone(),
@@ -338,9 +436,41 @@ pub fn recommend_next_observations(
             net_value: (score.net_value * 1000.0).round() / 1000.0,
             downstream_impact: *downstream,
             reason,
+            site_snippet,
         });
     }
     Ok(out)
+}
+
+fn load_call_site_line(
+    repo_root: Option<&str>,
+    rel_path: Option<&str>,
+    start_line: Option<usize>,
+) -> Option<String> {
+    let root = repo_root?;
+    let rel = rel_path?;
+    let line = start_line?.max(1);
+    let content = std::fs::read_to_string(Path::new(root).join(rel)).ok()?;
+    let idx = line.saturating_sub(1);
+    let slice: Vec<&str> = content
+        .lines()
+        .skip(idx)
+        .take(3)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if slice.is_empty() {
+        return None;
+    }
+    let joined = slice.join(" ");
+    let collapsed: String = joined.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() > 140 {
+        let mut s: String = collapsed.chars().take(137).collect();
+        s.push_str("...");
+        Some(s)
+    } else {
+        Some(collapsed)
+    }
 }
 
 fn count_bounded_callers(db: &CodeGraphDb, root_id: &str, max_depth: usize) -> Result<usize> {
@@ -448,6 +578,26 @@ pub fn select_minimal_tests_with_changed(
     max_depth: usize,
     budget: Option<usize>,
 ) -> Result<MinimalTestPlan> {
+    let rev_graph = ReverseCallGraph::load(db)?;
+    select_minimal_tests_with_graph(
+        db,
+        &rev_graph,
+        target_ids,
+        co_changed_test_ids,
+        max_depth,
+        budget,
+    )
+}
+
+/// Variant of [`select_minimal_tests_with_changed`] reusing a preloaded [`ReverseCallGraph`].
+pub fn select_minimal_tests_with_graph(
+    db: &CodeGraphDb,
+    rev_graph: &ReverseCallGraph,
+    target_ids: &[String],
+    co_changed_test_ids: &BTreeSet<String>,
+    max_depth: usize,
+    budget: Option<usize>,
+) -> Result<MinimalTestPlan> {
     let mut universe_weights: BTreeMap<String, u32> = BTreeMap::new();
     let mut universe_labels: BTreeMap<String, String> = BTreeMap::new();
     let mut direct_target_ids: BTreeSet<String> = BTreeSet::new();
@@ -495,33 +645,7 @@ pub fn select_minimal_tests_with_changed(
     }
 
     let test_ids = db.load_test_cell_ids()?;
-    // Load the reverse call graph once into memory so adaptive deepening is sub-50ms.
-    let mut rev_raw: HashMap<String, HashMap<String, bool>> = HashMap::new();
-    for (from_id, to_id, rel, _conf) in
-        db.load_typed_edges_by_types(&["calls", "possible_calls", "references"])?
-    {
-        if from_id.starts_with("unresolved:")
-            || to_id.starts_with("unresolved:")
-            || from_id == to_id
-        {
-            continue;
-        }
-        let is_definite = rel == "calls";
-        rev_raw
-            .entry(to_id)
-            .or_default()
-            .entry(from_id)
-            .and_modify(|d| *d = *d || is_definite)
-            .or_insert(is_definite);
-    }
-    let rev_adj: HashMap<String, Vec<(String, bool)>> = rev_raw
-        .into_iter()
-        .map(|(to_id, map)| {
-            let mut list: Vec<(String, bool)> = map.into_iter().collect();
-            list.sort_by(|a, b| a.0.cmp(&b.0));
-            (to_id, list)
-        })
-        .collect();
+    let rev_adj = &rev_graph.rev_calls;
 
     // Test helpers (functions in `context:test` called by another test) are deprioritized
     // behind runnable test entrypoints so `minimal tests` selects `#[test]` functions rather
@@ -543,7 +667,7 @@ pub fn select_minimal_tests_with_changed(
     let mut covered_at_initial: BTreeSet<String> = BTreeSet::new();
 
     for uid in universe_weights.keys() {
-        let reached = bfs_reach_tests(uid, &rev_adj, &test_ids, initial_depth, max_nodes);
+        let reached = bfs_reach_tests(uid, rev_adj, &test_ids, initial_depth, max_nodes);
         if !reached.is_empty() {
             covered_at_initial.insert(uid.clone());
         }
@@ -570,7 +694,7 @@ pub fn select_minimal_tests_with_changed(
     let (searched_depth, auto_deepened) =
         if !uncovered_after_initial.is_empty() && initial_depth < adaptive_cap {
             for uid in &uncovered_after_initial {
-                let reached = bfs_reach_tests(uid, &rev_adj, &test_ids, adaptive_cap, max_nodes);
+                let reached = bfs_reach_tests(uid, rev_adj, &test_ids, adaptive_cap, max_nodes);
                 for (tid, info) in reached {
                     test_reach
                         .entry(tid)
@@ -1253,9 +1377,11 @@ pub fn compute_diff_impact(
         .with_max_cells(DIFF_SUBGRAPH_MAX_CELLS);
     let subgraph = analyze_subgraph_in(db.space_store(), &subgraph_input)?;
 
+    let rev_graph = ReverseCallGraph::load(db)?;
+    let test_ids = db.load_test_cell_ids()?;
     let target_set: BTreeSet<&str> = target_ids.iter().map(String::as_str).collect();
     let mut definite_ids = BTreeSet::new();
-    let mut prod_callers = Vec::new();
+    let mut prod_caller_depths: BTreeMap<String, usize> = BTreeMap::new();
     for tid in &target_ids {
         let mut visited = BTreeSet::new();
         visited.insert(tid.clone());
@@ -1264,15 +1390,29 @@ pub fn compute_diff_impact(
             if depth >= max_depth {
                 continue;
             }
-            for node in db.load_neighbors_for_hops(&cur, true, "calls", depth + 1, false, false)? {
-                if !target_set.contains(node.id.as_str()) && definite_ids.insert(node.id.clone()) {
-                    prod_callers.push(node.clone());
+            let Some(callers) = rev_graph.rev_calls.get(&cur) else {
+                continue;
+            };
+            for (cid, is_def) in callers {
+                if !*is_def || test_ids.contains(cid) {
+                    continue;
                 }
-                if visited.insert(node.id.clone()) {
-                    queue.push_back((node.id, depth + 1));
+                if !target_set.contains(cid.as_str()) {
+                    definite_ids.insert(cid.clone());
+                    prod_caller_depths
+                        .entry(cid.clone())
+                        .and_modify(|d| *d = (*d).min(depth + 1))
+                        .or_insert(depth + 1);
+                }
+                if visited.insert(cid.clone()) {
+                    queue.push_back((cid.clone(), depth + 1));
                 }
             }
         }
+    }
+    let mut prod_callers = Vec::with_capacity(prod_caller_depths.len());
+    for (cid, depth) in prod_caller_depths {
+        prod_callers.push(db.load_hop_node_meta(&cid, depth, "calls".to_owned())?);
     }
     prod_callers.sort_by(|a, b| {
         a.depth
@@ -1312,15 +1452,23 @@ pub fn compute_diff_impact(
         }
     }
 
-    let minimal_test_plan = select_minimal_tests_with_changed(
+    let minimal_test_plan = select_minimal_tests_with_graph(
         db,
+        &rev_graph,
         &target_ids,
         &co_changed_test_ids,
         max_depth.max(3),
         max_tests,
     )?;
     let has_incomplete = !db.load_skipped_files()?.is_empty();
-    let abs = propagate_abstract_impact(db, &target_ids, &definite_ids, max_depth, has_incomplete)?;
+    let abs = propagate_abstract_impact_with_graph(
+        db,
+        &rev_graph,
+        &target_ids,
+        &definite_ids,
+        max_depth,
+        has_incomplete,
+    )?;
     let recommended_observations = recommend_next_observations(db, &candidate_callers, 3)?;
 
     let mut focus_set: BTreeSet<String> = target_ids.iter().cloned().collect();
@@ -1374,8 +1522,9 @@ pub fn compute_cut(
         .with_relation_type("calls")?
         .in_direction(TraversalDirection::Outgoing)
         .with_excluded_cell_type("code.unresolved")?
-        .with_max_depth(max_depth)
-        .with_max_cells(CUT_MAX_CELLS);
+        .with_max_depth(max_depth.max(CUT_MAX_DEPTH))
+        .with_max_cells(CUT_MAX_CELLS)
+        .with_between_seeds_only(true);
     let subgraph = analyze_subgraph_in(db.space_store(), &subgraph_input)?;
 
     let mut min_cut_sets = Vec::new();

@@ -29,12 +29,12 @@ unrelated languages).
 
 The primary performance goal of `codegraphen` is minimizing **AI agent token
 consumption** while preserving exact call-graph, test-caller, and specification
-context. All measurements below were collected with `v0.5.3` (`--release` on
+context. All measurements below were collected with `v0.6.0` (`--release` on
 Linux, backed by [`higher-graphen-store-sqlite`](https://crates.io/crates/higher-graphen-store-sqlite)
-`0.11.0`) on [`CAPHTECH/higher-graphen`](https://github.com/CAPHTECH/higher-graphen)
-(`320` indexed files including `.rs`, `.md`, and `.xry` with `.gitignore` and
-hidden dot-directories excluded; `6,220` defined symbols, `1,303` unresolved
-stubs, `29,940` incidences). Exact figures depend on hardware and repository
+`0.12.0` Schema v3) on [`CAPHTECH/higher-graphen`](https://github.com/CAPHTECH/higher-graphen)
+(`323` indexed files including `.rs`, `.md`, and `.xry` with `.gitignore` and
+hidden dot-directories excluded; `6,271` defined symbols, `1,319` unresolved
+stubs, `30,232` incidences). Exact figures depend on hardware and repository
 size.
 
 ### AI Agent Token Consumption Reduction
@@ -49,15 +49,15 @@ reading every matching file or the entire repository in full):
 | File structure survey (`outline store/patch.rs --signatures`) | ~4,526 tok (reading 1 file, 561 lines) | ~425 tok | **90.6%** (10.6x) |
 | Symbol context + 2-hop callers (`brief validate_cell_references --depth 2`) | ~4,438 tok (2-hop `rg` + 3 windowed reads) | ~492 tok | **88.9%** (9.0x) |
 | Symbol survey (`brief validate_cell_references --depth 2 --signatures`) | ~4,438 tok (2-hop `rg` + 3 windowed reads) | ~277 tok | **93.8%** (16.0x) |
-| Change impact incl. tests, VOI, abstract interp & minimal tests (`impact apply_patch --depth 2`) | ~2,393 tok (`rg` + 3 windowed reads) | ~1,000 tok | **58.2%** (2.4x) |
-| Hub-symbol impact summary (`impact Id::new --depth 2 --summary`, 558+ callers, prod-first + minimal tests) | ~2,815 tok (`rg -n Id::new` only) / ~7,043 tok (raw call graph) | ~1,250 tok | **55.6%** / **82.3%** vs raw |
+| Change impact incl. tests, VOI (w/ inline snippet), abstract interp & minimal tests (`impact apply_patch --depth 2`) | ~2,393 tok (`rg` + 3 windowed reads) | ~1,084 tok | **54.7%** (2.2x) |
+| Hub-symbol impact summary (`impact Id::new --depth 2 --summary`, 558+ callers, prod-first + minimal tests) | ~2,815 tok (`rg -n Id::new` only) / ~7,043 tok (raw call graph) | ~1,245 tok | **55.8%** / **82.3%** vs raw |
 | Budgeted crate overview (`overview --level crates --budget 25`) | ~19,049 tok (`Cargo.toml` + `.rs` tree + crate `lib.rs`) | ~256 tok | **98.7%** (74.4x) |
-| Budgeted symbol overview (`overview --level symbols --budget 25`) | ~19,049 tok (`Cargo.toml` + `.rs` tree + crate `lib.rs`) | ~727 tok | **96.2%** (26.2x) |
+| Budgeted symbol overview (`overview --level symbols --budget 25`) | ~19,049 tok (`Cargo.toml` + `.rs` tree + crate `lib.rs`) | ~723 tok | **96.2%** (26.3x) |
 | Seeded neighborhood overview (`overview --seed apply_patch --depth 2 --budget 25`) | ~2,393 tok (`rg` + 3 windowed reads) | ~787 tok | **67.1%** (3.0x) |
 | Multi-hop call path (`path run_architecture_input_lift Id::new`) | ~2,019 tok (2 `rg` + 3 hop windows) | ~68 tok | **96.6%** (29.7x) |
-| Bounded min-cut (`cut run_architecture_input_lift Id::new`) | ~2,019 tok (2 `rg` + 3 hop windows) | ~159 tok | **92.1%** (12.7x) |
+| Exact `s-t` min-cut (`cut run_architecture_input_lift Id::new`, untruncated) | ~2,019 tok (2 `rg` + 3 hop windows) | ~180 tok | **91.1%** (11.2x) |
 | Reachability verification (`verify --from run_architecture_input_lift --target Id::new`) | ~2,019 tok (2 `rg` + 3 hop windows) | ~92 tok | **95.4%** (21.9x) |
-| **Combined (4 core exploration tasks: outline + brief + impact + path)** | **~13,376 tok** | **~1,985 tok** (`~1,770` w/ `--signatures`) | **85.2%** (6.7x) / **86.8%** (7.6x) |
+| **Combined (4 core exploration tasks: outline + brief + impact + path)** | **~13,376 tok** | **~2,070 tok** (`~1,854` w/ `--signatures`) | **84.5%** (6.5x) / **86.1%** (7.2x) |
 | **End-to-end investigate + edit (2-hop `brief` + 120-line target read in both arms)** | **~5,525 tok** | **~1,579 tok** | **71.4%** (3.5x) |
 
 > Note: Since `v0.5.0`, `impact` bundles abstract interpretation, VOI `next best check`, and weighted set-cover `minimal tests` in one call, which increases per-call output relative to `v0.4.2` (`~379 tok`) while eliminating follow-up manual test/ambiguity queries.
@@ -91,33 +91,34 @@ reading every matching file or the entire repository in full):
 
 ### Indexing, Storage & Sync Latency
 
-| Operation / Metric | Value (`v0.5.3`) | vs `v0.5.2` |
+| Operation / Metric | Value (`v0.6.0`) | vs `v0.5.3` / `v0.5.2` |
 | --- | ---: | ---: |
-| SQLite index size (compact `inc_id`, disk-backed `snippet`, `VACUUM` on rebuild) | **33.95 MB** | **-50.7%** (vs 68.91 MB) |
-| Cold full `index` (parallel parsing + atomic `SpacePatch` on `SqliteSpaceStore`) | **~2.25 s** | **-19.9%** (vs 2.81 s) |
-| Incremental no-op `sync` (SHA-256 fast-path, median of 5 runs) | **~9.76 ms** | ~flat |
+| SQLite index size (`store-sqlite 0.12.0` Schema v3 integer surrogates + disk `snippet`) | **14.28 MB** | **-57.9%** vs 33.95 MB / **-79.3%** vs 68.91 MB |
+| Cold full `index` (parallel parsing + atomic `SpacePatch` on `SqliteSpaceStore`) | **~3.00 s** | +18.7% (vs 2.25 s; integer surrogate interning) |
+| Incremental no-op `sync` (SHA-256 fast-path, median of 5 runs) | **~8.23 ms** | **-15.7%** vs 9.76 ms |
+| MCP `tools/list` schema overhead (17 tools) | **~1,891 tok** | **-12.9%** vs 2,172 tok |
 
 ### Warm MCP Query Latency
 
-Median of 5 runs over a single warm stdio MCP session (`v0.5.3`, including live
-disk reads for verbatim symbol snippets):
+Median of 5 runs over a single warm stdio MCP session (`v0.6.0`, including live
+disk reads for verbatim symbol snippets and VOI inline call-site snippets):
 
-| Tool | Time |
-| --- | ---: |
-| `codegraph_outline` (`store/patch.rs`, `signatures_only: true`) | ~0.09 ms |
-| `codegraph_brief` (`validate_cell_references`, `depth: 2`) | ~3.46 ms (`--signatures`: ~3.35 ms) |
-| `codegraph_search` (`apply_patch`) | ~4.60 ms |
-| `codegraph_path` (`run_architecture_input_lift -> Id::new`) | ~14.05 ms |
-| `codegraph_overview` (`level: crates`, `budget: 25`) | ~20.89 ms |
-| `codegraph_verify` (`ModelChecker`, `run_architecture_input_lift -> Id::new`) | ~21.99 ms |
-| `codegraph_overview` (`level: files`, `budget: 25`) | ~24.29 ms |
-| `codegraph_cut` (`analyze_subgraph_in`, `run_architecture_input_lift -> Id::new`) | ~25.54 ms |
-| `codegraph_audit` (`IncidenceConsistencyEngine`) | ~32.94 ms |
-| `codegraph_impact` (`apply_patch`, `depth: 2`) | ~36.09 ms |
-| `codegraph_overview` (`seed: apply_patch`, `depth: 2`, `budget: 25`) | ~51.75 ms |
-| `codegraph_impact` (`Id::new`, `depth: 2`, `--summary`) | ~183.23 ms |
-| `codegraph_overview` (`level: symbols`, `budget: 25`) | ~246.65 ms |
-| `codegraph_diff_impact` (`git_diff: HEAD~1`, 89 targets, `depth: 3`) | ~317.39 ms |
+| Tool | Time | vs `v0.5.3` |
+| --- | ---: | ---: |
+| `codegraph_outline` (`store/patch.rs`, `signatures_only: true`) | ~0.10 ms | ~flat |
+| `codegraph_brief` (`validate_cell_references`, `depth: 2`) | ~3.65 ms (`--signatures`: ~3.56 ms) | ~flat |
+| `codegraph_search` (`apply_patch`) | ~4.82 ms | ~flat |
+| `codegraph_path` (`run_architecture_input_lift -> Id::new`, integer `cell_pk` BFS) | **~11.22 ms** | **-20.1%** |
+| `codegraph_verify` (`ModelChecker`, `run_architecture_input_lift -> Id::new`) | **~18.67 ms** | **-15.1%** |
+| `codegraph_overview` (`level: crates`, `budget: 25`) | ~20.58 ms | ~flat |
+| `codegraph_overview` (`level: files`, `budget: 25`) | ~24.14 ms | ~flat |
+| `codegraph_cut` (exact `s-t` intersection, untruncated, 2 min-cuts + 5 articulations) | **~30.05 ms** | exact (was truncated) |
+| `codegraph_impact` (`apply_patch`, `depth: 2`, w/ inline VOI snippet) | ~34.81 ms | ~flat |
+| `codegraph_audit` (`IncidenceConsistencyEngine`) | ~38.36 ms | ~flat |
+| `codegraph_overview` (`seed: apply_patch`, `depth: 2`, `budget: 25`) | ~52.18 ms | ~flat |
+| `codegraph_impact` (`Id::new`, `depth: 2`, `--summary`, shared `ReverseCallGraph`) | **~78.16 ms** | **-57.3%** (2.3x faster) |
+| `codegraph_diff_impact` (`git_diff: HEAD~1`, 88 targets, `depth: 3`, ~2,831 tok) | **~81.28 ms** | **-74.4%** (3.9x faster) |
+| `codegraph_overview` (`level: symbols`, `budget: 25`) | **~194.58 ms** | **-21.1%** |
 
 ### Real AI Agent A/B Benchmark (Claude Code)
 
@@ -126,20 +127,20 @@ end-to-end session savings honestly, we ran **Claude Code** (`claude-opus-5-6`,
 `claude -p --output-format stream-json --strict-mcp-config`, read-only tools)
 on [`CAPHTECH/higher-graphen`](https://github.com/CAPHTECH/higher-graphen)
 across 3 multi-file engineering tasks comparing **Baseline** (`Read`/`Grep`/`Glob`/`Bash`,
-no MCP servers) vs **`codegraphen v0.5.3` MCP** (17 tools, `~2,172 tok` schema):
+no MCP servers) vs **`codegraphen v0.6.0` MCP** (17 tools, `~1,891 tok` schema):
 
 | Task | Arm | Turns | Tools | Wall Time | API Cost | Total Tokens | Output Tok | Delta (Tok / Cost) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| T1: `apply_patch` impact + minimal tests | Baseline | 12 | 11 | 51.32 s | $1.1149 | 492,706 | 6,225 | — |
-| T1: `apply_patch` impact + minimal tests | `codegraphen` | 12 | 11 | 52.64 s | **$0.7037** | **296,095** | 5,030 | **-39.9% / -36.9%** |
-| T2: `arch_lift -> Id::new` path + cut | Baseline | 9 | 8 | 38.87 s | $0.6115 | 292,210 | 4,485 | — |
-| T2: `arch_lift -> Id::new` path + cut | `codegraphen` | 13 | 12 | 34.82 s | **$0.5340** | **250,922** | 4,228 | **-14.1% / -12.7%** |
-| T3: Commit `0483988` blast radius + tests | Baseline | 14 | 13 | 59.32 s | $1.0272 | 572,538 | 7,252 | — |
-| T3: Commit `0483988` blast radius + tests | `codegraphen` | 13 | 12 | 58.16 s | **$0.8227** | **408,321** | 6,615 | **-28.7% / -19.9%** |
-| **Total (3 tasks)** | **Baseline** | **35** | **32** | **149.51 s** | **$2.7536** | **1,357,454** | **17,962** | — |
-| **Total (3 tasks)** | **`codegraphen`** | **38** | **35** | **145.62 s** | **$2.0604** | **955,338** | **15,873** | **-29.6% / -25.2%** |
+| T1: `apply_patch` impact + minimal tests | Baseline | 16 | 15 | 152.44 s | $0.9842 | 461,217 | 6,761 | — |
+| T1: `apply_patch` impact + minimal tests | `codegraphen` | 16 | 15 | **55.43 s** | **$0.8012** | **320,845** | 5,093 | **-30.4% / -18.6%** |
+| T2: `arch_lift -> Id::new` exact path + cut | Baseline | 14 | 13 | 48.31 s | $0.8668 | 492,168 | 5,694 | — |
+| T2: `arch_lift -> Id::new` exact path + cut | `codegraphen` | **11** | **10** | **31.56 s** | **$0.4438** | **218,074** | **3,437** | **-55.7% / -48.8%** |
+| T3: Commit `5605421` blast radius + tests | Baseline | 15 | 14 | 57.91 s | $0.9475 | 437,290 | 7,045 | — |
+| T3: Commit `5605421` blast radius + tests | `codegraphen` | 16 | 15 | **56.11 s** | **$0.8371** | 450,748 | 6,410 | +3.1% / **-11.7%** |
+| **Total (3 tasks)** | **Baseline** | **45** | **42** | **258.66 s** | **$2.7985** | **1,390,675** | **19,500** | — |
+| **Total (3 tasks)** | **`codegraphen`** | **43** | **40** | **143.10 s** | **$2.0821** | **989,667** | **14,940** | **-28.8% / -25.6%** |
 
-> Notes: `Total Tokens = input + cache_creation + cache_read + output`. Cache-creation tokens dropped **-26.9%** (`272,594 → 199,355`) and output tokens dropped **-11.6%** (`17,962 → 15,873`), while `codegraphen` won on tokens and cost in **all 3/3 tasks** (up to **-39.9% tokens / -36.9% cost** on multi-hop impact T1). Tool counts include Claude Code's 1-turn `ToolSearch` lookup per session plus its own verification reads (`Bash`/`Read`/`Grep`). Single-run per task — treat exact percentages as directional.
+> Notes: `Total Tokens = input + cache_creation + cache_read + output`. With exact `s-t` `cut` in `v0.6.0`, T2 eliminated **every** file `Read` call (cutting **-55.7% tokens**, **-48.8% API cost**, **-34.7% wall time**, and **-23.1% tool calls**). Across all 3 tasks, cache-creation tokens dropped **-25.6%** (`273,610 → 203,609`), output tokens dropped **-23.4%** (`19,500 → 14,940`), and `codegraphen` won on API cost in **3/3 tasks** (mean **-25.6%**; `v0.5.3` measured **-29.6% tok / -25.2% cost** on commit `0483988`). Single-run per task — treat exact percentages as directional.
 
 ### Minimal Test Selection (`diff-impact`)
 
@@ -192,7 +193,7 @@ cargo binstall codegraphen
 cargo install codegraphen
 
 # From GitHub
-cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.5.3
+cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.6.0
 ```
 
 ## Upgrading

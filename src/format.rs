@@ -340,9 +340,14 @@ pub fn format_impact(report: &ImpactReport) -> String {
         );
         for rec in &report.recommended_observations {
             let rloc = fmt_loc(rec.rel_path.as_deref(), rec.start_line);
+            let snip = rec
+                .site_snippet
+                .as_deref()
+                .map(|s| format!(" | `{s}`"))
+                .unwrap_or_default();
             let _ = write!(
                 out,
-                "\n  {} ({rloc}) [gain={:.3}, net={:.3}] {}",
+                "\n  {} ({rloc}) [gain={:.3}, net={:.3}] {}{snip}",
                 rec.label, rec.expected_information_gain, rec.net_value, rec.reason
             );
         }
@@ -419,13 +424,46 @@ pub fn format_impact(report: &ImpactReport) -> String {
 /// Formats a unified change-set impact report (`diff-impact`).
 #[must_use]
 pub fn format_diff_impact(report: &DiffImpactReport) -> String {
-    let labels: Vec<&str> = report.targets.iter().map(|t| t.label.as_str()).collect();
+    let target_summary = if report.targets.len() > 8 {
+        let mut by_file: BTreeMap<&str, usize> = BTreeMap::new();
+        for t in &report.targets {
+            let key = t
+                .rel_path
+                .as_deref()
+                .and_then(|p| p.rsplit('/').next())
+                .unwrap_or("unknown");
+            *by_file.entry(key).or_insert(0) += 1;
+        }
+        let mut counts: Vec<(&str, usize)> = by_file.into_iter().collect();
+        counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let summary: Vec<String> = counts
+            .iter()
+            .take(8)
+            .map(|(f, n)| format!("{f} ({n})"))
+            .collect();
+        let more = counts.len().saturating_sub(8);
+        if more > 0 {
+            format!(
+                "{} targets across {} files: {}, +{more} more",
+                report.targets.len(),
+                counts.len(),
+                summary.join(", ")
+            )
+        } else {
+            format!(
+                "{} targets across {} files: {}",
+                report.targets.len(),
+                counts.len(),
+                summary.join(", ")
+            )
+        }
+    } else {
+        let labels: Vec<&str> = report.targets.iter().map(|t| t.label.as_str()).collect();
+        format!("{} targets: {}", report.targets.len(), labels.join(", "))
+    };
     let mut out = format!(
-        "diff-impact [{}] ({} targets: {}) | soundness: {}",
-        report.source,
-        report.targets.len(),
-        labels.join(", "),
-        report.soundness_status
+        "diff-impact [{}] ({target_summary}) | soundness: {}",
+        report.source, report.soundness_status
     );
     if !report.loss_regions.is_empty() {
         let _ = write!(out, " ({})", report.loss_regions.join("; "));
@@ -475,15 +513,38 @@ pub fn format_diff_impact(report: &DiffImpactReport) -> String {
         plan.covered_weight,
         plan.total_weight
     );
+    let mut seen_covered: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for t in &plan.selected_tests {
         let tloc = fmt_loc(t.rel_path.as_deref(), t.start_line);
         let changed_tag = if t.co_changed { " [changed]" } else { "" };
+        let mut newly: Vec<&str> = Vec::new();
+        for lbl in &t.covers_labels {
+            if seen_covered.insert(lbl.as_str()) {
+                newly.push(lbl.as_str());
+            }
+        }
+        let covers_str = if !newly.is_empty() {
+            if newly.len() > 5 {
+                let extra = newly.len() - 5;
+                format!("{} (+{extra} more)", newly[..5].join(", "))
+            } else {
+                let already = t.covers_labels.len().saturating_sub(newly.len());
+                if already > 0 {
+                    format!("{} (+{already} shared)", newly.join(", "))
+                } else {
+                    newly.join(", ")
+                }
+            }
+        } else if t.covers_labels.len() > 5 {
+            let extra = t.covers_labels.len() - 5;
+            format!("{} (+{extra} more)", t.covers_labels[..5].join(", "))
+        } else {
+            t.covers_labels.join(", ")
+        };
         let _ = write!(
             out,
-            "\n  {} ({tloc}) d{}{changed_tag} covers=[{}]",
-            t.label,
-            t.min_depth,
-            t.covers_labels.join(", ")
+            "\n  {} ({tloc}) d{}{changed_tag} covers=[{covers_str}]",
+            t.label, t.min_depth
         );
     }
     if !plan.uncovered_targets.is_empty() {
@@ -519,9 +580,14 @@ pub fn format_diff_impact(report: &DiffImpactReport) -> String {
         );
         for rec in &report.recommended_observations {
             let rloc = fmt_loc(rec.rel_path.as_deref(), rec.start_line);
+            let snip = rec
+                .site_snippet
+                .as_deref()
+                .map(|s| format!(" | `{s}`"))
+                .unwrap_or_default();
             let _ = write!(
                 out,
-                "\n  {} ({rloc}) [gain={:.3}, net={:.3}] {}",
+                "\n  {} ({rloc}) [gain={:.3}, net={:.3}] {}{snip}",
                 rec.label, rec.expected_information_gain, rec.net_value, rec.reason
             );
         }

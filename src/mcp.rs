@@ -572,7 +572,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "codegraph_sync",
-            "description": "Incrementally index or synchronize repository changes into the code graph.",
+            "description": "Index/sync repository into the code graph.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -584,7 +584,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "codegraph_search",
-            "description": "Ranked substring search for symbols with optional kind, path, and context filters.",
+            "description": "Ranked symbol search.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -601,7 +601,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "codegraph_context",
-            "description": "Fetch verbatim snippet (or signature only) and grouped relations for one or more symbols.",
+            "description": "Snippet/signature and relations for symbols.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -616,7 +616,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "codegraph_brief",
-            "description": "Combined snippet, immediate relations, and multi-hop reverse callers in one call.",
+            "description": "Snippet, neighbors, and multi-hop callers.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -631,7 +631,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "codegraph_callers",
-            "description": "Expand N-hop reverse callers grouped by file path (tests excluded by default).",
+            "description": "N-hop reverse callers by file.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -646,7 +646,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "codegraph_callees",
-            "description": "Expand N-hop forward callees grouped by file path.",
+            "description": "N-hop forward callees by file.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -661,7 +661,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "codegraph_path",
-            "description": "Find shortest directed path between two symbols using bidirectional BFS.",
+            "description": "Shortest directed path between symbols.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -676,7 +676,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "codegraph_cycles",
-            "description": "Detect simple directed cycles over a relation type using HigherGraphen.",
+            "description": "Detect directed cycles.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -688,7 +688,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "codegraph_outline",
-            "description": "List all symbols defined in a source file ordered by line number.",
+            "description": "List symbols in a file.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -701,7 +701,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "codegraph_stats",
-            "description": "Show counts of indexed files, defined cells, unresolved cells, incidences, and payloads.",
+            "description": "Graph counts.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "repo": repo_prop() }
@@ -709,7 +709,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "codegraph_impact",
-            "description": "Guaranteed impact report combining definite prod/test callers, prod-first dominator/boundary summarization, multi-hop abstract interpretation, VOI next-observation guide, optional minimal test set cover, and HigherGraphen obstructions.",
+            "description": "Callers, dominators, possible-flow, VOI, minimal tests, obstructions.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -725,7 +725,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "codegraph_diff_impact",
-            "description": "Unified change-set impact across explicit targets or git diff combining subgraph bottlenecks, weighted set-cover minimal tests, multi-hop abstract interpretation, VOI observations, architecture invariants, and spec correspondence.",
+            "description": "Change-set impact (targets or git_diff) with minimal tests, VOI, invariants.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -739,7 +739,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "codegraph_cut",
-            "description": "Compute bounded minimum vertex-cut sets and articulation points separating two symbols along calls.",
+            "description": "Exact s-t min vertex-cut and articulation points between two symbols.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -753,7 +753,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "codegraph_overview",
-            "description": "Budgeted hierarchical code-graph overview powered by HigherGraphen projection with native dimension/type filtering and explicit coverage/loss metrics.",
+            "description": "Budgeted hierarchical overview (crates/files/symbols) with loss metrics.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -768,7 +768,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "codegraph_resolve",
-            "description": "Persist, remove, or list accepted call/relation resolutions in hg_accepted_resolutions and immediately upgrade matching possible_calls edges.",
+            "description": "Accept, remove, or list persisted edge resolutions.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -785,7 +785,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "codegraph_verify",
-            "description": "Verify reachability (forbidden) or ordering (always_before) invariants over the call graph via HigherGraphen ModelChecker.",
+            "description": "Verify forbidden or always_before call invariants.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -801,7 +801,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "codegraph_audit",
-            "description": "Audit repository structure via HigherGraphen IncidenceConsistencyEngine (context mismatches, ambiguous calls, skipped files, unindexed extensions).",
+            "description": "Audit graph consistency, ambiguities, and coverage gaps.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

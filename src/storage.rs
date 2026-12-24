@@ -95,12 +95,12 @@ pub struct SyncCommit<'a> {
 }
 
 /// SQL expression computing a cell's primary HigherGraphen context ID.
-const CONTEXT_ID_EXPR: &str = "COALESCE((SELECT cc.context_id FROM hg_cell_contexts cc WHERE cc.cell_id = c.cell_id ORDER BY cc.context_id LIMIT 1), 'context:code')";
-/// SQL expression computing whether a cell is an unresolved placeholder.
+const CONTEXT_ID_EXPR: &str = "COALESCE((SELECT cc.context_id FROM hg_cell_contexts cc WHERE cc.cell_pk = c.cell_pk ORDER BY cc.context_id LIMIT 1), 'context:code')";
+/// SQL expression computing whether a cell is an unresolved placeholder (requires `LEFT JOIN hg_uris u ON u.uri_pk = c.uri_pk`).
 const IS_UNRESOLVED_EXPR: &str =
-    "(COALESCE(c.source_uri, '') = 'codegraphen://unresolved' OR c.cell_type = 'code.unresolved')";
+    "(COALESCE(u.uri, '') = 'codegraphen://unresolved' OR c.cell_type = 'code.unresolved')";
 /// SQL expression computing whether a cell belongs to test code.
-const IS_TEST_EXPR: &str = "COALESCE(p.is_test, CASE WHEN EXISTS (SELECT 1 FROM hg_cell_contexts cc WHERE cc.cell_id = c.cell_id AND cc.context_id = 'context:test') THEN 1 ELSE 0 END)";
+const IS_TEST_EXPR: &str = "COALESCE(p.is_test, CASE WHEN EXISTS (SELECT 1 FROM hg_cell_contexts cc WHERE cc.cell_pk = c.cell_pk AND cc.context_id = 'context:test') THEN 1 ELSE 0 END)";
 
 /// Local SQLite database backing `codegraphen`, wrapping HigherGraphen's [`SqliteSpaceStore`].
 pub struct CodeGraphDb {
@@ -248,19 +248,52 @@ impl CodeGraphDb {
         Ok(result)
     }
 
+    /// Returns the internal integer `space_pk` for `space:codegraphen`, if initialized.
+    fn code_space_pk(&self) -> Result<Option<i64>> {
+        self.space_pk_by_str("space:codegraphen")
+    }
+
+    fn space_pk_by_str(&self, space_id: &str) -> Result<Option<i64>> {
+        Ok(self
+            .store
+            .connection()
+            .query_row(
+                "SELECT space_pk FROM hg_spaces WHERE space_id = ?1",
+                params![space_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    fn cell_pk_by_str(&self, cell_id: &str) -> Result<Option<i64>> {
+        Ok(self
+            .store
+            .connection()
+            .query_row(
+                "SELECT cell_pk FROM hg_cells WHERE cell_id = ?1",
+                params![cell_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     /// Loads lightweight symbol metadata rows for `SymbolIndex` without deserializing full graph state.
     pub fn load_symbol_index_rows(&self, space_id: &Id) -> Result<Vec<SymbolIndexRow>> {
+        let Some(sp_pk) = self.space_pk_by_str(space_id.as_str())? else {
+            return Ok(Vec::new());
+        };
         let sql = format!(
-            "SELECT c.cell_id, c.cell_type, COALESCE(c.label, c.cell_id), COALESCE(c.source_uri, ''), {IS_TEST_EXPR}
+            "SELECT c.cell_id, c.cell_type, COALESCE(c.label, c.cell_id), COALESCE(u.uri, ''), {IS_TEST_EXPR}
              FROM hg_cells c
+             LEFT JOIN hg_uris u ON u.uri_pk = c.uri_pk
              LEFT JOIN symbol_payloads p ON p.cell_id = c.cell_id
-             WHERE c.space_id = ?1
+             WHERE c.space_pk = ?1
                AND c.cell_type NOT IN ('code.file', 'code.unresolved')
-               AND COALESCE(c.source_uri, '') != 'codegraphen://unresolved'
+               AND COALESCE(u.uri, '') != 'codegraphen://unresolved'
              ORDER BY c.cell_id"
         );
         let mut stmt = self.store.connection().prepare(&sql)?;
-        let rows = stmt.query_map(params![space_id.as_str()], |row| {
+        let rows = stmt.query_map(params![sp_pk], |row| {
             Ok(SymbolIndexRow {
                 cell_id: row.get(0)?,
                 cell_type: row.get(1)?,
@@ -282,15 +315,22 @@ impl CodeGraphDb {
         space_id: &Id,
         unresolved_uri: &str,
     ) -> Result<Vec<Incidence>> {
+        let Some(sp_pk) = self.space_pk_by_str(space_id.as_str())? else {
+            return Ok(Vec::new());
+        };
         let mut stmt = self.store.connection().prepare(
-            "SELECT i.inc_id, i.space_id, i.from_cell_id, i.to_cell_id, i.relation_type, i.orientation, i.weight,
-                    i.source_kind, i.source_uri, i.source_local_id, i.confidence, i.provenance_json
+            "SELECT i.inc_id, s.space_id, cf.cell_id, ct.cell_id, i.relation_type, i.orientation, i.weight,
+                    i.source_kind, ui.uri, i.source_local_id, i.confidence, i.provenance_json
              FROM hg_incidences i
-             JOIN hg_cells c ON c.cell_id = i.to_cell_id
-             WHERE i.space_id = ?1 AND c.source_uri = ?2
+             JOIN hg_spaces s ON s.space_pk = i.space_pk
+             JOIN hg_cells cf ON cf.cell_pk = i.from_pk
+             JOIN hg_cells ct ON ct.cell_pk = i.to_pk
+             JOIN hg_uris ut ON ut.uri_pk = ct.uri_pk
+             LEFT JOIN hg_uris ui ON ui.uri_pk = i.uri_pk
+             WHERE i.space_pk = ?1 AND ut.uri = ?2
              ORDER BY i.inc_id",
         )?;
-        let rows = stmt.query_map(params![space_id.as_str(), unresolved_uri], |row| {
+        let rows = stmt.query_map(params![sp_pk, unresolved_uri], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -362,7 +402,7 @@ impl CodeGraphDb {
         Ok(out)
     }
 
-    /// Finds a shortest directed path using indexed bidirectional BFS over `hg_incidences`.
+    /// Finds a shortest directed path using integer-keyed bidirectional BFS over `hg_incidences`.
     ///
     /// Returns `Some((cell_ids, incidence_ids))` when reachable within `max_depth`.
     pub fn find_shortest_path(
@@ -378,25 +418,33 @@ impl CodeGraphDb {
         if max_depth == 0 {
             return Ok(None);
         }
+        let Some(sp_pk) = self.code_space_pk()? else {
+            return Ok(None);
+        };
+        let (Some(from_pk), Some(to_pk)) =
+            (self.cell_pk_by_str(from_id)?, self.cell_pk_by_str(to_id)?)
+        else {
+            return Ok(None);
+        };
 
         let mut fwd_stmt = self.store.connection().prepare(
-            "SELECT to_cell_id, inc_id FROM hg_incidences
-             WHERE space_id = 'space:codegraphen' AND from_cell_id = ?1 AND relation_type = ?2
-             ORDER BY to_cell_id, inc_id",
+            "SELECT to_pk, inc_id FROM hg_incidences
+             WHERE space_pk = ?1 AND from_pk = ?2 AND relation_type = ?3
+             ORDER BY to_pk, inc_id",
         )?;
         let mut bwd_stmt = self.store.connection().prepare(
-            "SELECT from_cell_id, inc_id FROM hg_incidences
-             WHERE space_id = 'space:codegraphen' AND to_cell_id = ?1 AND relation_type = ?2
-             ORDER BY from_cell_id, inc_id",
+            "SELECT from_pk, inc_id FROM hg_incidences
+             WHERE space_pk = ?1 AND to_pk = ?2 AND relation_type = ?3
+             ORDER BY from_pk, inc_id",
         )?;
 
-        let mut fwd_parent: BTreeMap<String, Option<(String, String)>> = BTreeMap::new();
-        let mut bwd_parent: BTreeMap<String, Option<(String, String)>> = BTreeMap::new();
-        fwd_parent.insert(from_id.to_owned(), None);
-        bwd_parent.insert(to_id.to_owned(), None);
+        let mut fwd_parent: BTreeMap<i64, Option<(i64, String)>> = BTreeMap::new();
+        let mut bwd_parent: BTreeMap<i64, Option<(i64, String)>> = BTreeMap::new();
+        fwd_parent.insert(from_pk, None);
+        bwd_parent.insert(to_pk, None);
 
-        let mut fwd_frontier = vec![from_id.to_owned()];
-        let mut bwd_frontier = vec![to_id.to_owned()];
+        let mut fwd_frontier = vec![from_pk];
+        let mut bwd_frontier = vec![to_pk];
         let mut fwd_depth = 0usize;
         let mut bwd_depth = 0usize;
 
@@ -407,8 +455,9 @@ impl CodeGraphDb {
             let expand_fwd = fwd_frontier.len() <= bwd_frontier.len();
             let (next_frontier, maybe_bridge) = if expand_fwd {
                 fwd_depth += 1;
-                expand_bfs_layer(
+                expand_bfs_layer_pk(
                     &mut fwd_stmt,
+                    sp_pk,
                     relation_type,
                     &fwd_frontier,
                     &mut fwd_parent,
@@ -416,8 +465,9 @@ impl CodeGraphDb {
                 )?
             } else {
                 bwd_depth += 1;
-                expand_bfs_layer(
+                expand_bfs_layer_pk(
                     &mut bwd_stmt,
+                    sp_pk,
                     relation_type,
                     &bwd_frontier,
                     &mut bwd_parent,
@@ -425,7 +475,17 @@ impl CodeGraphDb {
                 )?
             };
             if let Some(bridge) = maybe_bridge {
-                return Ok(Some(stitch_path(&bridge, &fwd_parent, &bwd_parent)));
+                let (pks, incs) = stitch_path_pk(bridge, &fwd_parent, &bwd_parent);
+                let mut cell_stmt = self
+                    .store
+                    .connection()
+                    .prepare_cached("SELECT cell_id FROM hg_cells WHERE cell_pk = ?1")?;
+                let mut cells = Vec::with_capacity(pks.len());
+                for pk in pks {
+                    let cid: String = cell_stmt.query_row(params![pk], |r| r.get(0))?;
+                    cells.push(cid);
+                }
+                return Ok(Some((cells, incs)));
             }
             if expand_fwd {
                 fwd_frontier = next_frontier;
@@ -438,10 +498,12 @@ impl CodeGraphDb {
 
     /// Returns the set of cell identifiers currently participating in `context:test`.
     pub fn load_test_cell_ids(&self) -> Result<BTreeSet<String>> {
-        let mut stmt = self
-            .store
-            .connection()
-            .prepare("SELECT cell_id FROM hg_cell_contexts WHERE context_id = 'context:test'")?;
+        let mut stmt = self.store.connection().prepare(
+            "SELECT c.cell_id
+             FROM hg_cell_contexts cc
+             JOIN hg_cells c ON c.cell_pk = cc.cell_pk
+             WHERE cc.context_id = 'context:test'",
+        )?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut ids = BTreeSet::new();
         for row in rows {
@@ -512,6 +574,7 @@ impl CodeGraphDb {
         let sql = format!(
             "SELECT c.cell_id, c.cell_type, COALESCE(c.label, c.cell_id), {IS_UNRESOLVED_EXPR}, {IS_TEST_EXPR}
              FROM hg_cells c
+             LEFT JOIN hg_uris u ON u.uri_pk = c.uri_pk
              LEFT JOIN symbol_payloads p ON p.cell_id = c.cell_id
              WHERE c.cell_id = ?1"
         );
@@ -686,16 +749,19 @@ impl CodeGraphDb {
             return Ok(Vec::new());
         }
         if let Some(ctx) = trimmed.strip_prefix("context:") {
+            let Some(sp_pk) = self.code_space_pk()? else {
+                return Ok(Vec::new());
+            };
             let full_ctx = format!("context:{ctx}");
             let mut stmt = self.store.connection().prepare(
                 "SELECT DISTINCT c.cell_id FROM hg_cells c
-                 JOIN hg_cell_contexts cc ON cc.cell_id = c.cell_id
-                 WHERE c.space_id = 'space:codegraphen'
-                   AND cc.context_id = ?1
+                 JOIN hg_cell_contexts cc ON cc.cell_pk = c.cell_pk
+                 WHERE c.space_pk = ?1
+                   AND cc.context_id = ?2
                    AND c.cell_type IN ('code.function', 'code.method')
                  ORDER BY c.cell_id",
             )?;
-            let rows = stmt.query_map(params![full_ctx], |r| r.get::<_, String>(0))?;
+            let rows = stmt.query_map(params![sp_pk, full_ctx], |r| r.get::<_, String>(0))?;
             return rows
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(Into::into);
@@ -721,20 +787,25 @@ impl CodeGraphDb {
             }
         }
         if let Some(crate_name) = trimmed.strip_prefix("crate:") {
+            let Some(sp_pk) = self.code_space_pk()? else {
+                return Ok(Vec::new());
+            };
             let crate_id = format!("crate:{crate_name}");
             let mut stmt = self.store.connection().prepare(
                 "SELECT DISTINCT p.cell_id
                  FROM hg_incidences i_cf
-                 JOIN hg_incidences i_fs ON i_fs.from_cell_id = i_cf.to_cell_id
-                 JOIN symbol_payloads p ON p.cell_id = i_fs.to_cell_id
-                 WHERE i_cf.space_id = 'space:codegraphen'
-                   AND i_cf.from_cell_id = ?1
+                 JOIN hg_cells c_crate ON c_crate.cell_pk = i_cf.from_pk
+                 JOIN hg_incidences i_fs ON i_fs.from_pk = i_cf.to_pk
+                 JOIN hg_cells c_sym ON c_sym.cell_pk = i_fs.to_pk
+                 JOIN symbol_payloads p ON p.cell_id = c_sym.cell_id
+                 WHERE i_cf.space_pk = ?1
+                   AND c_crate.cell_id = ?2
                    AND i_cf.relation_type = 'contains'
                    AND i_fs.relation_type = 'contains'
                    AND p.kind IN ('function', 'method')
                  ORDER BY p.cell_id",
             )?;
-            let rows = stmt.query_map(params![crate_id], |r| r.get::<_, String>(0))?;
+            let rows = stmt.query_map(params![sp_pk, crate_id], |r| r.get::<_, String>(0))?;
             return rows
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(Into::into);
@@ -763,23 +834,30 @@ impl CodeGraphDb {
         if relation_types.is_empty() {
             return Ok(Vec::new());
         }
+        let Some(sp_pk) = self.code_space_pk()? else {
+            return Ok(Vec::new());
+        };
         let placeholders = relation_types
             .iter()
             .enumerate()
-            .map(|(i, _)| format!("?{}", i + 1))
+            .map(|(i, _)| format!("?{}", i + 2))
             .collect::<Vec<_>>()
             .join(", ");
         let sql = format!(
-            "SELECT from_cell_id, to_cell_id, relation_type, COALESCE(confidence, 1.0)
-             FROM hg_incidences
-             WHERE space_id = 'space:codegraphen' AND relation_type IN ({placeholders})
-             ORDER BY from_cell_id, to_cell_id, relation_type"
+            "SELECT cf.cell_id, ct.cell_id, i.relation_type, COALESCE(i.confidence, 1.0)
+             FROM hg_incidences i
+             JOIN hg_cells cf ON cf.cell_pk = i.from_pk
+             JOIN hg_cells ct ON ct.cell_pk = i.to_pk
+             WHERE i.space_pk = ?1 AND i.relation_type IN ({placeholders})
+             ORDER BY cf.cell_id, ct.cell_id, i.relation_type"
         );
         let mut stmt = self.store.connection().prepare(&sql)?;
-        let params_vec: Vec<&dyn rusqlite::ToSql> = relation_types
-            .iter()
-            .map(|s| s as &dyn rusqlite::ToSql)
-            .collect();
+        let mut params_vec: Vec<&dyn rusqlite::ToSql> =
+            Vec::with_capacity(1 + relation_types.len());
+        params_vec.push(&sp_pk);
+        for s in relation_types {
+            params_vec.push(s);
+        }
         let rows = stmt.query_map(params_vec.as_slice(), |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })?;
@@ -806,14 +884,19 @@ impl CodeGraphDb {
 
     /// Returns `(defined_cells, unresolved_cells)` counts from `hg_cells`.
     pub fn count_cells(&self) -> Result<(usize, usize)> {
+        let Some(sp_pk) = self.code_space_pk()? else {
+            return Ok((0, 0));
+        };
         let unresolved: i64 = self.store.connection().query_row(
-            "SELECT COUNT(*) FROM hg_cells c WHERE c.space_id = 'space:codegraphen' AND (COALESCE(c.source_uri, '') = 'codegraphen://unresolved' OR c.cell_type = 'code.unresolved')",
-            [],
+            "SELECT COUNT(*) FROM hg_cells c LEFT JOIN hg_uris u ON u.uri_pk = c.uri_pk
+             WHERE c.space_pk = ?1 AND (COALESCE(u.uri, '') = 'codegraphen://unresolved' OR c.cell_type = 'code.unresolved')",
+            params![sp_pk],
             |row| row.get(0),
         )?;
         let defined: i64 = self.store.connection().query_row(
-            "SELECT COUNT(*) FROM hg_cells c WHERE c.space_id = 'space:codegraphen' AND c.cell_type != 'code.crate' AND NOT (COALESCE(c.source_uri, '') = 'codegraphen://unresolved' OR c.cell_type = 'code.unresolved')",
-            [],
+            "SELECT COUNT(*) FROM hg_cells c LEFT JOIN hg_uris u ON u.uri_pk = c.uri_pk
+             WHERE c.space_pk = ?1 AND c.cell_type != 'code.crate' AND NOT (COALESCE(u.uri, '') = 'codegraphen://unresolved' OR c.cell_type = 'code.unresolved')",
+            params![sp_pk],
             |row| row.get(0),
         )?;
         Ok((defined.max(0) as usize, unresolved.max(0) as usize))
@@ -877,14 +960,18 @@ impl CodeGraphDb {
                 format!("context:{trimmed}")
             }
         });
+        let Some(sp_pk) = self.code_space_pk()? else {
+            return Ok(Vec::new());
+        };
         let sql = format!(
             "SELECT c.cell_id, c.cell_type, COALESCE(c.label, c.cell_id), {IS_UNRESOLVED_EXPR}, {IS_TEST_EXPR}, {CONTEXT_ID_EXPR},
                     p.kind, p.rel_path, p.start_line, p.end_line, p.name
              FROM hg_cells c
+             LEFT JOIN hg_uris u ON u.uri_pk = c.uri_pk
              LEFT JOIN symbol_payloads p ON p.cell_id = c.cell_id
-             WHERE c.space_id = 'space:codegraphen'
+             WHERE c.space_pk = ?5
                AND (?1 = 1 OR NOT {IS_UNRESOLVED_EXPR})
-               AND (?3 IS NULL OR EXISTS (SELECT 1 FROM hg_cell_contexts cc WHERE cc.cell_id = c.cell_id AND cc.context_id = ?3))
+               AND (?3 IS NULL OR EXISTS (SELECT 1 FROM hg_cell_contexts cc WHERE cc.cell_pk = c.cell_pk AND cc.context_id = ?3))
                AND (c.cell_type NOT IN ('code.crate') OR LOWER(?2) LIKE 'crate:%' OR LOWER(COALESCE(?4, '')) = 'crate')
                AND (LOWER(c.cell_id) LIKE ?2 OR LOWER(COALESCE(c.label, c.cell_id)) LIKE ?2 OR LOWER(COALESCE(p.kind, c.cell_type)) LIKE ?2)"
         );
@@ -894,7 +981,8 @@ impl CodeGraphDb {
                 i64::from(include_unresolved),
                 like_arg,
                 ctx_normalized,
-                kind_filter
+                kind_filter,
+                sp_pk
             ],
             |row| {
                 Ok((
@@ -986,11 +1074,17 @@ impl CodeGraphDb {
             return Ok(info.id);
         }
 
+        let Some(sp_pk) = self.code_space_pk()? else {
+            return Err(CodeGraphenError::InvalidInput(format!(
+                "cell not found: {trimmed}"
+            )));
+        };
         let sql = format!(
             "SELECT c.cell_id, COALESCE(c.label, c.cell_id), {IS_TEST_EXPR}, p.name, p.rel_path, p.start_line
              FROM hg_cells c
+             LEFT JOIN hg_uris u ON u.uri_pk = c.uri_pk
              LEFT JOIN symbol_payloads p ON p.cell_id = c.cell_id
-             WHERE c.space_id = 'space:codegraphen'
+             WHERE c.space_pk = ?3
                AND NOT {IS_UNRESOLVED_EXPR}
                AND c.cell_type NOT IN ('code.file', 'code.crate', 'spec.file')
                AND (COALESCE(c.label, c.cell_id) = ?1 OR p.name = ?1 OR COALESCE(c.label, c.cell_id) LIKE ?2)
@@ -998,7 +1092,7 @@ impl CodeGraphDb {
         );
         let mut stmt = self.store.connection().prepare(&sql)?;
         let suffix_pattern = format!("%::{trimmed}");
-        let rows = stmt.query_map(params![trimmed, suffix_pattern], |row| {
+        let rows = stmt.query_map(params![trimmed, suffix_pattern, sp_pk], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -1067,27 +1161,35 @@ impl CodeGraphDb {
         include_tests: bool,
         skip_file_contains: bool,
     ) -> Result<(Vec<RelationEdge>, usize, usize)> {
+        let Some(sp_pk) = self.code_space_pk()? else {
+            return Ok((Vec::new(), 0, 0));
+        };
+        let Some(c_pk) = self.cell_pk_by_str(cell_id)? else {
+            return Ok((Vec::new(), 0, 0));
+        };
         let sql = if incoming {
             format!(
                 "SELECT i.inc_id, i.relation_type, c.cell_id, COALESCE(c.label, c.cell_id), c.cell_type, {IS_UNRESOLVED_EXPR}, {IS_TEST_EXPR}, p.rel_path, p.start_line
                  FROM hg_incidences i
-                 JOIN hg_cells c ON c.cell_id = i.from_cell_id
+                 JOIN hg_cells c ON c.cell_pk = i.from_pk
+                 LEFT JOIN hg_uris u ON u.uri_pk = c.uri_pk
                  LEFT JOIN symbol_payloads p ON p.cell_id = c.cell_id
-                 WHERE i.space_id = 'space:codegraphen' AND i.to_cell_id = ?1 AND (?2 IS NULL OR i.relation_type = ?2)
+                 WHERE i.space_pk = ?3 AND i.to_pk = ?1 AND (?2 IS NULL OR i.relation_type = ?2)
                  ORDER BY i.relation_type, COALESCE(c.label, c.cell_id), c.cell_id"
             )
         } else {
             format!(
                 "SELECT i.inc_id, i.relation_type, c.cell_id, COALESCE(c.label, c.cell_id), c.cell_type, {IS_UNRESOLVED_EXPR}, {IS_TEST_EXPR}, p.rel_path, p.start_line
                  FROM hg_incidences i
-                 JOIN hg_cells c ON c.cell_id = i.to_cell_id
+                 JOIN hg_cells c ON c.cell_pk = i.to_pk
+                 LEFT JOIN hg_uris u ON u.uri_pk = c.uri_pk
                  LEFT JOIN symbol_payloads p ON p.cell_id = c.cell_id
-                 WHERE i.space_id = 'space:codegraphen' AND i.from_cell_id = ?1 AND (?2 IS NULL OR i.relation_type = ?2)
+                 WHERE i.space_pk = ?3 AND i.from_pk = ?1 AND (?2 IS NULL OR i.relation_type = ?2)
                  ORDER BY i.relation_type, COALESCE(c.label, c.cell_id), c.cell_id"
             )
         };
         let mut stmt = self.store.connection().prepare(&sql)?;
-        let rows = stmt.query_map(params![cell_id, relation_filter], |row| {
+        let rows = stmt.query_map(params![c_pk, relation_filter, sp_pk], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -1141,13 +1243,20 @@ impl CodeGraphDb {
         include_unresolved: bool,
         include_tests: bool,
     ) -> Result<Vec<HopNode>> {
+        let Some(sp_pk) = self.code_space_pk()? else {
+            return Ok(Vec::new());
+        };
+        let Some(c_pk) = self.cell_pk_by_str(cell_id)? else {
+            return Ok(Vec::new());
+        };
         let sql = if incoming {
             format!(
                 "SELECT c.cell_id, COALESCE(p.kind, 'unresolved'), COALESCE(c.label, c.cell_id), p.rel_path, p.start_line, p.end_line, {IS_UNRESOLVED_EXPR}, {IS_TEST_EXPR}
                  FROM hg_incidences i
-                 JOIN hg_cells c ON c.cell_id = i.from_cell_id
+                 JOIN hg_cells c ON c.cell_pk = i.from_pk
+                 LEFT JOIN hg_uris u ON u.uri_pk = c.uri_pk
                  LEFT JOIN symbol_payloads p ON p.cell_id = c.cell_id
-                 WHERE i.space_id = 'space:codegraphen' AND i.to_cell_id = ?1 AND i.relation_type = ?2
+                 WHERE i.space_pk = ?5 AND i.to_pk = ?1 AND i.relation_type = ?2
                    AND (?3 = 1 OR NOT {IS_UNRESOLVED_EXPR})
                    AND (?4 = 1 OR {IS_TEST_EXPR} = 0)
                  ORDER BY COALESCE(c.label, c.cell_id), c.cell_id"
@@ -1156,9 +1265,10 @@ impl CodeGraphDb {
             format!(
                 "SELECT c.cell_id, COALESCE(p.kind, 'unresolved'), COALESCE(c.label, c.cell_id), p.rel_path, p.start_line, p.end_line, {IS_UNRESOLVED_EXPR}, {IS_TEST_EXPR}
                  FROM hg_incidences i
-                 JOIN hg_cells c ON c.cell_id = i.to_cell_id
+                 JOIN hg_cells c ON c.cell_pk = i.to_pk
+                 LEFT JOIN hg_uris u ON u.uri_pk = c.uri_pk
                  LEFT JOIN symbol_payloads p ON p.cell_id = c.cell_id
-                 WHERE i.space_id = 'space:codegraphen' AND i.from_cell_id = ?1 AND i.relation_type = ?2
+                 WHERE i.space_pk = ?5 AND i.from_pk = ?1 AND i.relation_type = ?2
                    AND (?3 = 1 OR NOT {IS_UNRESOLVED_EXPR})
                    AND (?4 = 1 OR {IS_TEST_EXPR} = 0)
                  ORDER BY COALESCE(c.label, c.cell_id), c.cell_id"
@@ -1167,10 +1277,11 @@ impl CodeGraphDb {
         let mut stmt = self.store.connection().prepare(&sql)?;
         let rows = stmt.query_map(
             params![
-                cell_id,
+                c_pk,
                 relation_type,
                 i64::from(include_unresolved),
-                i64::from(include_tests)
+                i64::from(include_tests),
+                sp_pk
             ],
             |row| {
                 Ok(HopNode {
@@ -1299,6 +1410,7 @@ impl CodeGraphDb {
                     p.end_line,
                     {IS_UNRESOLVED_EXPR}
              FROM hg_cells c
+             LEFT JOIN hg_uris u ON u.uri_pk = c.uri_pk
              LEFT JOIN symbol_payloads p ON p.cell_id = c.cell_id
              WHERE c.cell_id = ?1"
         );
@@ -1489,7 +1601,9 @@ impl CodeGraphDb {
                 let exists: Option<i64> = tx
                     .connection()
                     .query_row(
-                        "SELECT 1 FROM hg_incidences WHERE space_id = ?1 AND inc_id = ?2",
+                        "SELECT 1 FROM hg_incidences i
+                         JOIN hg_spaces s ON s.space_pk = i.space_pk
+                         WHERE s.space_id = ?1 AND i.inc_id = ?2",
                         params![space_id.as_str(), inc_id.as_str()],
                         |r| r.get(0),
                     )
@@ -1581,17 +1695,25 @@ impl CodeGraphDb {
 
     /// Counts direct incoming test callers for `cell_id`.
     pub fn count_direct_test_callers(&self, cell_id: &str, relation_type: &str) -> Result<usize> {
+        let Some(sp_pk) = self.code_space_pk()? else {
+            return Ok(0);
+        };
+        let Some(c_pk) = self.cell_pk_by_str(cell_id)? else {
+            return Ok(0);
+        };
         let sql = format!(
             "SELECT COUNT(*)
              FROM hg_incidences i
-             JOIN hg_cells c ON c.cell_id = i.from_cell_id
+             JOIN hg_cells c ON c.cell_pk = i.from_pk
+             LEFT JOIN hg_uris u ON u.uri_pk = c.uri_pk
              LEFT JOIN symbol_payloads p ON p.cell_id = c.cell_id
-             WHERE i.space_id = 'space:codegraphen' AND i.to_cell_id = ?1 AND i.relation_type = ?2 AND {IS_TEST_EXPR} != 0 AND NOT {IS_UNRESOLVED_EXPR}"
+             WHERE i.space_pk = ?3 AND i.to_pk = ?1 AND i.relation_type = ?2 AND {IS_TEST_EXPR} != 0 AND NOT {IS_UNRESOLVED_EXPR}"
         );
-        let count: i64 =
-            self.store
-                .connection()
-                .query_row(&sql, params![cell_id, relation_type], |row| row.get(0))?;
+        let count: i64 = self.store.connection().query_row(
+            &sql,
+            params![c_pk, relation_type, sp_pk],
+            |row| row.get(0),
+        )?;
         Ok(count.max(0) as usize)
     }
 
@@ -1666,25 +1788,33 @@ impl CodeGraphDb {
         if relation_types.is_empty() {
             return Ok(Vec::new());
         }
+        let Some(sp_pk) = self.code_space_pk()? else {
+            return Ok(Vec::new());
+        };
+        let Some(c_pk) = self.cell_pk_by_str(cell_id)? else {
+            return Ok(Vec::new());
+        };
         let placeholders = relation_types
             .iter()
             .enumerate()
-            .map(|(i, _)| format!("?{}", i + 2))
+            .map(|(i, _)| format!("?{}", i + 3))
             .collect::<Vec<_>>()
             .join(", ");
         let sql = format!(
             "SELECT c.cell_id, COALESCE(p.kind, c.cell_type), COALESCE(c.label, c.cell_id), i.relation_type,
                     p.rel_path, p.start_line, COALESCE(i.confidence, 1.0), {IS_TEST_EXPR}, {CONTEXT_ID_EXPR}
              FROM hg_incidences i
-             JOIN hg_cells c ON c.cell_id = i.from_cell_id
+             JOIN hg_cells c ON c.cell_pk = i.from_pk
+             LEFT JOIN hg_uris u ON u.uri_pk = c.uri_pk
              LEFT JOIN symbol_payloads p ON p.cell_id = c.cell_id
-             WHERE i.space_id = 'space:codegraphen' AND i.to_cell_id = ?1 AND i.relation_type IN ({placeholders})
+             WHERE i.space_pk = ?1 AND i.to_pk = ?2 AND i.relation_type IN ({placeholders})
                AND NOT {IS_UNRESOLVED_EXPR}
              ORDER BY i.relation_type, COALESCE(c.label, c.cell_id), c.cell_id"
         );
         let mut stmt = self.store.connection().prepare(&sql)?;
-        let mut args: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(relation_types.len() + 1);
-        args.push(&cell_id);
+        let mut args: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(relation_types.len() + 2);
+        args.push(&sp_pk);
+        args.push(&c_pk);
         for rt in relation_types {
             args.push(rt);
         }
@@ -1731,40 +1861,54 @@ impl CodeGraphDb {
                 .is_some_and(|ch| ch.is_ascii_uppercase())
                 .then_some(bare)
         });
+        let Some(sp_pk) = self.space_pk_by_str(space_id.as_str())? else {
+            return Ok(Vec::new());
+        };
+        let Some(target_pk) = self.cell_pk_by_str(target_id)? else {
+            return Ok(Vec::new());
+        };
         let suffix_like = format!("%::{short}");
         let sql = format!(
-            "SELECT DISTINCT c.cell_id, COALESCE(c.label, c.cell_id), COALESCE(u.label, u.cell_id),
+            "SELECT DISTINCT c.cell_id, COALESCE(c.label, c.cell_id), COALESCE(u_stub.label, u_stub.cell_id),
                     p.rel_path, p.start_line, {IS_TEST_EXPR}, COALESCE(p.language, '')
              FROM hg_incidences i
-             JOIN hg_cells u ON u.cell_id = i.to_cell_id
-             JOIN hg_cells c ON c.cell_id = i.from_cell_id
+             JOIN hg_cells u_stub ON u_stub.cell_pk = i.to_pk
+             JOIN hg_cells c ON c.cell_pk = i.from_pk
+             LEFT JOIN hg_uris u ON u.uri_pk = c.uri_pk
              LEFT JOIN symbol_payloads p ON p.cell_id = c.cell_id
-             WHERE i.space_id = ?1
+             WHERE i.space_pk = ?1
                AND i.relation_type = 'calls'
-               AND u.cell_type = 'code.unresolved'
-               AND (u.label = ?2 OR u.label LIKE ?3)
-               AND c.cell_id != ?4
+               AND u_stub.cell_type = 'code.unresolved'
+               AND (u_stub.label = ?2 OR u_stub.label LIKE ?3)
+               AND c.cell_pk != ?4
                AND NOT {IS_UNRESOLVED_EXPR}
                AND NOT EXISTS (
                    SELECT 1 FROM hg_incidences d
-                   WHERE d.space_id = ?1
-                     AND d.from_cell_id = c.cell_id
-                     AND d.to_cell_id = ?4
+                   WHERE d.space_pk = ?1
+                     AND d.from_pk = c.cell_pk
+                     AND d.to_pk = ?4
                      AND d.relation_type = 'calls'
                )
                AND NOT EXISTS (
                    SELECT 1 FROM hg_accepted_resolutions ar
-                   WHERE ar.space_id = ?1
+                   WHERE ar.space_id = ?5
                      AND ar.from_cell_id = c.cell_id
-                     AND ar.target_cell_id = ?4
+                     AND ar.target_cell_id = ?6
                      AND ar.relation_type = 'calls'
                )
-             ORDER BY {IS_TEST_EXPR} ASC, COALESCE(p.rel_path, c.source_uri), COALESCE(c.label, c.cell_id), c.cell_id
+             ORDER BY {IS_TEST_EXPR} ASC, COALESCE(p.rel_path, u.uri), COALESCE(c.label, c.cell_id), c.cell_id
              LIMIT 25"
         );
         let mut stmt = self.store.connection().prepare(&sql)?;
         let rows = stmt.query_map(
-            params![space_id.as_str(), short, suffix_like, target_id],
+            params![
+                sp_pk,
+                short,
+                suffix_like,
+                target_pk,
+                space_id.as_str(),
+                target_id
+            ],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -1811,12 +1955,20 @@ impl CodeGraphDb {
         cell_id: &str,
         relation_type: &str,
     ) -> Result<Vec<String>> {
+        let Some(sp_pk) = self.code_space_pk()? else {
+            return Ok(Vec::new());
+        };
+        let Some(c_pk) = self.cell_pk_by_str(cell_id)? else {
+            return Ok(Vec::new());
+        };
         let mut stmt = self.store.connection().prepare(
-            "SELECT to_cell_id FROM hg_incidences
-             WHERE space_id = 'space:codegraphen' AND from_cell_id = ?1 AND relation_type = ?2
-             ORDER BY to_cell_id",
+            "SELECT ct.cell_id
+             FROM hg_incidences i
+             JOIN hg_cells ct ON ct.cell_pk = i.to_pk
+             WHERE i.space_pk = ?1 AND i.from_pk = ?2 AND i.relation_type = ?3
+             ORDER BY ct.cell_id",
         )?;
-        let rows = stmt.query_map(params![cell_id, relation_type], |row| row.get(0))?;
+        let rows = stmt.query_map(params![sp_pk, c_pk, relation_type], |row| row.get(0))?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
@@ -1832,17 +1984,21 @@ impl CodeGraphDb {
         Vec<(String, String, String, bool, bool)>,
         Vec<(String, String, String, String, f64)>,
     )> {
+        let Some(sp_pk) = self.code_space_pk()? else {
+            return Ok((Vec::new(), Vec::new()));
+        };
         let cell_sql = format!(
             "SELECT c.cell_id, c.cell_type, {CONTEXT_ID_EXPR}, {IS_UNRESOLVED_EXPR}, {IS_TEST_EXPR}
              FROM hg_cells c
+             LEFT JOIN hg_uris u ON u.uri_pk = c.uri_pk
              LEFT JOIN symbol_payloads p ON p.cell_id = c.cell_id
-             WHERE c.space_id = 'space:codegraphen'
+             WHERE c.space_pk = ?1
                AND NOT {IS_UNRESOLVED_EXPR}
                AND c.cell_type NOT IN ('code.file', 'code.crate', 'spec.file')
              ORDER BY c.cell_id"
         );
         let mut cell_stmt = self.store.connection().prepare(&cell_sql)?;
-        let cell_rows = cell_stmt.query_map([], |row| {
+        let cell_rows = cell_stmt.query_map(params![sp_pk], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -1857,12 +2013,14 @@ impl CodeGraphDb {
         }
 
         let mut inc_stmt = self.store.connection().prepare(
-            "SELECT inc_id, from_cell_id, to_cell_id, relation_type, COALESCE(confidence, 1.0)
-             FROM hg_incidences
-             WHERE space_id = 'space:codegraphen' AND relation_type IN ('calls', 'possible_calls')
-             ORDER BY inc_id",
+            "SELECT i.inc_id, cf.cell_id, ct.cell_id, i.relation_type, COALESCE(i.confidence, 1.0)
+             FROM hg_incidences i
+             JOIN hg_cells cf ON cf.cell_pk = i.from_pk
+             JOIN hg_cells ct ON ct.cell_pk = i.to_pk
+             WHERE i.space_pk = ?1 AND i.relation_type IN ('calls', 'possible_calls')
+             ORDER BY i.inc_id",
         )?;
-        let inc_rows = inc_stmt.query_map([], |row| {
+        let inc_rows = inc_stmt.query_map(params![sp_pk], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -1941,10 +2099,12 @@ fn find_orphan_stubs(
     let mut stmt = conn
         .prepare_cached(
             "SELECT c.cell_id FROM hg_cells c
-             WHERE c.space_id = ?1 AND c.source_uri = ?2
+             JOIN hg_spaces s ON s.space_pk = c.space_pk
+             JOIN hg_uris u ON u.uri_pk = c.uri_pk
+             WHERE s.space_id = ?1 AND u.uri = ?2
                AND NOT EXISTS (
                    SELECT 1 FROM hg_incidences i
-                   WHERE i.space_id = ?1 AND (i.from_cell_id = c.cell_id OR i.to_cell_id = c.cell_id)
+                   WHERE i.space_pk = c.space_pk AND (i.from_pk = c.cell_pk OR i.to_pk = c.cell_pk)
                )",
         )
         .map_err(|err| {
@@ -2049,24 +2209,25 @@ fn apply_sidecar_updates(
     Ok(())
 }
 
-fn expand_bfs_layer(
+fn expand_bfs_layer_pk(
     stmt: &mut rusqlite::Statement<'_>,
+    sp_pk: i64,
     relation_type: &str,
-    frontier: &[String],
-    visited: &mut BTreeMap<String, Option<(String, String)>>,
-    other: &BTreeMap<String, Option<(String, String)>>,
-) -> Result<(Vec<String>, Option<String>)> {
+    frontier: &[i64],
+    visited: &mut BTreeMap<i64, Option<(i64, String)>>,
+    other: &BTreeMap<i64, Option<(i64, String)>>,
+) -> Result<(Vec<i64>, Option<i64>)> {
     let mut next_frontier = Vec::new();
-    for current in frontier {
-        let rows = stmt.query_map(params![current, relation_type], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    for &current in frontier {
+        let rows = stmt.query_map(params![sp_pk, current, relation_type], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })?;
         for row in rows {
             let (neighbor, inc_id) = row?;
             if visited.contains_key(&neighbor) {
                 continue;
             }
-            visited.insert(neighbor.clone(), Some((current.clone(), inc_id)));
+            visited.insert(neighbor, Some((current, inc_id)));
             if other.contains_key(&neighbor) {
                 return Ok((next_frontier, Some(neighbor)));
             }
@@ -2076,28 +2237,28 @@ fn expand_bfs_layer(
     Ok((next_frontier, None))
 }
 
-fn stitch_path(
-    bridge: &str,
-    fwd_parent: &BTreeMap<String, Option<(String, String)>>,
-    bwd_parent: &BTreeMap<String, Option<(String, String)>>,
-) -> (Vec<String>, Vec<String>) {
+fn stitch_path_pk(
+    bridge: i64,
+    fwd_parent: &BTreeMap<i64, Option<(i64, String)>>,
+    bwd_parent: &BTreeMap<i64, Option<(i64, String)>>,
+) -> (Vec<i64>, Vec<String>) {
     let mut cells_fwd = Vec::new();
     let mut incs_fwd = Vec::new();
-    let mut cur = bridge.to_owned();
+    let mut cur = bridge;
     while let Some(Some((prev, inc_id))) = fwd_parent.get(&cur) {
         cells_fwd.push(cur);
         incs_fwd.push(inc_id.clone());
-        cur = prev.clone();
+        cur = *prev;
     }
     cells_fwd.push(cur);
     cells_fwd.reverse();
     incs_fwd.reverse();
 
-    let mut cur_bwd = bridge.to_owned();
+    let mut cur_bwd = bridge;
     while let Some(Some((next, inc_id))) = bwd_parent.get(&cur_bwd) {
         incs_fwd.push(inc_id.clone());
-        cells_fwd.push(next.clone());
-        cur_bwd = next.clone();
+        cells_fwd.push(*next);
+        cur_bwd = *next;
     }
     (cells_fwd, incs_fwd)
 }
@@ -2251,9 +2412,13 @@ fn load_possible_calls_between_conn(
     to_cell_id: &str,
 ) -> Result<Vec<Id>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT inc_id FROM hg_incidences
-         WHERE space_id = ?1 AND from_cell_id = ?2 AND to_cell_id = ?3 AND relation_type = 'possible_calls'
-         ORDER BY inc_id",
+        "SELECT i.inc_id
+         FROM hg_incidences i
+         JOIN hg_spaces s ON s.space_pk = i.space_pk
+         JOIN hg_cells cf ON cf.cell_pk = i.from_pk
+         JOIN hg_cells ct ON ct.cell_pk = i.to_pk
+         WHERE s.space_id = ?1 AND cf.cell_id = ?2 AND ct.cell_id = ?3 AND i.relation_type = 'possible_calls'
+         ORDER BY i.inc_id",
     )?;
     let rows = stmt.query_map(
         params![space_id.as_str(), from_cell_id, to_cell_id],

@@ -428,8 +428,10 @@ pub fn compute_impact_full(
 
     let definite_id_set: BTreeSet<String> = all_callers.iter().map(|n| n.id.clone()).collect();
     let has_incomplete_index = !skipped_files.is_empty() || !unindexed_extensions.is_empty();
-    let abs = hg_advanced::propagate_abstract_impact(
+    let rev_graph = hg_advanced::ReverseCallGraph::load(db)?;
+    let abs = hg_advanced::propagate_abstract_impact_with_graph(
         db,
+        &rev_graph,
         std::slice::from_ref(&target_id),
         &definite_id_set,
         max_depth,
@@ -438,9 +440,11 @@ pub fn compute_impact_full(
     let recommended_observations =
         hg_advanced::recommend_next_observations(db, &candidate_callers, 3)?;
     let minimal_test_plan = if tests_minimal || orig_test_count > 5 {
-        Some(hg_advanced::select_minimal_tests(
+        Some(hg_advanced::select_minimal_tests_with_graph(
             db,
+            &rev_graph,
             std::slice::from_ref(&target_id),
+            &BTreeSet::new(),
             max_depth.max(3),
             None,
         )?)

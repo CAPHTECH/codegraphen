@@ -651,8 +651,8 @@ fn auto_reindexes_when_extractor_version_missing_or_stale() {
         conn.execute("DELETE FROM hg_meta WHERE key = 'extractor_version'", [])
             .expect("delete version");
         conn.execute(
-            "INSERT INTO hg_cells (cell_id, space_id, dimension, cell_type, label, source_uri, boundary_json, coboundary_json, contexts_json)
-             VALUES ('sym:stale.rs:function:ghost', 'space:codegraphen', 0, 'code.function', 'ghost', 'stale.rs', '[]', '[]', '[\"context:code\"]')",
+            "INSERT INTO hg_cells (cell_id, space_pk, dimension, cell_type, label, boundary_json, coboundary_json, contexts_json)
+             VALUES ('sym:stale.rs:function:ghost', (SELECT space_pk FROM hg_spaces WHERE space_id = 'space:codegraphen'), 0, 'code.function', 'ghost', '[]', '[]', '[\"context:code\"]')",
             [],
         )
         .expect("insert stale cell");
@@ -828,7 +828,7 @@ fn upgrades_extractor_v3_database_to_v4_with_sqlite_v2_compression() {
 
     let first = sync_repository(&repo, &db, &registry).expect("initial v6 sync");
     assert!(!first.reindexed);
-    assert_eq!(EXTRACTOR_VERSION, "9");
+    assert_eq!(EXTRACTOR_VERSION, "10");
 
     // Simulate a v0.3.0 database with extractor_version = "3" and populated provenance_json.
     {
@@ -853,7 +853,7 @@ fn upgrades_extractor_v3_database_to_v4_with_sqlite_v2_compression() {
             .expect("open db")
             .load_extractor_version()
             .expect("version"),
-        Some("9".to_owned())
+        Some("10".to_owned())
     );
 
     // Verify schema v2 compression: standard cells have provenance_json = NULL and has_undirected = 0.
@@ -866,7 +866,7 @@ fn upgrades_extractor_v3_database_to_v4_with_sqlite_v2_compression() {
                 |r| r.get(0),
             )
             .expect("schema version");
-        assert_eq!(schema_ver, "2");
+        assert_eq!(schema_ver, "3");
 
         let non_null_prov: i64 = conn
             .query_row(

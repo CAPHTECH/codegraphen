@@ -716,6 +716,9 @@ pub struct RecommendedObservation {
     pub downstream_impact: usize,
     /// Short explanation.
     pub reason: String,
+    /// Compact 1-line source snippet at the call site loaded lazily from disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_snippet: Option<String>,
 }
 
 /// One selected test returned by weighted set-cover minimization.
