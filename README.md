@@ -91,25 +91,25 @@ reading every matching file or the entire repository in full):
 
 ### Indexing, Storage & Sync Latency
 
-| Operation / Metric | Value (`v0.9.0`) | vs `v0.8.0` / `v0.5.2` |
+| Operation / Metric | Value (`v0.10.0`) | vs `v0.8.0` / `v0.5.2` |
 | --- | ---: | ---: |
 | SQLite index size (357 files, 6,637 defined, 32,392 incidences, Schema v3 + `dbsp_test_reach` int PKs) | **17.41 MB** | +0.98 MB / **-74.7%** vs 68.91 MB |
 | Cold full `index` (parallel parsing + atomic `SpacePatch` + `dbsp_test_reach`) | **~3.69 s** | +0.17 s |
 | Incremental no-op `sync` (SHA-256 fast-path) | **~11.99 ms** | ~flat |
-| MCP `tools/list` schema overhead (20 tools) | **~2,404 tok** | +39 tok (20 tools unchanged) |
+| MCP `tools/list` schema — `--preset core` (6 tools) / `--preset full` (20 tools) | **~731 tok** / ~2,419 tok | **-69.8%** schema overhead |
 
-### CLI & Math Kernel Latency (`v0.9.0`)
+### CLI & Math Kernel Latency (`v0.10.0`)
 
 Measured with `--release` on [`CAPHTECH/higher-graphen`](https://github.com/CAPHTECH/higher-graphen)
 (`357` indexed files, `6,637` defined symbols, `32,392` incidences):
 
 | Command / Mode | Time | Notes |
 | --- | ---: | --- |
-| `impact apply_patch_conn --summary --tests-minimal` | **~53.06 ms** | E-Graph `equiv class` + `run: cargo test -p higher-graphen-store-sqlite ...` |
-| `cut run_architecture_input_lift Id::new` | **~62.51 ms** | 6-path `condensed dag` + `indirect_in_cone: 1` |
+| `impact apply_patch_conn --summary --tests-minimal` | **~57.69 ms** | 2-hop E-Graph `equiv class` (`SpaceWriter::apply_space_patch`) + `cargo test` cmd |
+| `cut run_architecture_input_lift Id::new` | **~62.25 ms** | 6-path `condensed dag` + `to callers in cone` + 3 `cut defs` |
 | `path run_architecture_input_lift Id::new` | **~71.41 ms** | basename-qualified (`architecture.rs:643`) + `min_cut` + `indirect_in_cone` |
 | `diff-impact --git-diff HEAD~1 --depth 3` | **~133.42 ms** | 74 targets / 6 files + `impacted crates` + `contract_deltas` |
-| `diff-impact --commit 5605421` | **~414.21 ms** | 106 targets / 13 files structural blob diff (`file deltas`, `impacted crates`) |
+| `diff-impact --commit 5605421 --summary` | **~415.18 ms** | **`4,567 chars`** (-70.3% vs `15,384 chars`) + commit summary + symbol deltas |
 | `topology` (`zset` / `hodge` / `homology` / `mdl` / `cochange` / `dowker` / `sheaf` / `dbsp` / `egraph` / `fca`) | **2.45–26.67 ms** | unchanged from `v0.8.0` |
 
 ### Real AI Agent A/B Benchmark (Claude Code)
@@ -119,20 +119,20 @@ end-to-end session savings honestly, we ran **Claude Code** (`claude-opus-5-6`,
 `claude -p --output-format stream-json --strict-mcp-config`, read-only tools)
 on [`CAPHTECH/higher-graphen`](https://github.com/CAPHTECH/higher-graphen)
 across 3 multi-file engineering tasks comparing **Baseline** (`Read`/`Grep`/`Glob`/`Bash`,
-no MCP servers) vs **`codegraphen v0.9.0` MCP** (20 tools, `~2,404 tok` schema):
+no MCP servers) vs **`codegraphen v0.10.0` MCP (`--preset core`, 6 tools, `~731 tok`)**:
 
 | Task | Arm | Turns | Tools | Wall Time | API Cost | Total Tokens | Delta (Tok / Wall / Cost) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| T1: `apply_patch` impact + minimal tests | Baseline | 11 | 10 | 43.91 s | $0.4869 | 318,925 | — |
-| T1: `apply_patch` impact + minimal tests | `codegraphen` | 12 | 11 | **30.58 s** | $0.5437 | **307,919** | **-3.5% / -30.4%** / +11.7% |
-| T2: `arch_lift -> Id::new` exact path + cut | Baseline | 6 | 5 | 30.16 s | $0.3101 | 228,216 | — |
-| T2: `arch_lift -> Id::new` exact path + cut | `codegraphen` | 8 | 7 | **28.27 s** | $0.3680 | **198,805** | **-12.9% / -6.3%** / +18.7% |
-| T3: Commit `5605421` blast radius + tests | Baseline | 13 | 12 | 70.23 s | $0.7619 | 415,775 | — |
-| T3: Commit `5605421` blast radius + tests | `codegraphen` | 15 | 14 | **54.09 s** | $0.7835 | **371,366** | **-10.7% / -23.0%** / +2.8% |
-| **Total (3 tasks)** | **Baseline** | **30** | **27** | **144.30 s** | **$1.5589** | **962,916** | — |
-| **Total (3 tasks)** | **`codegraphen`** | **35** | **32** | **112.94 s** | **$1.6952** | **878,090** | **-8.8% / -21.7%** / +8.7% |
+| T1: `apply_patch` impact + minimal tests | Baseline | 9 | 8 | 35.11 s | $0.4218 | 253,205 | — |
+| T1: `apply_patch` impact + minimal tests | `codegraphen` | 11 | 10 | **32.95 s** | $0.5782 | **248,092** | **-2.0% / -6.2%** / +37.1% |
+| T2: `arch_lift -> Id::new` exact path + cut | Baseline | 7 | 6 | 33.18 s | $0.3535 | 292,307 | — |
+| T2: `arch_lift -> Id::new` exact path + cut | `codegraphen` | 8 | 7 | 38.15 s | $0.3903 | **204,145** | **-30.2%** / +15.0% / +10.4% |
+| T3: Commit `5605421` blast radius + tests | Baseline | 17 | 16 | 99.35 s | $0.8159 | 501,388 | — |
+| T3: Commit `5605421` blast radius + tests | `codegraphen` | **15** | **14** | **67.11 s** | **$0.7115** | **341,702** | **-31.8% / -32.5% / -12.8%** |
+| **Total (3 tasks)** | **Baseline** | **33** | **30** | **167.64 s** | **$1.5912** | **1,046,900** | — |
+| **Total (3 tasks)** | **`codegraphen`** | **34** | **31** | **138.21 s** | **$1.6800** | **793,939** | **-24.2% / -17.6%** / +5.6% |
 
-> Notes: `Total Tokens = input + cache_creation + cache_read + output`. **`codegraphen v0.9.0` won 3/3 tasks on BOTH total tokens and wall time** (`1,116,669` in `v0.8.0` → **`878,090` tok** in `v0.9.0`, **`-21.4%`** on the `codegraphen` arm!), and T2 `Bash` calls dropped from `5 → 2` thanks to basename-qualified paths, `condensed dag`, and `indirect_in_cone`. API cost ran slightly higher on this single pass due to cache-creation vs cache-read mix; single-run variance applies.
+> Progression on the `codegraphen` arm (total tokens across T1+T2+T3): `v0.8.0` `1,116,669` → `v0.7.0` `976,648` → `v0.9.0` `878,090` → **`v0.10.0` (`--preset core`) `793,939 tok` (-28.9% vs `v0.8.0`)**. T3 (`diff-impact --commit --summary`) cut tokens by **-31.8%**, wall time by **-32.5%**, API cost by **-12.8%**, and even beat baseline on `cache_creation` (`67,917` vs `68,276`). Single-run variance applies to API cost.
 
 ### Minimal Test Selection (`diff-impact`)
 
@@ -185,7 +185,7 @@ cargo binstall codegraphen
 cargo install codegraphen
 
 # From GitHub
-cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.9.0
+cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.10.0
 ```
 
 ## Upgrading
@@ -331,6 +331,8 @@ Add `--json` to any command for structured JSON output.
 
 With `--auto-sync`, read tools run a fast SHA-256 incremental check (~5 ms on
 no-op) before querying so results reflect working-tree edits automatically.
+Add `--preset core` to expose 6 compact unified tools (`~731 tok` schema,
+**-69.8%** vs default `--preset full` 20 tools at `~2,419 tok`).
 Add `--lenient` to skip files with syntax or UTF-8 errors during `--auto-sync`
 and as the default for `codegraph_sync` (which also accepts a per-call
 `lenient: true|false` argument).

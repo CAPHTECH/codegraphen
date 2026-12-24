@@ -1176,6 +1176,55 @@ impl CodeGraphDb {
         )))
     }
 
+    /// Resolves a target symbol optionally narrowed by a repository-relative `path_filter`.
+    pub fn resolve_target_cell_in_path(
+        &self,
+        query: &str,
+        path_filter: Option<&str>,
+    ) -> Result<String> {
+        let Some(pf) = path_filter.map(str::trim).filter(|s| !s.is_empty()) else {
+            return self.resolve_target_cell(query);
+        };
+        let trimmed = query.trim();
+        let hits = self.search_cells(trimmed, None, Some(pf), false, 16)?;
+        let exact: Vec<&SearchHit> = hits
+            .iter()
+            .filter(|h| {
+                h.label == trimmed
+                    || h.label.ends_with(&format!("::{trimmed}"))
+                    || h.label.rsplit("::").next() == Some(trimmed)
+            })
+            .collect();
+        let candidates: Vec<&SearchHit> = if !exact.is_empty() {
+            exact
+        } else {
+            hits.iter().collect()
+        };
+        let callables: Vec<&SearchHit> = candidates
+            .iter()
+            .copied()
+            .filter(|h| matches!(h.kind.as_str(), "function" | "method"))
+            .collect();
+        if callables.len() == 1 {
+            return Ok(callables[0].id.clone());
+        }
+        let non_test: Vec<&SearchHit> = callables
+            .iter()
+            .copied()
+            .filter(|h| !h.rel_path.as_deref().is_some_and(is_test_rel_path))
+            .collect();
+        if non_test.len() == 1 {
+            return Ok(non_test[0].id.clone());
+        }
+        if let Some(first) = non_test.first() {
+            return Ok(first.id.clone());
+        }
+        if let Some(first) = callables.first() {
+            return Ok(first.id.clone());
+        }
+        self.resolve_target_cell(trimmed)
+    }
+
     /// Loads incoming or outgoing edges joined with `symbol_payloads` in a single query.
     ///
     /// Returns `(edges, unresolved_omitted, tests_omitted)`.

@@ -912,6 +912,9 @@ pub struct DiffImpactReport {
     /// Downstream callers found in linked repositories via federated `Morphism`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub federated_callers: Vec<FederatedCaller>,
+    /// Concise commit subject/body summary when analyzing `--commit <SHA>` or `A..B`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_summary: Option<String>,
 }
 
 /// Two-endpoint bounded min-cut & bottleneck report powered by `analyze_subgraph_in`.
@@ -945,6 +948,12 @@ pub struct CutReport {
     /// Summary of indirect edges touching the `s-t` cone even when `include_indirect = false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indirect_cone_summary: Option<String>,
+    /// 1-line definition snippets for unique vertices in `min_cut_sets`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub min_cut_snippets: Vec<String>,
+    /// Direct `calls` callers of `to` lying inside the `s-t` cone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_to_callers_in_cone: Vec<String>,
 }
 
 /// Compact why-provenance witness chain explaining why a caller is impacted.

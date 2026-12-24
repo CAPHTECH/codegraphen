@@ -249,7 +249,8 @@ impl CodeGraphQuery {
         )
     }
 
-    /// Variant of [`Self::impact_full`] merging extra `--link-repo` federated repositories.
+    /// Variant of [`Self::impact_full`] merging extra `--link-repo` federated repositories
+    /// and optional `path_filter` target disambiguation.
     #[allow(clippy::too_many_arguments)]
     pub fn impact_with_federation(
         &self,
@@ -261,7 +262,34 @@ impl CodeGraphQuery {
         repo_root: Option<&Path>,
         extra_linked_repos: &[String],
     ) -> Result<ImpactReport> {
-        let mut rep = self.impact_full(target, max_depth, max_callers, summary, tests_minimal)?;
+        self.impact_filtered(
+            target,
+            None,
+            max_depth,
+            max_callers,
+            summary,
+            tests_minimal,
+            repo_root,
+            extra_linked_repos,
+        )
+    }
+
+    /// Full `impact` entry point with optional `path_filter` disambiguation and federation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn impact_filtered(
+        &self,
+        target: &str,
+        path_filter: Option<&str>,
+        max_depth: usize,
+        max_callers: Option<usize>,
+        summary: bool,
+        tests_minimal: bool,
+        repo_root: Option<&Path>,
+        extra_linked_repos: &[String],
+    ) -> Result<ImpactReport> {
+        let resolved = self.db.resolve_target_cell_in_path(target, path_filter)?;
+        let mut rep =
+            self.impact_full(&resolved, max_depth, max_callers, summary, tests_minimal)?;
         if !extra_linked_repos.is_empty() {
             let crate_hints: Vec<String> = rep
                 .target_path

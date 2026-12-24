@@ -184,6 +184,9 @@ enum Command {
         /// Force weighted set-cover minimal test plan even when test fan-in is small.
         #[arg(long)]
         tests_minimal: bool,
+        /// Optional repository-relative path substring to disambiguate target symbol.
+        #[arg(long)]
+        path: Option<String>,
         /// Optional linked repository path for federated downstream caller lookup.
         #[arg(long = "link-repo")]
         link_repos: Vec<String>,
@@ -208,6 +211,9 @@ enum Command {
         /// Include finite homology and persistence drift summary.
         #[arg(long)]
         topology: bool,
+        /// Emit compact summary output without verbose `covers=[...]` arrays.
+        #[arg(long)]
+        summary: bool,
         /// Optional linked repository path for federated downstream caller lookup.
         #[arg(long = "link-repo")]
         link_repos: Vec<String>,
@@ -317,6 +323,9 @@ enum Command {
         /// Skip files with syntax or UTF-8 errors during auto-sync and default `codegraph_sync`.
         #[arg(long)]
         lenient: bool,
+        /// Tool schema preset: `full` (20 tools, default) or `core` (6 compact unified tools).
+        #[arg(long, default_value = "full")]
+        preset: String,
     },
     /// Run DPO `what-if` or concurrent branch `conflicts` critical-pair analysis.
     Scenario {
@@ -641,6 +650,7 @@ fn run() -> Result<()> {
             max_callers,
             summary,
             tests_minimal,
+            path,
             link_repos,
         } => {
             let repo_root = cli
@@ -654,8 +664,9 @@ fn run() -> Result<()> {
                 });
             let db_path = resolve_db_path(cli.db.as_deref(), repo_root.as_deref());
             let query = CodeGraphQuery::open(&db_path)?;
-            let report = query.impact_with_federation(
+            let report = query.impact_filtered(
                 &target,
+                path.as_deref(),
                 depth,
                 Some(max_callers),
                 summary,
@@ -676,6 +687,7 @@ fn run() -> Result<()> {
             depth,
             max_tests,
             topology,
+            summary,
             link_repos,
         } => {
             let repo_root = cli
@@ -701,6 +713,8 @@ fn run() -> Result<()> {
             )?;
             if cli.json {
                 print_json(&report)?;
+            } else if summary {
+                println!("{}", format::format_diff_impact_compact(&report));
             } else {
                 println!("{}", format::format_diff_impact(&report));
             }
@@ -906,7 +920,11 @@ fn run() -> Result<()> {
                 println!("{}", format::format_audit(&report));
             }
         }
-        Command::Mcp { auto_sync, lenient } => {
+        Command::Mcp {
+            auto_sync,
+            lenient,
+            preset,
+        } => {
             let default_repo = if let Some(repo) = cli.repo.as_deref() {
                 Some(worktree::resolve_repo_root(repo))
             } else if cli.db.is_none() {
@@ -917,12 +935,13 @@ fn run() -> Result<()> {
                 None
             };
             let db_path = resolve_db_path(cli.db.as_deref(), default_repo.as_deref());
-            mcp::run_stdio_server_with_config(
+            mcp::run_stdio_server_with_preset(
                 &db_path,
                 cli.db.is_some(),
                 default_repo.as_deref(),
                 auto_sync,
                 lenient,
+                &preset,
             )?;
         }
         Command::Hook { lenient } => {

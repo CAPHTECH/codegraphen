@@ -40,16 +40,41 @@ pub fn run_stdio_server_with_config(
     auto_sync: bool,
     lenient: bool,
 ) -> Result<()> {
+    run_stdio_server_with_preset(
+        db_path,
+        explicit_db,
+        default_repo,
+        auto_sync,
+        lenient,
+        "full",
+    )
+}
+
+/// Runs a blocking MCP stdio server with selectable tool preset (`"full"` = 20 tools, `"core"` = 6 tools).
+pub fn run_stdio_server_with_preset(
+    db_path: &Path,
+    explicit_db: bool,
+    default_repo: Option<&Path>,
+    auto_sync: bool,
+    lenient: bool,
+    preset: &str,
+) -> Result<()> {
     let mut queries = BTreeMap::new();
     if explicit_db {
         queries.insert(db_path.to_path_buf(), CodeGraphQuery::open(db_path)?);
     }
+    let normalized_preset = if preset.trim().eq_ignore_ascii_case("core") {
+        "core".to_owned()
+    } else {
+        "full".to_owned()
+    };
     let mut state = ServerState {
         default_db_path: db_path.to_path_buf(),
         explicit_db,
         default_repo: default_repo.map(worktree::resolve_repo_root),
         auto_sync,
         lenient,
+        preset: normalized_preset,
         registry: AnalyzerRegistry::with_defaults(),
         queries,
     };
@@ -116,7 +141,13 @@ pub fn run_stdio_server_with_config(
             "tools/list" => json!({
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": { "tools": tool_definitions() }
+                "result": {
+                    "tools": if state.preset == "core" {
+                        core_tool_definitions()
+                    } else {
+                        tool_definitions()
+                    }
+                }
             }),
             "tools/call" => handle_tool_call(&mut state, req_id, &params),
             other => json!({
@@ -138,6 +169,7 @@ struct ServerState {
     default_repo: Option<PathBuf>,
     auto_sync: bool,
     lenient: bool,
+    preset: String,
     registry: AnalyzerRegistry,
     queries: BTreeMap<PathBuf, CodeGraphQuery>,
 }
@@ -323,6 +355,9 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
 
     if name == "codegraph_resolve" {
         let action = req_str(args, "action")?;
+        if action == "sync" {
+            return dispatch_tool(state, "codegraph_sync", args);
+        }
         let query = query_for_mut(state, &target_db)?;
         return match action {
             "accept" => {
@@ -351,6 +386,39 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
                 "invalid `action` {other:?}: expected \"accept\", \"remove\", or \"list\""
             ))),
         };
+    }
+
+    if name == "codegraph_inspect" {
+        let mode = opt_str(args, "mode").unwrap_or("brief");
+        let mapped = match mode {
+            "search" => "codegraph_search",
+            "outline" => "codegraph_outline",
+            "context" => "codegraph_context",
+            _ => "codegraph_brief",
+        };
+        return dispatch_tool(state, mapped, args);
+    }
+    if name == "codegraph_flow" {
+        let mode = opt_str(args, "mode").unwrap_or("path");
+        let mapped = match mode {
+            "cut" => "codegraph_cut",
+            "cycles" => "codegraph_cycles",
+            "verify" => "codegraph_verify",
+            _ => "codegraph_path",
+        };
+        return dispatch_tool(state, mapped, args);
+    }
+    if name == "codegraph_analyze" {
+        let mode = opt_str(args, "mode").unwrap_or("overview");
+        let mapped = match mode {
+            "audit" => "codegraph_audit",
+            "topology" => "codegraph_topology",
+            "scenario" => "codegraph_scenario",
+            "evidence" => "codegraph_evidence",
+            "stats" => "codegraph_stats",
+            _ => "codegraph_overview",
+        };
+        return dispatch_tool(state, mapped, args);
     }
 
     if name == "codegraph_evidence" {
@@ -465,13 +533,15 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
         }
         "codegraph_impact" => {
             let target = req_str(args, "target")?;
+            let path_filter = opt_str(args, "path");
             let depth = opt_usize(args, "depth", 3);
             let max_callers = opt_usize(args, "max_callers", DEFAULT_IMPACT_MAX_CALLERS);
             let summary = opt_bool(args, "summary", false);
             let tests_minimal = opt_bool(args, "tests_minimal", false);
             let linked_repos = opt_str_vec(args, "linked_repos");
-            let report = query.impact_with_federation(
+            let report = query.impact_filtered(
                 target,
+                path_filter,
                 depth,
                 Some(max_callers),
                 summary,
@@ -499,6 +569,7 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
                 .get("max_tests")
                 .and_then(Value::as_u64)
                 .map(|v| v as usize);
+            let summary = opt_bool(args, "summary", true);
             let linked_repos = opt_str_vec(args, "linked_repos");
             let report = query.diff_impact_full(
                 target_repo.as_deref(),
@@ -510,7 +581,11 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
                 false,
                 &linked_repos,
             )?;
-            Ok(format::format_diff_impact(&report))
+            if summary {
+                Ok(format::format_diff_impact_compact(&report))
+            } else {
+                Ok(format::format_diff_impact(&report))
+            }
         }
         "codegraph_cut" => {
             let from = req_str(args, "from")?;
@@ -634,6 +709,118 @@ fn repo_prop() -> Value {
         "type": "string",
         "description": "Optional repository or git worktree root path (or any path inside it) to target instead of the server default."
     })
+}
+
+fn core_tool_definitions() -> Value {
+    json!([
+        {
+            "name": "codegraph_inspect",
+            "description": "Search, outline, brief, or context for code symbols.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["search", "outline", "brief", "context"] },
+                    "pattern": { "type": "string" },
+                    "path": { "type": "string" },
+                    "target": { "type": "string" },
+                    "targets": { "type": "array", "items": { "type": "string" } },
+                    "depth": { "type": "integer" },
+                    "signatures_only": { "type": "boolean" },
+                    "include_tests": { "type": "boolean" },
+                    "context": { "type": "string" },
+                    "limit": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "codegraph_impact",
+            "description": "Callers, E-Graph equiv class, indirect trait sites, minimal tests & run cmd.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": { "type": "string" },
+                    "target": { "type": "string" },
+                    "path": { "type": "string" },
+                    "depth": { "type": "integer" },
+                    "summary": { "type": "boolean" },
+                    "tests_minimal": { "type": "boolean" },
+                    "linked_repos": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["target"]
+            }
+        },
+        {
+            "name": "codegraph_flow",
+            "description": "Shortest path, min-cut DAG + defs, cycles, or reachability verify.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["path", "cut", "cycles", "verify"] },
+                    "from": { "type": "string" },
+                    "to": { "type": "string" },
+                    "target": { "type": "string" },
+                    "before": { "type": "string" },
+                    "depth": { "type": "integer" },
+                    "include_indirect": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "codegraph_diff_impact",
+            "description": "Compact commit/diff blast radius, file deltas, impacted crates & tests.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": { "type": "string" },
+                    "targets": { "type": "array", "items": { "type": "string" } },
+                    "git_diff": { "type": "string" },
+                    "commit": { "type": "string" },
+                    "depth": { "type": "integer" },
+                    "max_tests": { "type": "integer" },
+                    "summary": { "type": "boolean" },
+                    "linked_repos": { "type": "array", "items": { "type": "string" } }
+                }
+            }
+        },
+        {
+            "name": "codegraph_analyze",
+            "description": "Overview, audit, topology, DPO scenario, evidence, or stats.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["overview", "audit", "topology", "scenario", "evidence", "stats"] },
+                    "seed": { "type": "string" },
+                    "level": { "type": "string" },
+                    "budget": { "type": "integer" },
+                    "analysis": { "type": "string" },
+                    "target": { "type": "string" },
+                    "action": { "type": "string" },
+                    "format": { "type": "string" },
+                    "path": { "type": "string" },
+                    "limit": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "codegraph_resolve",
+            "description": "Accept/remove/list edge resolutions or sync index.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": { "type": "string" },
+                    "action": { "type": "string", "enum": ["accept", "remove", "list", "sync"] },
+                    "from": { "type": "string" },
+                    "target": { "type": "string" },
+                    "relation": { "type": "string" },
+                    "notes": { "type": "string" }
+                },
+                "required": ["action"]
+            }
+        }
+    ])
 }
 
 fn tool_definitions() -> Value {
@@ -784,6 +971,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "repo": repo_prop(),
                     "target": { "type": "string" },
+                    "path": { "type": "string" },
                     "depth": { "type": "integer" },
                     "max_callers": { "type": "integer" },
                     "summary": { "type": "boolean" },
@@ -805,6 +993,7 @@ fn tool_definitions() -> Value {
                     "commit": { "type": "string" },
                     "depth": { "type": "integer" },
                     "max_tests": { "type": "integer" },
+                    "summary": { "type": "boolean" },
                     "linked_repos": { "type": "array", "items": { "type": "string" } }
                 }
             }

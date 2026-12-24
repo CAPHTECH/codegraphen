@@ -505,6 +505,9 @@ pub fn format_diff_impact(report: &DiffImpactReport) -> String {
     if !report.loss_regions.is_empty() {
         let _ = write!(out, " ({})", report.loss_regions.join("; "));
     }
+    if let Some(ref cs) = report.commit_summary {
+        let _ = write!(out, "\ncommit: {cs}");
+    }
     if !report.impacted_crates.is_empty() {
         let _ = write!(
             out,
@@ -725,6 +728,113 @@ pub fn format_diff_impact(report: &DiffImpactReport) -> String {
     out
 }
 
+/// Compact summary renderer for `diff-impact` (omits verbose `covers=[...]` lists,
+/// keeping even 100-target commits under ~4 KB for low `cache_creation` token cost).
+#[must_use]
+pub fn format_diff_impact_compact(report: &DiffImpactReport) -> String {
+    let mut out = format!(
+        "diff-impact [{}] ({} targets) | soundness: {}",
+        report.source,
+        report.targets.len(),
+        report.soundness_status
+    );
+    if let Some(ref cs) = report.commit_summary {
+        let _ = write!(out, "\ncommit: {cs}");
+    }
+    if !report.impacted_crates.is_empty() {
+        let _ = write!(
+            out,
+            "\nimpacted crates: {}",
+            report.impacted_crates.join(", ")
+        );
+    }
+    if !report.file_summaries.is_empty() {
+        let _ = write!(out, "\nfile deltas ({}):", report.file_summaries.len());
+        for line in report.file_summaries.iter().take(12) {
+            let _ = write!(out, "\n  {line}");
+        }
+    }
+    if !report.contract_deltas.is_empty() {
+        let _ = write!(out, "\ncontract deltas ({}):", report.contract_deltas.len());
+        for line in report.contract_deltas.iter().take(8) {
+            let _ = write!(out, "\n  {line}");
+        }
+    }
+    let _ = write!(out, "\nprod callers ({}):", report.prod_callers.len());
+    if !report.prod_callers.is_empty() {
+        let keep = report.prod_callers.len().min(10);
+        let _ = write!(
+            out,
+            "\n{}",
+            format_hops_grouped(&report.prod_callers[..keep])
+        );
+        if report.prod_callers.len() > keep {
+            let _ = write!(out, "\n  (+{} more)", report.prod_callers.len() - keep);
+        }
+    }
+    let plan = &report.minimal_test_plan;
+    let _ = write!(
+        out,
+        "\nminimal tests ({}/{} reachable, targets {}/{}):",
+        plan.selected_tests.len(),
+        plan.total_reachable_tests,
+        plan.direct_targets_covered,
+        plan.direct_targets_total
+    );
+    for t in plan.selected_tests.iter().take(8) {
+        let tloc = fmt_loc(t.rel_path.as_deref(), t.start_line);
+        let tag = if t.co_changed { " [changed]" } else { "" };
+        let _ = write!(out, "\n  {} ({tloc}) d{}{tag}", t.label, t.min_depth);
+    }
+    if plan.selected_tests.len() > 8 {
+        let _ = write!(out, "\n  (+{} more tests)", plan.selected_tests.len() - 8);
+    }
+    for cmd in plan.suggested_test_commands.iter().take(4) {
+        let _ = write!(out, "\n  run: {cmd}");
+    }
+    if !report.propagated_possible_callers.is_empty() {
+        let _ = write!(
+            out,
+            "\npossible callers (multi-hop): {}",
+            report.propagated_possible_callers.len()
+        );
+    }
+    if !report.recommended_observations.is_empty() {
+        let _ = write!(out, "\nnext best check:");
+        for rec in report.recommended_observations.iter().take(2) {
+            let rloc = fmt_loc(rec.rel_path.as_deref(), rec.start_line);
+            let _ = write!(
+                out,
+                "\n  {} ({rloc}) [gain={:.3}]",
+                rec.label, rec.expected_information_gain
+            );
+        }
+    }
+    if !report.why_chains.is_empty() {
+        let _ = write!(out, "\nwhy:");
+        for w in report.why_chains.iter().take(3) {
+            let _ = write!(
+                out,
+                "\n  {} <= {}",
+                w.target_label,
+                w.path_labels.join(" | ")
+            );
+        }
+    }
+    if !report.federated_callers.is_empty() {
+        let _ = write!(
+            out,
+            "\ndownstream repos ({}):",
+            report.federated_callers.len()
+        );
+        for fc in report.federated_callers.iter().take(6) {
+            let loc = fmt_loc(fc.rel_path.as_deref(), fc.start_line);
+            let _ = write!(out, "\n  [{}] {} ({loc})", fc.repo_name, fc.label);
+        }
+    }
+    out
+}
+
 /// Formats a bounded two-endpoint min-cut report (`cut`).
 #[must_use]
 pub fn format_cut(report: &CutReport) -> String {
@@ -763,6 +873,19 @@ pub fn format_cut(report: &CutReport) -> String {
         let _ = write!(out, "\ncondensed dag ({}):", report.condensed_dag.len());
         for line in report.condensed_dag.iter().take(10) {
             let _ = write!(out, "\n  {line}");
+        }
+    }
+    if !report.direct_to_callers_in_cone.is_empty() {
+        let _ = write!(
+            out,
+            "\nto callers in cone: [{}]",
+            report.direct_to_callers_in_cone.join(", ")
+        );
+    }
+    if !report.min_cut_snippets.is_empty() {
+        let _ = write!(out, "\ncut defs:");
+        for snip in &report.min_cut_snippets {
+            let _ = write!(out, "\n  {snip}");
         }
     }
     if !report.articulation_points.is_empty() {

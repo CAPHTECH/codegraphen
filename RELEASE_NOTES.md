@@ -1,5 +1,40 @@
 # Release Notes
 
+## v0.10.0
+
+Finishes the 4 final cost-reduction & self-verifying-proof levers on top of
+**`higher-graphen v0.14.0`** with zero new external dependencies and
+`EXTRACTOR_VERSION` unchanged at `"13"` (no reindex required from `v0.9.0`):
+
+1. **MCP `--preset core` (6 compact unified tools, `~731 tok` schema)**:
+   - Default `--preset full` keeps all **20 tools** backward-compatible
+     (`~2,419 tok`).
+   - `--preset core` collapses them to 6 unified tools (`codegraph_inspect`,
+     `codegraph_impact`, `codegraph_flow`, `codegraph_diff_impact`,
+     `codegraph_analyze`, `codegraph_resolve`) cutting schema overhead by
+     **69.8%**.
+2. **Compact `diff-impact --summary` (MCP default `true`) + commit summary**:
+   - Shrinks `diff-impact --commit 5605421` from **`15,384 → 4,567 chars`
+     (-70.3%)** while embedding `commit_summary`, changed symbol names inside
+     `file deltas`, `contract deltas`, `impacted crates`, and runnable
+     `cargo test` commands.
+3. **2-hop `possible_calls` E-Graph trait lifting & `impact --path`**:
+   - Expands `compute_behavioral_equiv_class` 2 hops over `rev_with_impl` so
+     `apply_patch_conn` surfaces `SpaceWriter::apply_space_patch`,
+     `SqliteSpaceStore[SpaceWriter]::apply_space_patch`, and
+     `SqliteSpaceTx::apply_space_patch` in one call (`57.69 ms`).
+   - Adds `--path` / `path` target disambiguation on `impact`.
+4. **Self-verifying `cut` (`to callers in cone` + `cut defs`)**:
+   - Attaches direct `calls` callers of `to` inside the `s-t` cone and 1-line
+     definition snippets of `min_cut` vertices (`62.25 ms` on T2).
+5. **Claude Code A/B benchmark (`claude-opus-5-6`, `--preset core`, 3 tasks)**:
+   - Total tokens: **`1,046,900 → 793,939 tok` (-24.2%, won 3/3 tasks)**.
+   - Wall time: **`167.64 → 138.21 s` (-17.6%)**.
+   - T3 (`commit 5605421`): **`-31.8% tok / -32.5% wall / -12.8% cost`** (and
+     lower `cache_creation` than baseline: `67,917` vs `68,276`).
+   - `codegraphen` arm progression: `v0.8.0` `1,116,669` → `v0.7.0` `976,648` →
+     `v0.9.0` `878,090` → **`v0.10.0` `793,939 tok` (-28.9% vs `v0.8.0`)**.
+
 ## v0.9.0
 
 Implements all 8 trace-driven fixes & HigherGraphen-deepening levers on top

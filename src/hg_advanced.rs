@@ -1104,17 +1104,6 @@ pub fn compute_behavioral_equiv_class(
     };
 
     let target_c = ensure_node(&mut eg, target_id);
-    if let Some(traits) = rev_graph.implements_outgoing.get(target_id) {
-        for tm in traits {
-            let tm_c = ensure_node(&mut eg, tm);
-            eg.union(target_c, tm_c);
-        }
-    }
-    let sole_d1 = definite_prod_callers
-        .iter()
-        .filter(|n| n.depth == 1)
-        .count()
-        == 1;
     let mut trait_methods_in_class: BTreeSet<String> = rev_graph
         .implements_outgoing
         .get(target_id)
@@ -1122,21 +1111,52 @@ pub fn compute_behavioral_equiv_class(
         .unwrap_or_default()
         .into_iter()
         .collect();
-    for caller in definite_prod_callers
+    for tm in &trait_methods_in_class {
+        let tm_c = ensure_node(&mut eg, tm);
+        eg.union(target_c, tm_c);
+    }
+
+    let test_ids = db.load_test_cell_ids().unwrap_or_default();
+    let sole_d1 = definite_prod_callers
         .iter()
-        .filter(|n| n.depth <= 2)
-        .take(6)
-    {
-        let impls = rev_graph.implements_outgoing.get(&caller.id);
-        if impls.is_some() || (caller.depth == 1 && sole_d1) {
-            let cc = ensure_node(&mut eg, &caller.id);
-            eg.union(target_c, cc);
-            if let Some(tms) = impls {
-                for tm in tms {
-                    let tm_c = ensure_node(&mut eg, tm);
-                    eg.union(target_c, tm_c);
-                    trait_methods_in_class.insert(tm.clone());
+        .filter(|n| n.depth == 1)
+        .count()
+        == 1;
+
+    // Bounded 2-hop reverse BFS over `rev_with_impl` (includes `possible_calls`,
+    // `references`, and `implements_method`) so wrappers like
+    // `apply_patch_conn -> SqliteSpaceTx::apply_space_patch -> SqliteSpaceStore[SpaceWriter]::apply_space_patch`
+    // lift their trait method callers cleanly.
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    visited.insert(target_id.to_owned());
+    let mut queue: VecDeque<(String, usize)> = VecDeque::from([(target_id.to_owned(), 0)]);
+    let mut expanded = 0usize;
+    while let Some((cur, depth)) = queue.pop_front() {
+        if depth >= 2 || expanded >= 16 {
+            continue;
+        }
+        let Some(preds) = rev_graph.rev_with_impl.get(&cur) else {
+            continue;
+        };
+        for (cid, _is_def) in preds {
+            if cid == target_id || test_ids.contains(cid) || !visited.insert(cid.clone()) {
+                continue;
+            }
+            expanded += 1;
+            let impls = rev_graph.implements_outgoing.get(cid);
+            if impls.is_some() || (depth == 0 && sole_d1) {
+                let cc = ensure_node(&mut eg, cid);
+                eg.union(target_c, cc);
+                if let Some(tms) = impls {
+                    for tm in tms {
+                        let tm_c = ensure_node(&mut eg, tm);
+                        eg.union(target_c, tm_c);
+                        trait_methods_in_class.insert(tm.clone());
+                    }
                 }
+            }
+            if depth == 0 && expanded < 16 {
+                queue.push_back((cid.clone(), depth + 1));
             }
         }
     }
@@ -1747,6 +1767,9 @@ pub fn compute_diff_impact_full(
             file_summaries,
             impacted_crates: changed_crates.into_iter().collect(),
             federated_callers: Vec::new(),
+            commit_summary: repo_root
+                .zip(normalized_range.as_deref())
+                .and_then(|(r, rng)| extract_commit_summary(r, rng)),
         });
     }
 
@@ -1961,7 +1984,48 @@ pub fn compute_diff_impact_full(
         file_summaries,
         impacted_crates,
         federated_callers,
+        commit_summary: repo_root
+            .zip(normalized_range.as_deref())
+            .and_then(|(r, rng)| extract_commit_summary(r, rng)),
     })
+}
+
+fn extract_commit_summary(repo_root: &Path, range: &str) -> Option<String> {
+    let head_ref = range
+        .split_once("..")
+        .map(|(_, h)| h.trim_start_matches('.'))
+        .unwrap_or(range)
+        .trim();
+    if head_ref.is_empty() {
+        return None;
+    }
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["log", "-n", "1", "--format=%h %s%n%b", head_ref])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(3)
+        .map(str::to_owned)
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let joined = lines.join(" | ");
+    if joined.chars().count() > 280 {
+        let mut s: String = joined.chars().take(277).collect();
+        s.push_str("...");
+        Some(s)
+    } else {
+        Some(joined)
+    }
 }
 
 fn expand_impacted_crates(
@@ -2112,9 +2176,21 @@ fn compute_structural_commit_diff(
         }
         if added + sig_chg + body_chg + removed > 0 {
             let short = rel.rsplit('/').next().unwrap_or(&rel);
-            summaries.push(format!(
-                "{short}: +{added} ~sig:{sig_chg} ~body:{body_chg} -{removed}"
-            ));
+            let sample: Vec<&str> = changed_names
+                .iter()
+                .take(4)
+                .map(|n| n.rsplit("::").next().unwrap_or(n))
+                .collect();
+            if sample.is_empty() {
+                summaries.push(format!(
+                    "{short}: +{added} ~sig:{sig_chg} ~body:{body_chg} -{removed}"
+                ));
+            } else {
+                summaries.push(format!(
+                    "{short}: +{added} ~sig:{sig_chg} ~body:{body_chg} -{removed} [{}]",
+                    sample.join(", ")
+                ));
+            }
         }
         for qname in changed_names.into_iter().take(12) {
             if let Ok(cid) = db.resolve_target_cell(&qname) {
@@ -2276,6 +2352,49 @@ pub fn compute_cut_with_options(
     let condensed_dag =
         build_condensed_st_dag(db, &from_id_str, &to_id_str, &cone_ids, include_indirect);
 
+    let mut direct_to_callers_in_cone = Vec::new();
+    let mut seen_to = BTreeSet::new();
+    for (cid, _kind, label, _rel, rel_path, start_line, _conf, _is_test, _ctx) in
+        db.load_typed_incoming(&to_id_str, &["calls"])?
+    {
+        if cid != to_id_str && cone_ids.contains(&cid) && seen_to.insert(cid) {
+            let loc = match (rel_path.as_deref(), start_line) {
+                (Some(p), Some(l)) => {
+                    let b = p.rsplit('/').next().unwrap_or(p);
+                    format!("{b}:{l}")
+                }
+                _ => "unresolved".to_owned(),
+            };
+            direct_to_callers_in_cone.push(format!("{label} ({loc})"));
+        }
+    }
+    direct_to_callers_in_cone.sort();
+    direct_to_callers_in_cone.truncate(8);
+
+    let repo_root = db.load_repo_root().ok().flatten();
+    let mut min_cut_snippets = Vec::new();
+    let mut seen_cut_id = BTreeSet::new();
+    for set in &min_cut_sets {
+        for n in set {
+            if min_cut_snippets.len() >= 4 || !seen_cut_id.insert(n.id.clone()) {
+                continue;
+            }
+            let snip =
+                load_call_site_line(repo_root.as_deref(), n.rel_path.as_deref(), n.start_line)
+                    .or_else(|| db.load_payload(&n.id).ok().flatten().map(|p| p.signature));
+            if let Some(s) = snip {
+                let loc = match (n.rel_path.as_deref(), n.start_line) {
+                    (Some(p), Some(l)) => {
+                        let b = p.rsplit('/').next().unwrap_or(p);
+                        format!("{b}:{l}")
+                    }
+                    _ => "unresolved".to_owned(),
+                };
+                min_cut_snippets.push(format!("{} ({loc}): {s}", n.label));
+            }
+        }
+    }
+
     Ok(CutReport {
         from: db.load_hop_node_meta(&from_id_str, 0, "source".to_owned())?,
         to: db.load_hop_node_meta(&to_id_str, 0, "target".to_owned())?,
@@ -2288,6 +2407,8 @@ pub fn compute_cut_with_options(
         soundness_certificate,
         condensed_dag,
         indirect_cone_summary,
+        min_cut_snippets,
+        direct_to_callers_in_cone,
     })
 }
 
