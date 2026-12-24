@@ -460,6 +460,21 @@ pub struct ImpactReport {
     pub definite_prod_callers: Vec<HopNode>,
     /// Definite reverse test callers (always included in impact reports).
     pub definite_test_callers: Vec<HopNode>,
+    /// Top dominator callers computed via `analyze_subgraph_in` when summarizing hub symbols.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dominator_summary: Vec<HopNode>,
+    /// Top boundary/frontier callers computed via `analyze_subgraph_in` when summarizing hub symbols.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boundary_summary: Vec<HopNode>,
+    /// Number of definite callers omitted when summarizing or truncating high-fanin hub symbols.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub truncated_callers: usize,
+    /// Total definite production callers before summarization/truncation (set when summarized).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub total_prod_callers: usize,
+    /// Total definite test callers before summarization/truncation (set when summarized).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub total_test_callers: usize,
     /// Non-definite caller candidates (`possible_calls`, `references`, trait dispatch).
     pub candidate_callers: Vec<CandidateCaller>,
     /// Linked specification and documentation items (`context:spec`).
@@ -468,6 +483,141 @@ pub struct ImpactReport {
     pub obstructions: Vec<Obstruction>,
     /// Reviewable HigherGraphen completion candidates derived from obstructions.
     pub completion_candidates: Vec<CompletionCandidate>,
+}
+
+/// One prioritized symbol entry returned by `overview` / `codegraph_overview`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct OverviewEntry {
+    /// Zero-based priority rank within the budgeted projection.
+    pub priority_rank: usize,
+    /// HigherGraphen cell identifier.
+    pub id: String,
+    /// Symbol kind (or `"unresolved"`).
+    pub kind: String,
+    /// Display label / qualified name.
+    pub label: String,
+    /// Repository-relative file path when defined.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rel_path: Option<String>,
+    /// 1-based starting line when defined.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<usize>,
+    /// 1-based ending line when defined.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<usize>,
+    /// Compact signature line when defined.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    /// True when this symbol was supplied as a seed.
+    pub is_seed: bool,
+    /// True when this symbol sits on the scope or depth boundary.
+    pub is_boundary: bool,
+    /// Connectivity score combining selected incidences and structural boundary links.
+    pub connectivity: usize,
+    /// BFS depth from seed when seed-scoped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depth: Option<usize>,
+    /// Whether this entry is an unresolved placeholder cell.
+    pub unresolved: bool,
+}
+
+/// Explicit projection loss accounting surfaced by `overview` / `codegraph_overview`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct OverviewLossMetrics {
+    /// Number of cells included in the budgeted view.
+    pub included: usize,
+    /// Total eligible cells in the scoped universe before budgeting.
+    pub total: usize,
+    /// Fraction of scoped cells retained (`included / total`, or `1.0` when empty).
+    pub coverage_ratio: f64,
+    /// Number of scoped cells omitted under `budget`.
+    pub omitted_count: usize,
+    /// True when at least one scoped cell was omitted.
+    pub truncated: bool,
+    /// Explicit HigherGraphen information-loss descriptions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub information_loss: Vec<String>,
+}
+
+/// Budgeted hierarchical overview report powered by `higher-graphen-projection`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct OverviewReport {
+    /// HigherGraphen space identifier.
+    pub space_id: String,
+    /// Optional resolved seed symbol cell ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed_id: Option<String>,
+    /// Optional seed symbol label.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed_label: Option<String>,
+    /// Depth limit used when seed-scoped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depth: Option<usize>,
+    /// Requested item budget.
+    pub budget: usize,
+    /// Prioritized symbol entries within `budget`.
+    pub entries: Vec<OverviewEntry>,
+    /// Explicit projection loss metrics from `project_budgeted_in`.
+    pub loss_metrics: OverviewLossMetrics,
+}
+
+/// Enriched persistent accepted resolution record stored in `hg_accepted_resolutions`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ResolutionRecord {
+    /// Stable resolution key within `space:codegraphen`.
+    pub resolution_key: String,
+    /// Caller cell identifier.
+    pub from_cell_id: String,
+    /// Caller display label.
+    pub from_label: String,
+    /// Caller repository-relative path when defined.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_path: Option<String>,
+    /// Caller 1-based line when defined.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_line: Option<usize>,
+    /// Resolved callee cell identifier.
+    pub target_cell_id: String,
+    /// Resolved callee display label.
+    pub target_label: String,
+    /// Resolved callee repository-relative path when defined.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_path: Option<String>,
+    /// Resolved callee 1-based line when defined.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_line: Option<usize>,
+    /// Resolved relation type (for example `"calls"`).
+    pub relation_type: String,
+    /// Confidence score (`0.0..=1.0`).
+    pub confidence: f64,
+    /// Review status string (for example `"accepted"`).
+    pub review_status: String,
+    /// Optional human/workflow notes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    /// RFC-3339 UTC timestamp of the last update.
+    pub updated_at: String,
+}
+
+/// Result returned when accepting or removing a persistent resolution.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ResolutionMutationResult {
+    /// Action performed (`"accepted"` or `"removed"`).
+    pub action: String,
+    /// Stable resolution key.
+    pub resolution_key: String,
+    /// Whether an existing entry was removed (for `"removed"`) or upserted (for `"accepted"`).
+    pub changed: bool,
+    /// Number of matching `possible_calls` edges cleared on acceptance.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cleared_possible_edges: usize,
+    /// Enriched resolution record when available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record: Option<ResolutionRecord>,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 /// Reachability or ordering verification report powered by HigherGraphen `ModelChecker`.

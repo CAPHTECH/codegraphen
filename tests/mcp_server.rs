@@ -79,7 +79,7 @@ fn mcp_stdio_server_handles_init_sync_auto_sync_outline_and_errors() {
     )
     .unwrap();
     let list = tools["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(list.len(), 13);
+    assert_eq!(list.len(), 15);
 
     // Ensure .codegraphen/index.db and .gitignore were created automatically.
     let stats = send(

@@ -90,6 +90,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bstr"
+version = "1.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a680398c10c7bc0488067c4612226ea905a85f607134b69f3068d505d58c4214"
+dependencies = [
+ "memchr",
+ "serde_core",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -153,13 +163,15 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "codegraphen"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "higher-graphen-core",
+ "higher-graphen-projection",
  "higher-graphen-reasoning",
  "higher-graphen-store-sqlite",
  "higher-graphen-structure",
+ "ignore",
  "rusqlite",
  "serde",
  "serde_json",
@@ -174,7 +186,6 @@ dependencies = [
  "tree-sitter-rust",
  "tree-sitter-swift",
  "tree-sitter-typescript",
- "walkdir",
 ]
 
 [[package]]
@@ -191,6 +202,31 @@ checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "crossbeam-deque"
+version = "0.8.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "622f3fc73690be383c7214310406f28a90e6edeadc3cea882f9d71e495b9711a"
+dependencies = [
+ "crossbeam-epoch",
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-epoch"
+version = "0.9.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-utils"
+version = "0.8.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "crypto-common"
@@ -266,6 +302,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "globset"
+version = "0.4.22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "71217a07f20b48b4938c14203b77b610f8a7fa6762c3f75394a10c5f31e5aee0"
+dependencies = [
+ "aho-corasick",
+ "bstr",
+ "log",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -297,29 +346,30 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "higher-graphen-core"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "99d976a1aa5570e4b7b059871039bc1a3f76ee1f6e384d9e2ed5bd9dfa20bda1"
+checksum = "c0090bd7cfb7c494e17f595cd6437b38a0639511f50138b1aca97513f149438e"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "higher-graphen-projection"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68d66e72a62f1f36e41dc2bfa4977342ab415d70b2de05ca85c8cab7dad2d342"
+checksum = "826fad72b01f2317f8f2417f0954e318b354d56a36a4834d3afab42aa369f9a4"
 dependencies = [
  "higher-graphen-core",
+ "higher-graphen-structure",
  "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "higher-graphen-reasoning"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "231031bf691197032dc3ccfb4482ed3a8778641cdfdb04622ad83f6579e7b212"
+checksum = "462276a21202313425fcaa4f52ab0daf6d4e197e268d1c929150a9e006e219d8"
 dependencies = [
  "higher-graphen-core",
  "higher-graphen-projection",
@@ -329,9 +379,9 @@ dependencies = [
 
 [[package]]
 name = "higher-graphen-store-sqlite"
-version = "0.9.1"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d569ba20e5b4714de20670e08b17097c7623c01df0ab1f35935e61d2b9750e85"
+checksum = "cf9702f1913379f78d3cf668fe61a0b3fd7cd37c3a2452725f1b526b5f010c65"
 dependencies = [
  "higher-graphen-core",
  "higher-graphen-structure",
@@ -342,12 +392,28 @@ dependencies = [
 
 [[package]]
 name = "higher-graphen-structure"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28fcbeae0f2e7b7820bc8f288a446f82abfd68589a02b34ca2f29757d4e545c3"
+checksum = "0267c9f143e32d70f9e534d8ff1e6cbcc8f0009c47b3a1602d1ec9f0757ff4c4"
 dependencies = [
  "higher-graphen-core",
  "serde",
+]
+
+[[package]]
+name = "ignore"
+version = "0.4.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df0a7d5f105e76bda602bed0a44af048542d3c9af12ec35aaf16f106c6f34270"
+dependencies = [
+ "crossbeam-deque",
+ "globset",
+ "log",
+ "memchr",
+ "regex-automata",
+ "same-file",
+ "walkdir",
+ "winapi-util",
 ]
 
 [[package]]
@@ -398,6 +464,12 @@ dependencies = [
  "pkg-config",
  "vcpkg",
 ]
+
+[[package]]
+name = "log"
+version = "0.4.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "memchr"

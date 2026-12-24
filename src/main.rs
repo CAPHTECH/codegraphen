@@ -3,7 +3,7 @@
 use clap::{Parser, Subcommand};
 use codegraphen::{
     format, mcp, sync_repository_with_options, worktree, AnalyzerRegistry, CodeGraphQuery, Result,
-    SyncOptions,
+    SyncOptions, DEFAULT_IMPACT_MAX_CALLERS,
 };
 use serde_json::Value;
 use std::io::Read;
@@ -172,6 +172,66 @@ enum Command {
         /// Maximum reverse caller hop depth.
         #[arg(long, default_value_t = 3)]
         depth: usize,
+        /// Maximum definite callers before switching to dominator summarization.
+        #[arg(long, default_value_t = DEFAULT_IMPACT_MAX_CALLERS)]
+        max_callers: usize,
+        /// Always render compact dominator & boundary summary instead of full raw callers.
+        #[arg(long)]
+        summary: bool,
+    },
+    /// Compute a budgeted hierarchical overview powered by HigherGraphen projection.
+    Overview {
+        /// Optional seed symbol cell ID or short name to scope the neighborhood.
+        #[arg(long)]
+        seed: Option<String>,
+        /// Maximum BFS depth when `--seed` is provided.
+        #[arg(long, default_value_t = 2)]
+        depth: usize,
+        /// Maximum number of prioritized symbols to include.
+        #[arg(long, default_value_t = 25)]
+        budget: usize,
+        /// Show signature lines instead of `kind name`.
+        #[arg(long)]
+        signatures: bool,
+    },
+    /// Persist an accepted call/relation resolution and immediately upgrade the graph edge.
+    Resolve {
+        /// Caller cell identifier or short symbol name.
+        #[arg(long)]
+        from: String,
+        /// Resolved callee cell identifier or short symbol name.
+        #[arg(long)]
+        target: String,
+        /// Relation type to resolve.
+        #[arg(long, default_value = "calls")]
+        relation: String,
+        /// Optional human or workflow review notes.
+        #[arg(long)]
+        notes: Option<String>,
+    },
+    /// Remove a previously persisted accepted resolution and its materialized edge.
+    Unresolve {
+        /// Caller cell identifier or short symbol name (required unless `--key` is set).
+        #[arg(long)]
+        from: Option<String>,
+        /// Target cell identifier or short symbol name (required unless `--key` is set).
+        #[arg(long)]
+        target: Option<String>,
+        /// Relation type of the resolution.
+        #[arg(long, default_value = "calls")]
+        relation: String,
+        /// Optional direct resolution key to remove.
+        #[arg(long)]
+        key: Option<String>,
+    },
+    /// List persisted accepted resolutions in `hg_accepted_resolutions`.
+    Resolutions {
+        /// Optional caller symbol filter.
+        #[arg(long)]
+        from: Option<String>,
+        /// Optional relation type filter.
+        #[arg(long)]
+        relation: Option<String>,
     },
     /// Verify reachability (`forbidden`) or ordering (`always_before`) with HigherGraphen ModelChecker.
     Verify {
@@ -464,14 +524,79 @@ fn run() -> Result<()> {
                 );
             }
         }
-        Command::Impact { target, depth } => {
+        Command::Impact {
+            target,
+            depth,
+            max_callers,
+            summary,
+        } => {
             let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
             let query = CodeGraphQuery::open(&db_path)?;
-            let report = query.impact(&target, depth)?;
+            let report = query.impact_with_options(&target, depth, Some(max_callers), summary)?;
             if cli.json {
                 print_json(&report)?;
             } else {
                 println!("{}", format::format_impact(&report));
+            }
+        }
+        Command::Overview {
+            seed,
+            depth,
+            budget,
+            signatures,
+        } => {
+            let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
+            let query = CodeGraphQuery::open(&db_path)?;
+            let report = query.overview(seed.as_deref(), depth, budget)?;
+            if cli.json {
+                print_json(&report)?;
+            } else {
+                println!("{}", format::format_overview(&report, signatures));
+            }
+        }
+        Command::Resolve {
+            from,
+            target,
+            relation,
+            notes,
+        } => {
+            let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
+            let mut query = CodeGraphQuery::open(&db_path)?;
+            let res = query.accept_resolution(&from, &target, &relation, notes.as_deref())?;
+            if cli.json {
+                print_json(&res)?;
+            } else {
+                println!("{}", format::format_resolution_mutation(&res));
+            }
+        }
+        Command::Unresolve {
+            from,
+            target,
+            relation,
+            key,
+        } => {
+            let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
+            let mut query = CodeGraphQuery::open(&db_path)?;
+            let res = query.remove_resolution(
+                from.as_deref(),
+                target.as_deref(),
+                &relation,
+                key.as_deref(),
+            )?;
+            if cli.json {
+                print_json(&res)?;
+            } else {
+                println!("{}", format::format_resolution_mutation(&res));
+            }
+        }
+        Command::Resolutions { from, relation } => {
+            let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
+            let query = CodeGraphQuery::open(&db_path)?;
+            let records = query.list_resolutions(from.as_deref(), relation.as_deref())?;
+            if cli.json {
+                print_json(&records)?;
+            } else {
+                println!("{}", format::format_resolutions(&records));
             }
         }
         Command::Verify {

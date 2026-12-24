@@ -8,16 +8,19 @@ use crate::model::{
     ExtractedFile, ExtractedRelation, ParseWarning, RelationTarget, SymbolKind, SymbolPayload,
     SymbolRefTarget, SyncReport,
 };
-use crate::storage::{is_test_rel_path, CodeGraphDb, IndexedFileRecord, SyncCommit};
+use crate::storage::{
+    accepted_incidence_id, build_accepted_incidence, is_test_rel_path, CodeGraphDb,
+    IndexedFileRecord, SyncCommit,
+};
 use higher_graphen_core::{Confidence, Id, Provenance, SourceKind, SourceRef};
 use higher_graphen_structure::space::{
     Cell, CellQuery, DanglingPolicy, Incidence, IncidenceOrientation, IncidenceQuery, SpacePatch,
     SpaceReader, TraversalDirection,
 };
+use ignore::{DirEntry, WalkBuilder};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use walkdir::{DirEntry, WalkDir};
 
 /// Stable HigherGraphen `Space` identifier used by `codegraphen`.
 pub const CODE_SPACE_ID: &str = "space:codegraphen";
@@ -27,7 +30,7 @@ pub const UNRESOLVED_SOURCE_URI: &str = "codegraphen://unresolved";
 /// Bump whenever AST extraction, symbol IDs, edge semantics, context mapping, or
 /// storage schema change so existing `.codegraphen/index.db` files rebuild cleanly
 /// on the next sync.
-pub const EXTRACTOR_VERSION: &str = "3";
+pub const EXTRACTOR_VERSION: &str = "4";
 
 struct DiskFile {
     rel_path: String,
@@ -245,14 +248,73 @@ pub fn sync_repository_with_options(
         .map(|cell| cell.id)
         .collect();
 
+    let accepted_resolutions = db
+        .space_store()
+        .list_accepted_resolutions(&space_id, None, None)?;
+    let accepted_pairs: BTreeSet<(String, String, String)> = accepted_resolutions
+        .iter()
+        .map(|r| {
+            (
+                r.from_cell_id.as_str().to_owned(),
+                r.target_cell_id.as_str().to_owned(),
+                r.relation_type.clone(),
+            )
+        })
+        .collect();
+
     let mut needed_stubs: BTreeMap<Id, Cell> = BTreeMap::new();
     let mut new_incidences: BTreeMap<Id, Incidence> = BTreeMap::new();
     for extracted in &parsed_files {
         for rel in &extracted.relations {
-            let incs =
-                resolve_relation(&space_id, extracted, rel, &symbol_index, &mut needed_stubs)?;
+            let incs = resolve_relation(
+                &space_id,
+                extracted,
+                rel,
+                &symbol_index,
+                &accepted_pairs,
+                &mut needed_stubs,
+            )?;
             for inc in incs {
                 new_incidences.insert(inc.id.clone(), inc);
+            }
+        }
+    }
+
+    // Reconcile persisted accepted resolutions: materialize surviving resolutions and
+    // prune stale resolutions whose source or target symbol was deleted.
+    let mut stale_resolution_keys = Vec::new();
+    for res in &accepted_resolutions {
+        let from_alive = !doomed_cell_ids.contains(&res.from_cell_id)
+            && (keep_cell_ids.contains(&res.from_cell_id)
+                || (!needs_full_reindex
+                    && db.space_store().get_cell(&res.from_cell_id)?.is_some()));
+        let target_alive = !doomed_cell_ids.contains(&res.target_cell_id)
+            && (keep_cell_ids.contains(&res.target_cell_id)
+                || (!needs_full_reindex
+                    && db.space_store().get_cell(&res.target_cell_id)?.is_some()));
+        if from_alive && target_alive {
+            let inc = build_accepted_incidence(&space_id, res)?;
+            new_incidences.insert(inc.id.clone(), inc);
+            if res.relation_type == "calls" && !needs_full_reindex {
+                for poss_id in db.load_possible_calls_between(
+                    &space_id,
+                    res.from_cell_id.as_str(),
+                    res.target_cell_id.as_str(),
+                )? {
+                    drop_inc_ids.insert(poss_id);
+                }
+            }
+        } else {
+            stale_resolution_keys.push(res.resolution_key.clone());
+            if !needs_full_reindex {
+                let inc_id = accepted_incidence_id(
+                    res.from_cell_id.as_str(),
+                    res.target_cell_id.as_str(),
+                    &res.relation_type,
+                )?;
+                if db.space_store().get_incidence(&inc_id)?.is_some() {
+                    drop_inc_ids.insert(inc_id);
+                }
             }
         }
     }
@@ -334,6 +396,7 @@ pub fn sync_repository_with_options(
         skipped_files: &skipped_files,
         reset_all: needs_full_reindex,
         extractor_version: EXTRACTOR_VERSION,
+        stale_resolution_keys: &stale_resolution_keys,
     })?;
 
     let (_, unresolved_cells) = db.count_cells()?;
@@ -440,33 +503,21 @@ fn should_descend(entry: &DirEntry) -> bool {
         return true;
     }
     let name = entry.file_name().to_str().unwrap_or("");
-    if entry.file_type().is_dir() {
+    if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+        if name.starts_with('.') {
+            return false;
+        }
         return !matches!(
             name,
-            ".git"
-                | ".codegraphen"
-                | ".casegraphen"
-                | "target"
+            "target"
                 | "node_modules"
-                | ".venv"
                 | "venv"
                 | "__pycache__"
-                | ".pytest_cache"
-                | ".mypy_cache"
-                | ".ruff_cache"
-                | ".tox"
                 | "dist"
                 | "build"
                 | "out"
                 | "coverage"
-                | ".next"
-                | ".nuxt"
-                | ".svelte-kit"
                 | "vendor"
-                | ".gradle"
-                | ".idea"
-                | ".build"
-                | ".swiftpm"
                 | "Pods"
                 | "DerivedData"
         );
@@ -550,13 +601,20 @@ fn scan_files(
 ) -> Result<(BTreeMap<String, DiskFile>, BTreeMap<String, usize>)> {
     let mut files = BTreeMap::new();
     let mut unindexed: BTreeMap<String, usize> = BTreeMap::new();
-    for entry in WalkDir::new(repo_root)
-        .sort_by_file_name()
-        .into_iter()
-        .filter_entry(should_descend)
-    {
+    let mut walker = WalkBuilder::new(repo_root);
+    walker
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(false)
+        .git_exclude(true)
+        .ignore(false)
+        .parents(false)
+        .require_git(false)
+        .sort_by_file_name(|a, b| a.cmp(b))
+        .filter_entry(should_descend);
+    for entry in walker.build() {
         let entry = entry.map_err(|err| CodeGraphenError::Io(std::io::Error::other(err)))?;
-        if !entry.file_type().is_file() {
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
         let Some(analyzer) = registry.analyzer_for_path(entry.path()) else {
@@ -636,7 +694,6 @@ enum ResolveOutcome {
 struct SymbolEntry {
     id: Id,
     rel_path: String,
-    crate_prefix: String,
     cell_type: String,
     qualified_name: String,
     is_test: bool,
@@ -776,38 +833,18 @@ impl SymbolIndex {
         // 1. Honor file-local `use` / import aliases first (e.g. `use crate::alpha::compute as run_compute;`).
         if !target.is_method_call && !target.name.contains("::") {
             if let Some(aliased) = import_aliases.get(&target.name) {
-                let alias_short = aliased.rsplit("::").next().unwrap_or(aliased);
-                let mut alias_cands = self.candidates_for_name(aliased, |e| {
-                    e.language_family == caller_lang_family && is_callable(&e.cell_type)
-                });
-                if alias_cands.len() > 1 {
-                    if let Some((prefix, _)) = aliased.rsplit_once("::") {
-                        let mod_suffix = format!("{}.rs", prefix.replace("::", "/"));
-                        let mod_dir_suffix = format!("{}/mod.rs", prefix.replace("::", "/"));
-                        let by_mod: Vec<&SymbolEntry> = alias_cands
-                            .iter()
-                            .copied()
-                            .filter(|e| {
-                                e.rel_path == mod_suffix
-                                    || e.rel_path.ends_with(&format!("/{mod_suffix}"))
-                                    || e.rel_path == mod_dir_suffix
-                                    || e.rel_path.ends_with(&format!("/{mod_dir_suffix}"))
-                                    || e.rel_path
-                                        .contains(&format!("/{}/", prefix.replace("::", "/")))
-                            })
-                            .collect();
-                        if !by_mod.is_empty() {
-                            alias_cands = by_mod;
+                if is_external_stdlib_path(aliased) {
+                    return ResolveOutcome::Unresolved;
+                }
+                let alias_cands = self.resolve_qualified_callables(aliased, caller_lang_family);
+                match pick_outcome(&alias_cands, caller_rel_path, caller_is_test) {
+                    ResolveOutcome::Unresolved => {
+                        // Explicit import from an external crate or unindexed module must never
+                        // fall through and mis-bind to an unrelated local symbol of the same name.
+                        if aliased.contains("::") {
+                            return ResolveOutcome::Unresolved;
                         }
                     }
-                }
-                if alias_cands.is_empty() && alias_short != target.name {
-                    alias_cands = self.candidates_for_name(alias_short, |e| {
-                        e.language_family == caller_lang_family && is_callable(&e.cell_type)
-                    });
-                }
-                match pick_outcome(&alias_cands, caller_rel_path, caller_is_test) {
-                    ResolveOutcome::Unresolved => {}
                     other => return other,
                 }
             }
@@ -826,6 +863,8 @@ impl SymbolIndex {
             })
             .unwrap_or_default();
 
+        // 2. `self.method(...)` or `Self::assoc(...)` -> bind to the enclosing type first,
+        // then same-file fallback, then unique non-generic inherited method on a base class.
         if target.is_self_call {
             if let Some(ref owner) = target.owner_type {
                 let own_methods: Vec<&SymbolEntry> = all_short
@@ -833,55 +872,188 @@ impl SymbolIndex {
                     .copied()
                     .filter(|e| e.matches_type_method(owner, short))
                     .collect();
-                match pick_outcome(&own_methods, caller_rel_path, caller_is_test) {
-                    ResolveOutcome::Unresolved => {}
-                    other => return other,
+                let outcome = pick_outcome(&own_methods, caller_rel_path, caller_is_test);
+                if !matches!(outcome, ResolveOutcome::Unresolved) {
+                    return outcome;
                 }
             }
+            let same_file: Vec<&SymbolEntry> = all_short
+                .iter()
+                .copied()
+                .filter(|e| e.rel_path == caller_rel_path)
+                .collect();
+            let same_file_outcome = pick_outcome(&same_file, caller_rel_path, caller_is_test);
+            if !matches!(same_file_outcome, ResolveOutcome::Unresolved) {
+                return same_file_outcome;
+            }
+            if is_generic_method_name(short) {
+                return ResolveOutcome::Unresolved;
+            }
+            return pick_outcome(&all_short, caller_rel_path, caller_is_test);
         }
 
+        // 3. Qualified calls (`std::fs::write`, `fs::write`, `formatter::write`, `Store::new`, `super::leaf`).
+        if target.name.contains("::") {
+            let expanded = expand_leading_module_alias(&target.name, import_aliases);
+            if is_external_stdlib_path(&expanded) {
+                return ResolveOutcome::Unresolved;
+            }
+            if let Some(rest) = expanded.strip_prefix("self::") {
+                let rest_short = rest.rsplit("::").next().unwrap_or(rest);
+                let same_file: Vec<&SymbolEntry> = self
+                    .by_short_name
+                    .get(rest_short)
+                    .map(|list| {
+                        list.iter()
+                            .filter(|e| {
+                                e.language_family == caller_lang_family
+                                    && is_callable(&e.cell_type)
+                                    && e.rel_path == caller_rel_path
+                                    && (e.qualified_name == rest
+                                        || e.qualified_name.ends_with(&format!("::{rest}"))
+                                        || rest == rest_short)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                return pick_outcome(&same_file, caller_rel_path, caller_is_test);
+            }
+            if let Some(rest) = expanded.strip_prefix("super::") {
+                let rest_short = rest.rsplit("::").next().unwrap_or(rest);
+                let caller_dir = parent_dir(caller_rel_path);
+                let grand_dir = parent_dir(caller_dir);
+                let super_cands: Vec<&SymbolEntry> = self
+                    .by_short_name
+                    .get(rest_short)
+                    .map(|list| {
+                        list.iter()
+                            .filter(|e| {
+                                e.language_family == caller_lang_family
+                                    && is_callable(&e.cell_type)
+                                    && (e.rel_path == caller_rel_path
+                                        || parent_dir(&e.rel_path) == caller_dir
+                                        || (!caller_dir.is_empty()
+                                            && parent_dir(&e.rel_path) == grand_dir))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                return pick_outcome(&super_cands, caller_rel_path, caller_is_test);
+            }
+            if let Some(ref recv_ty) = target.receiver_type_hint {
+                let typed: Vec<&SymbolEntry> = all_short
+                    .iter()
+                    .copied()
+                    .filter(|e| {
+                        e.matches_type_method(recv_ty, short)
+                            || e.qualified_name == expanded
+                            || e.qualified_name.ends_with(&format!("::{expanded}"))
+                    })
+                    .collect();
+                return pick_outcome(&typed, caller_rel_path, caller_is_test);
+            }
+            let qual_cands = self.resolve_qualified_callables(&expanded, caller_lang_family);
+            return pick_outcome(&qual_cands, caller_rel_path, caller_is_test);
+        }
+
+        // 4. Typed receiver method call (`recv.method(...)` where `recv`'s type was inferred).
         if let Some(ref recv_ty) = target.receiver_type_hint {
             let recv_methods: Vec<&SymbolEntry> = all_short
                 .iter()
                 .copied()
                 .filter(|e| e.matches_type_method(recv_ty, short))
                 .collect();
-            match pick_outcome(&recv_methods, caller_rel_path, caller_is_test) {
-                ResolveOutcome::Unresolved => {}
-                other => return other,
+            let outcome = pick_outcome(&recv_methods, caller_rel_path, caller_is_test);
+            if !matches!(outcome, ResolveOutcome::Unresolved) {
+                return outcome;
             }
+            if is_generic_method_name(short) || is_stdlib_concrete_type(recv_ty) {
+                return ResolveOutcome::Unresolved;
+            }
+            // If a trait object / generic receiver had no exact type-method match, allow
+            // non-generic methods with multiple local candidates to surface as `possible_calls`
+            // (never promoting to a confirmed `calls` edge for a mismatched receiver type).
+            let fallback = pick_outcome(&all_short, caller_rel_path, caller_is_test);
+            return match fallback {
+                ResolveOutcome::Ambiguous(ids) => ResolveOutcome::Ambiguous(ids),
+                _ => ResolveOutcome::Unresolved,
+            };
         }
 
-        if target.name.contains("::") {
-            let qual_cands = self.candidates_for_name(&target.name, |e| {
-                e.language_family == caller_lang_family && is_callable(&e.cell_type)
-            });
-            match pick_outcome(&qual_cands, caller_rel_path, caller_is_test) {
-                ResolveOutcome::Unresolved => {}
-                other => return other,
+        // 5. Untyped method call (`recv.method(...)` with unknown receiver type).
+        if target.is_method_call {
+            if is_generic_method_name(short) {
+                return ResolveOutcome::Unresolved;
             }
+            return pick_outcome(&all_short, caller_rel_path, caller_is_test);
         }
 
-        if !target.is_method_call {
-            let same_file: Vec<&SymbolEntry> = all_short
-                .iter()
-                .copied()
-                .filter(|e| e.rel_path == caller_rel_path)
+        // 6. Bare unqualified function call (`foo(...)`).
+        let same_file: Vec<&SymbolEntry> = all_short
+            .iter()
+            .copied()
+            .filter(|e| e.rel_path == caller_rel_path)
+            .collect();
+        if same_file.len() == 1 {
+            return ResolveOutcome::Unique(same_file[0].id.clone());
+        }
+
+        // A bare cross-file call `foo()` invokes a free function, not an unrelated struct method.
+        let free_fns: Vec<&SymbolEntry> = all_short
+            .iter()
+            .copied()
+            .filter(|e| e.cell_type == "code.function")
+            .collect();
+        if !free_fns.is_empty() {
+            return pick_outcome(&free_fns, caller_rel_path, caller_is_test);
+        }
+        ResolveOutcome::Unresolved
+    }
+
+    fn resolve_qualified_callables(
+        &self,
+        qualified: &str,
+        caller_lang_family: &str,
+    ) -> Vec<&SymbolEntry> {
+        let clean = qualified.strip_prefix("crate::").unwrap_or(qualified);
+        let short = clean.rsplit("::").next().unwrap_or(clean);
+        let Some(cands) = self.by_short_name.get(short) else {
+            return Vec::new();
+        };
+        let callable: Vec<&SymbolEntry> = cands
+            .iter()
+            .filter(|e| e.language_family == caller_lang_family && is_callable(&e.cell_type))
+            .collect();
+        if !clean.contains("::") {
+            return callable;
+        }
+        let suffix = format!("::{clean}");
+        let by_qual: Vec<&SymbolEntry> = callable
+            .iter()
+            .copied()
+            .filter(|e| e.qualified_name == clean || e.qualified_name.ends_with(&suffix))
+            .collect();
+        if !by_qual.is_empty() {
+            return by_qual;
+        }
+        if let Some((mod_prefix, _)) = clean.rsplit_once("::") {
+            let last_seg = mod_prefix.rsplit("::").next().unwrap_or(mod_prefix);
+            if last_seg
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_uppercase())
+            {
+                return callable
+                    .into_iter()
+                    .filter(|e| e.matches_type_method(last_seg, short))
+                    .collect();
+            }
+            return callable
+                .into_iter()
+                .filter(|e| rel_path_matches_module(&e.rel_path, mod_prefix))
                 .collect();
-            if same_file.len() == 1 {
-                return ResolveOutcome::Unique(same_file[0].id.clone());
-            }
         }
-
-        let outcome = pick_outcome(&all_short, caller_rel_path, caller_is_test);
-        if matches!(outcome, ResolveOutcome::Ambiguous(_))
-            && target.is_method_call
-            && target.receiver_type_hint.is_none()
-            && is_generic_method_name(short)
-        {
-            return ResolveOutcome::Unresolved;
-        }
-        outcome
+        Vec::new()
     }
 
     fn candidates_for_name<'a, F>(&'a self, name: &str, pred: F) -> Vec<&'a SymbolEntry>
@@ -900,18 +1072,72 @@ impl SymbolIndex {
         };
         if name.contains("::") {
             let suffix = format!("::{name}");
-            let matched: Vec<&SymbolEntry> = cands
+            return cands
                 .iter()
                 .filter(|e| {
                     pred(e) && (e.qualified_name == name || e.qualified_name.ends_with(&suffix))
                 })
                 .collect();
-            if !matched.is_empty() {
-                return matched;
-            }
         }
         cands.iter().filter(|e| pred(e)).collect()
     }
+}
+
+fn is_external_stdlib_path(path: &str) -> bool {
+    matches!(path, "std" | "core" | "alloc")
+        || path.starts_with("std::")
+        || path.starts_with("core::")
+        || path.starts_with("alloc::")
+}
+
+fn is_stdlib_concrete_type(ty: &str) -> bool {
+    matches!(
+        ty,
+        "String"
+            | "Vec"
+            | "VecDeque"
+            | "HashMap"
+            | "HashSet"
+            | "BTreeMap"
+            | "BTreeSet"
+            | "Path"
+            | "PathBuf"
+            | "File"
+            | "OsStr"
+            | "OsString"
+            | "Duration"
+            | "Instant"
+            | "SystemTime"
+            | "Option"
+            | "Result"
+            | "BufReader"
+            | "BufWriter"
+    )
+}
+
+fn expand_leading_module_alias(name: &str, import_aliases: &BTreeMap<String, String>) -> String {
+    if let Some((first, rest)) = name.split_once("::") {
+        if let Some(target) = import_aliases.get(first) {
+            return format!("{target}::{rest}");
+        }
+    }
+    name.to_owned()
+}
+
+fn rel_path_matches_module(rel_path: &str, mod_prefix: &str) -> bool {
+    let mod_path = mod_prefix.replace("::", "/");
+    let stem = rel_path
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(rel_path);
+    stem == mod_path
+        || stem.ends_with(&format!("/{mod_path}"))
+        || stem == format!("{mod_path}/mod")
+        || stem.ends_with(&format!("/{mod_path}/mod"))
+        || stem == format!("{mod_path}/lib")
+        || stem.ends_with(&format!("/{mod_path}/lib"))
+        || stem == format!("{mod_path}/index")
+        || stem.ends_with(&format!("/{mod_path}/index"))
 }
 
 fn is_generic_method_name(name: &str) -> bool {
@@ -932,7 +1158,11 @@ fn is_generic_method_name(name: &str) -> bool {
             | "deref"
             | "drop"
             | "as_ref"
+            | "as_mut"
             | "as_str"
+            | "as_slice"
+            | "as_bytes"
+            | "as_deref"
             | "to_string"
             | "len"
             | "is_empty"
@@ -941,13 +1171,55 @@ fn is_generic_method_name(name: &str) -> bool {
             | "next"
             | "push"
             | "pop"
+            | "insert"
+            | "remove"
+            | "get"
+            | "get_mut"
+            | "set"
+            | "clear"
+            | "retain"
+            | "drain"
+            | "sort"
+            | "sort_by"
+            | "dedup"
+            | "truncate"
+            | "reverse"
+            | "first"
+            | "last"
+            | "min"
+            | "max"
+            | "clamp"
+            | "count"
+            | "sum"
+            | "zip"
+            | "chain"
+            | "enumerate"
+            | "take"
+            | "skip"
             | "extend"
             | "collect"
             | "unwrap"
+            | "unwrap_or"
+            | "unwrap_or_else"
+            | "unwrap_or_default"
             | "expect"
             | "ok"
+            | "ok_or"
+            | "ok_or_else"
             | "err"
+            | "is_some"
+            | "is_none"
+            | "is_ok"
+            | "is_err"
             | "map"
+            | "map_err"
+            | "flat_map"
+            | "filter_map"
+            | "for_each"
+            | "inspect"
+            | "peek"
+            | "copied"
+            | "cloned"
             | "and_then"
             | "or_else"
             | "filter"
@@ -966,6 +1238,24 @@ fn is_generic_method_name(name: &str) -> bool {
             | "to_vec"
             | "to_lowercase"
             | "to_uppercase"
+            | "write"
+            | "write_all"
+            | "write_str"
+            | "write_fmt"
+            | "read"
+            | "read_to_string"
+            | "flush"
+            | "close"
+            | "open"
+            | "parse"
+            | "chars"
+            | "bytes"
+            | "lines"
+            | "display"
+            | "exists"
+            | "is_file"
+            | "is_dir"
+            | "parent"
     )
 }
 
@@ -1001,20 +1291,9 @@ fn pick_outcome(
     if let Some(best) = pick_best(cands, caller_rel_path, caller_is_test) {
         return ResolveOutcome::Unique(best);
     }
-    let mut pool = filter_prod_candidates(cands, caller_rel_path, caller_is_test);
+    let pool = filter_prod_candidates(cands, caller_rel_path, caller_is_test);
     if pool.is_empty() {
         return ResolveOutcome::Unresolved;
-    }
-    if pool.len() > 1 {
-        let caller_crate = crate_prefix(caller_rel_path);
-        let same_crate: Vec<&SymbolEntry> = pool
-            .iter()
-            .copied()
-            .filter(|e| e.crate_prefix == caller_crate)
-            .collect();
-        if !same_crate.is_empty() {
-            pool = same_crate;
-        }
     }
     let mut ids: Vec<Id> = pool.into_iter().map(|e| e.id.clone()).collect();
     ids.sort();
@@ -1044,55 +1323,11 @@ fn pick_best(cands: &[&SymbolEntry], caller_rel_path: &str, caller_is_test: bool
         return Some(same_file[0].id.clone());
     }
 
-    let caller_dir = parent_dir(caller_rel_path);
-    let same_dir: Vec<&SymbolEntry> = pool
-        .iter()
-        .copied()
-        .filter(|e| parent_dir(&e.rel_path) == caller_dir)
-        .collect();
-    if same_dir.len() == 1 {
-        return Some(same_dir[0].id.clone());
-    }
-
-    let caller_crate = crate_prefix(caller_rel_path);
-    let same_crate: Vec<&SymbolEntry> = pool
-        .iter()
-        .copied()
-        .filter(|e| e.crate_prefix == caller_crate)
-        .collect();
-    if same_crate.len() == 1 {
-        return Some(same_crate[0].id.clone());
-    }
     None
 }
 
 fn is_callable(cell_type: &str) -> bool {
     matches!(cell_type, "code.function" | "code.method")
-}
-
-fn crate_prefix(rel_path: &str) -> String {
-    let mut parts = rel_path.split('/');
-    let Some(first) = parts.next() else {
-        return "root".to_owned();
-    };
-    if matches!(
-        first,
-        "crates"
-            | "tools"
-            | "examples"
-            | "packages"
-            | "apps"
-            | "services"
-            | "modules"
-            | "cmd"
-            | "internal"
-            | "libs"
-    ) {
-        if let Some(second) = parts.next() {
-            return format!("{first}/{second}");
-        }
-    }
-    "root".to_owned()
 }
 
 fn parent_dir(rel_path: &str) -> &str {
@@ -1116,7 +1351,6 @@ fn build_symbol_index(
         {
             continue;
         }
-        let prefix = crate_prefix(&row.source_uri);
         let fam = existing_files
             .get(&row.source_uri)
             .map(|rec| language_family(&rec.language))
@@ -1125,7 +1359,6 @@ fn build_symbol_index(
             index.insert(SymbolEntry {
                 id,
                 rel_path: row.source_uri.clone(),
-                crate_prefix: prefix,
                 cell_type: row.cell_type.clone(),
                 qualified_name: row.label.clone(),
                 is_test: row.is_test || is_test_rel_path(&row.source_uri),
@@ -1143,7 +1376,6 @@ fn build_symbol_index(
                 index.insert(SymbolEntry {
                     id,
                     rel_path: file.rel_path.clone(),
-                    crate_prefix: crate_prefix(&file.rel_path),
                     cell_type: sym.kind.cell_type().to_owned(),
                     qualified_name: sym.qualified_name.clone(),
                     is_test: sym.is_test,
@@ -1160,6 +1392,7 @@ fn resolve_relation(
     extracted: &ExtractedFile,
     rel: &ExtractedRelation,
     index: &SymbolIndex,
+    accepted_pairs: &BTreeSet<(String, String, String)>,
     needed_stubs: &mut BTreeMap<Id, Cell>,
 ) -> Result<Vec<Incidence>> {
     let from_id = Id::new(rel.from_id.clone())?;
@@ -1225,6 +1458,13 @@ fn resolve_relation(
                         let conf = Confidence::new((1.0 / cands.len() as f64).clamp(0.05, 0.95))?;
                         let mut out = Vec::with_capacity(cands.len());
                         for cand_id in cands {
+                            if accepted_pairs.contains(&(
+                                rel.from_id.clone(),
+                                cand_id.as_str().to_owned(),
+                                "calls".to_owned(),
+                            )) {
+                                continue;
+                            }
                             let inc_id = Id::new(format!(
                                 "inc:{}:possible_calls:{}->{}",
                                 extracted.rel_path, rel.from_id, cand_id

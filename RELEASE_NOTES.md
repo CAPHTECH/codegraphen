@@ -1,5 +1,57 @@
 # Release Notes
 
+## v0.4.0
+
+Integrates `higher-graphen v0.10.0` (`core`, `structure`, `projection`,
+`reasoning`, `store-sqlite` — all resolved from crates.io) with hub-symbol
+dominator summarization, budgeted architectural overviews, persistent accepted
+resolutions, SQLite schema v2 storage compression, `.gitignore` + dot-directory
+filtering, and cross-module call-resolution precision hardening:
+
+- **Hub-symbol Dominator summarization (`impact` / `codegraph_impact`)**:
+  - Uses `higher_graphen_structure::space::analyze_subgraph_in` directly on
+    `SqliteSpaceStore`.
+  - Added `--max-callers <N>` (default `30`) and `--summary` on `impact` CLI and
+    `codegraph_impact` MCP tool.
+  - Extended `ImpactReport` with `dominator_summary`, `boundary_summary`,
+    `truncated_callers`, `total_prod_callers`, and `total_test_callers`.
+  - High-fanin hubs like `Id::new` (`558` callers) collapse from `~6,988` raw
+    impact tokens (`~264,135` `rg`+files tokens) to **`~313` tokens** (**95.5%**
+    reduction vs raw impact; **99.9%** vs `rg`+files).
+- **Budgeted hierarchical overview (`overview` / `codegraph_overview`)**:
+  - Uses `higher_graphen_projection::project_budgeted_in` directly on
+    `SqliteSpaceStore` with optional `--seed`, `--depth` (default `2`),
+    `--budget` (default `25`), and `--signatures`.
+  - Surfaces prioritized defined hub/boundary symbols alongside explicit
+    `loss_metrics` (`included / total`, `coverage_ratio`, `omitted_count`,
+    `information_loss`) in **`~643` tokens** for a 6,176-symbol repository
+    (**99.9%** reduction vs reading 181 `.rs` files).
+- **Persistent accepted resolutions (`resolve` / `unresolve` / `resolutions` CLI & `codegraph_resolve` MCP tool)**:
+  - Stores confirmed edge resolutions in `hg_accepted_resolutions` via
+    `SqliteSpaceStore::{upsert_accepted_resolution, remove_accepted_resolution, list_accepted_resolutions}`.
+  - Immediately materializes the definite edge and removes matching
+    `possible_calls` edges so `ambiguous_call_resolution` obstructions clear
+    immediately.
+  - Incremental `sync` and full reindexes honor surviving accepted resolutions
+    and automatically prune stale entries when either endpoint symbol is deleted.
+- **SQLite schema v2 compression & batched frontier (`store-sqlite 0.10.0`)**:
+  - Bumped `EXTRACTOR_VERSION = "4"` so existing v0.3.0 databases rebuild
+    automatically into schema v2 (`provenance_json = NULL` for standard
+    provenance, `has_undirected = 0` fast-path, batched BFS frontier reads).
+  - Reduced SQLite DB size on `higher-graphen` from `74.48 MB` to **`67.72 MB`**
+    (`-9.1%`).
+- **Field-report hardening (`.gitignore`, dot-dirs & call-resolution precision)**:
+  - File discovery now uses `ignore` to honor `.gitignore` / `.git/info/exclude`
+    and skips all hidden dot-directories (e.g. `.codex/`, `.claude/`,
+    `.gemini/`, `.codegraphen/`, `.git/`) by default.
+  - Hardened cross-module call resolution so qualified external/stdlib calls
+    (`std::fs::write`, `fs::write`), imported stdlib aliases, untyped generic
+    stdlib methods (`.write()`, `.collect()`, `.any()`, `.insert()`, `.extend()`),
+    and ambiguous multi-module bare calls never mis-bind as confirmed `calls`
+    edges to unrelated modules — eliminating cross-module caller/impact
+    contamination while preserving all true direct, multi-hop, OOP inheritance,
+    and test callers.
+
 ## v0.3.0
 
 Adopts HigherGraphen's persistent SQLite adapter (`higher-graphen-store-sqlite

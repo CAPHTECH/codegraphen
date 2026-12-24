@@ -27,11 +27,12 @@ unrelated languages).
 
 The primary performance goal of `codegraphen` is minimizing **AI agent token
 consumption** while preserving exact call-graph, test-caller, and specification
-context. All measurements below were collected with `v0.3.0` (`--release` on
+context. All measurements below were collected with `v0.4.0` (`--release` on
 Linux, backed by [`higher-graphen-store-sqlite`](https://crates.io/crates/higher-graphen-store-sqlite)
-`0.9.1`) on [`CAPHTECH/higher-graphen`](https://github.com/CAPHTECH/higher-graphen)
-(`317` files including `.rs`, `.md`, and `.xry`; `6,031` defined symbols,
-`790` unresolved stubs, `28,879` incidences). Exact figures depend on hardware
+`0.10.0`) on [`CAPHTECH/higher-graphen`](https://github.com/CAPHTECH/higher-graphen)
+(`v0.10.0`: `317` indexed files including `.rs`, `.md`, and `.xry` with
+`.gitignore` and hidden dot-directories excluded; `6,176` defined symbols,
+`1,018` unresolved stubs, `29,088` incidences). Exact figures depend on hardware
 and repository size.
 
 ### AI Agent Token Consumption Reduction
@@ -42,26 +43,33 @@ files in full:
 
 | Task | Baseline (`rg` + files) | `codegraphen` | Reduction |
 | --- | ---: | ---: | ---: |
-| File structure survey (`outline --signatures` on `patch.rs`) | ~4,526 tok (1 file) | ~426 tok | **90.6%** (10.6x) |
-| Symbol context + 2-hop callers (`brief validate_cell_references`) | ~9,758 tok (`rg` + 2 files) | ~492 tok | **95.0%** (19.8x) |
-| Symbol survey (`brief --signatures validate_cell_references`) | ~9,758 tok (`rg` + 2 files) | ~277 tok | **97.2%** (35.2x) |
-| Change impact incl. tests & specs (`impact apply_patch --depth 2`) | ~21,900 tok (`rg` + 6 files) | ~335 tok | **98.5%** (65.4x) |
-| Multi-hop call path (`path run_architecture_input_lift insert_cell`) | ~14,595 tok (`rg` + 2 files) | ~63 tok | **99.6%** (231.7x) |
-| Reachability verification (`verify --from ... --target ...`) | ~14,595 tok (`rg` + 2 files) | ~88 tok | **99.4%** (165.9x) |
-| **Combined (4 independent tasks: outline + brief + impact + path)** | **~50,779 tok** | **~1,316 tok** (`~1,101` w/ `--signatures`) | **97.4%** (38.6x) / **97.8%** (46.1x) |
+| File structure survey (`outline store/patch.rs --signatures`) | ~4,526 tok (1 file) | ~426 tok | **90.6%** (10.6x) |
+| Symbol context + 2-hop callers (`brief validate_cell_references`) | ~9,758 tok (`rg` + 2 files) | ~475 tok | **95.1%** (20.5x) |
+| Symbol survey (`brief --signatures validate_cell_references`) | ~9,758 tok (`rg` + 2 files) | ~260 tok | **97.3%** (37.5x) |
+| Change impact incl. tests & specs (`impact apply_patch --depth 2`) | ~23,442 tok (`rg` + 6 files) | ~379 tok | **98.4%** (61.9x) |
+| Hub-symbol impact summary (`impact Id::new --depth 2 --summary`, 558 callers) | ~264,135 tok (`rg` + 70 files) / ~6,988 tok (raw impact) | ~313 tok | **99.9%** (843.9x) / **95.5%** (22.3x vs raw) |
+| Budgeted repo overview (`overview --budget 25`, 6,176 symbols) | ~557,351 tok (181 `.rs` files) | ~643 tok | **99.9%** (866.8x) |
+| Seeded neighborhood overview (`overview --seed apply_patch --depth 2 --budget 25`) | ~23,442 tok (`rg` + 6 files) | ~803 tok | **96.6%** (29.2x) |
+| Multi-hop call path (`path run_architecture_input_lift insert_cell`) | ~35,255 tok (`rg` + 7 files) | ~63 tok | **99.8%** (559.6x) |
+| Reachability verification (`verify --from ... --target ...`) | ~35,255 tok (`rg` + 7 files) | ~88 tok | **99.8%** (400.6x) |
+| **Combined (4 core tasks: outline + brief + impact + path)** | **~72,981 tok** | **~1,343 tok** (`~1,128` w/ `--signatures`) | **98.2%** (54.3x) / **98.5%** (64.7x) |
 
 Outputs stay compact without sacrificing recall because `codegraphen` returns
 exact symbol snippets (or signatures only via `--signatures`), elides repeated
-same-file paths, groups multi-hop callers by file, and bundles production
-callers, test callers (including macro calls), linked specs, and HigherGraphen
-obstructions into a single `impact` response instead of dumping full files.
+same-file paths, groups multi-hop callers by file, summarizes high-fanin hub
+symbols via HigherGraphen's local dominator analytics (`analyze_subgraph_in`),
+caps broad architectural surveys with explicit information-loss accounting
+(`project_budgeted_in`), and bundles production callers, test callers (including
+macro calls), linked specs, and HigherGraphen obstructions into a single
+`impact` response instead of dumping full files.
 
-### Indexing & Sync Latency
+### Indexing, Storage & Sync Latency
 
-| Operation | Time |
+| Operation / Metric | Value |
 | --- | ---: |
-| Cold full `index` (parallel parsing + atomic `SpacePatch` on `SqliteSpaceStore`) | ~2.2 s |
-| Incremental no-op `sync` (SHA-256 fast-path, median of 3 runs) | ~7.9 ms |
+| SQLite index size (`higher-graphen-store-sqlite 0.10.0` schema v2) | 67.72 MB (`-9.1%` vs v0.3.0's 74.48 MB) |
+| Cold full `index` (parallel parsing + atomic `SpacePatch` on `SqliteSpaceStore`) | ~2.25 s |
+| Incremental no-op `sync` (SHA-256 fast-path, median of 3 runs) | ~9.2 ms |
 
 ### Warm MCP Query Latency
 
@@ -70,17 +78,16 @@ savings add only milliseconds of latency):
 
 | Tool | Time |
 | --- | ---: |
-| `codegraph_outline` | ~0.1 ms |
-| `codegraph_brief` (`depth: 2`) | ~3.2 ms |
-| `codegraph_search` | ~4.5 ms |
-| `codegraph_impact` (`depth: 2`) | ~6.6 ms |
-| `codegraph_path` (HigherGraphen `reachable_in`) | ~9.2 ms |
-| `codegraph_verify` (HigherGraphen `ModelChecker` on `SqliteSpaceStore`) | ~25 ms |
-| `codegraph_audit` (`IncidenceConsistencyEngine`) | ~34 ms |
-
-Running `ModelChecker` directly on `SqliteSpaceStore` avoids loading the full
-relation graph into RAM, making `codegraph_verify` **4.7x faster** than v0.2.1
-(`~116 ms` → `~25 ms`).
+| `codegraph_outline` | ~0.14 ms |
+| `codegraph_brief` (`depth: 2`) | ~3.5 ms |
+| `codegraph_search` | ~4.6 ms |
+| `codegraph_impact` (`depth: 2` on `apply_patch`) | ~6.1 ms |
+| `codegraph_path` (HigherGraphen `reachable_in` w/ batched frontier) | ~13.1 ms |
+| `codegraph_verify` (HigherGraphen `ModelChecker` on `SqliteSpaceStore`) | ~28.7 ms |
+| `codegraph_audit` (`IncidenceConsistencyEngine`) | ~33.9 ms |
+| `codegraph_impact` (`depth: 2`, `--summary` on 558-caller hub `Id::new`) | ~39.2 ms |
+| `codegraph_overview` (`seed: apply_patch`, `depth: 2`, `budget: 25`) | ~64.6 ms |
+| `codegraph_overview` (whole-space `budget: 25`) | ~152 ms |
 
 ## Install
 
@@ -110,7 +117,7 @@ cargo binstall codegraphen
 cargo install codegraphen
 
 # From GitHub
-cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.3.0
+cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.4.0
 ```
 
 ## Upgrading
@@ -136,17 +143,18 @@ cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.3.0
 3. **Automatic index rebuild & migration**
    `codegraphen` stores an `extractor_version` in `hg_meta` inside
    `.codegraphen/index.db`. Whenever a release changes AST extraction, symbol
-   IDs, edge semantics, or storage schema (including upgrading from v0.2.x to
-   v0.3.0's `higher-graphen-store-sqlite` `hg_*` tables), the next `sync`,
-   `mcp --auto-sync`, or `hook` call automatically performs a transactional
-   rebuild and drops legacy tables — no manual `rm -rf .codegraphen` is
-   required. Strict parse failures preserve the prior index and version until
-   the broken file is fixed. (Git worktrees skip seeding from a stale
-   main-worktree DB and rebuild cleanly.)
+   IDs, edge semantics, or storage schema (including upgrading from v0.3.0 to
+   v0.4.0's `higher-graphen-store-sqlite 0.10.0` schema v2 compression and
+   `.gitignore`/dot-directory filtering), the next `sync`, `mcp --auto-sync`,
+   or `hook` call automatically performs a transactional rebuild — no manual
+   `rm -rf .codegraphen` is required. Strict parse failures preserve the prior
+   index and version until the broken file is fixed. (Git worktrees skip
+   seeding from a stale main-worktree DB and rebuild cleanly.)
 
 4. **Update agent instructions (when new tools are added)**
    Refresh the `codegraphen` section in `CLAUDE.md`, `AGENTS.md`, or your
-   editor rules so agents know to use newer tools such as `codegraph_impact`,
+   editor rules so agents know to use newer tools such as `codegraph_overview`,
+   `codegraph_impact` (with `summary` / `max_callers`), `codegraph_resolve`,
    `codegraph_verify`, and `codegraph_audit`.
 
 ## Build
@@ -155,12 +163,17 @@ cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.3.0
 cargo build --release
 ```
 
-## Storage Layout
+## Storage Layout & Exclusions
 
 By default, `codegraphen` stores its SQLite index at `<repo>/.codegraphen/index.db`
 and automatically writes `.codegraphen/.gitignore` containing `*` so local index
 artifacts stay untracked even if a repository forgets to add `.codegraphen/` to
 its root `.gitignore`. Override the location anytime with `--db <path>`.
+
+File discovery respects `.gitignore` rules (including nested `.gitignore` and
+`.git/info/exclude`) and automatically skips hidden dot-directories (such as
+`.git/`, `.codegraphen/`, `.codex/`, `.claude/`, `.gemini/`, `.venv/`) and
+common build output folders (`target/`, `node_modules/`, `dist/`, `build/`).
 
 ## CLI Usage
 
@@ -174,6 +187,8 @@ codegraphen sync /path/to/repo
 codegraphen sync --lenient /path/to/repo
 
 # Query commands (pass --repo <path> or --db <path> outside the repo root)
+codegraphen --repo /path/to/repo overview --budget 25
+codegraphen --repo /path/to/repo overview --seed InMemorySpaceStore::apply_patch --depth 2 --budget 25 --signatures
 codegraphen --repo /path/to/repo search apply_patch
 codegraphen --repo /path/to/repo search apply_patch --context spec
 codegraphen --repo /path/to/repo outline store/patch.rs --signatures
@@ -181,6 +196,11 @@ codegraphen --repo /path/to/repo context InMemorySpaceStore::apply_patch
 codegraphen --repo /path/to/repo context apply_patch insert_cell --signatures
 codegraphen --repo /path/to/repo brief validate_cell_references --depth 3
 codegraphen --repo /path/to/repo impact InMemorySpaceStore::apply_patch --depth 2
+codegraphen --repo /path/to/repo impact Id::new --depth 2 --summary
+codegraphen --repo /path/to/repo impact Id::new --depth 2 --max-callers 30
+codegraphen --repo /path/to/repo resolve --from run --target A::validate --notes "confirmed concrete dispatch"
+codegraphen --repo /path/to/repo resolutions
+codegraphen --repo /path/to/repo unresolve --from run --target A::validate
 codegraphen --repo /path/to/repo verify --from run_architecture_input_lift --target InMemorySpaceStore::insert_cell
 codegraphen --repo /path/to/repo audit --check-test-coverage
 codegraphen --repo /path/to/repo callers validate_cell_references --depth 3
@@ -277,13 +297,15 @@ coding agents prefer `codegraphen` over broad `rg` scans and full-file reads:
 ````markdown
 ## Code Navigation (`codegraphen`)
 
-Prefer `codegraphen` (MCP tools or CLI) over `rg` + reading entire files when
-locating definitions, assessing change impact, verifying call-graph invariants,
-or exploring architecture:
+Prefer `codegraphen` (MCP tools or CLI) over `rg` + reading entire files —
+especially **before design and before editing** so you scope architectural
+dependencies and blast radius early with minimal tokens:
 
+- **Explore architecture first**: use `codegraph_overview` (`budget: 25`, optional `seed` + `depth` + `signatures_only`) to get a budgeted map of key hub/boundary symbols with explicit coverage & information-loss metrics.
 - **Locate**: use `codegraph_search` (with optional `context: "code" | "test" | "spec"`) / `codegraph_outline` (with `signatures_only: true` / `--signatures`) before opening files.
 - **Inspect**: use `codegraph_brief` or `codegraph_context` (`signatures_only: true` for broad surveys) to read exact snippets alongside immediate callers and callees.
-- **Change impact**: use `codegraph_impact` before editing symbols — it returns definite prod callers, definite test callers (including macro calls), non-definite candidates (`possible_calls`, `references`, `trait_dispatch`), linked spec/doc sections, and HigherGraphen `Obstruction`s (`status: closed | open_with_obstructions`).
+- **Change impact before editing**: use `codegraph_impact` (`summary: true` or `max_callers: 30` for high-fanin hub symbols) — it returns definite prod callers, definite test callers (including macro calls), dominator/boundary summaries on hubs, non-definite candidates (`possible_calls`, `references`, `trait_dispatch`), linked spec/doc sections, and HigherGraphen `Obstruction`s (`status: closed | open_with_obstructions`).
+- **Confirm ambiguous calls**: when you verify a non-definite call edge, persist it with `codegraph_resolve` (`action: "accept" | "remove" | "list"`) so obstructions clear immediately and survive subsequent syncs.
 - **Verify & audit**: use `codegraph_verify` (reachability / `always_before` invariants via `ModelChecker`), `codegraph_cycles`, and `codegraph_audit` (`IncidenceConsistencyEngine`).
 - **Git worktrees & repos**: pass `repo: "<repo_or_worktree_path>"` to MCP tools when the target is a different repository or linked git worktree (or run the CLI inside that worktree) so queries hit its isolated `.codegraphen/index.db`.
 - **Fallback**: when `codegraph_impact` reports `open_with_obstructions`, inspect the listed candidates/obstructions (or use targeted `rg` for unindexed extensions); read files directly only for non-code files or exact surrounding edit context.

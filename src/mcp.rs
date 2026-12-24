@@ -5,6 +5,7 @@ use crate::analyzer::AnalyzerRegistry;
 use crate::error::{CodeGraphenError, Result};
 use crate::format;
 use crate::query::CodeGraphQuery;
+use crate::reasoning::DEFAULT_IMPACT_MAX_CALLERS;
 use crate::sync::{sync_repository_with_options, SyncOptions};
 use crate::worktree;
 use serde_json::{json, Value};
@@ -243,6 +244,20 @@ fn query_for<'a>(state: &'a mut ServerState, target_db: &Path) -> Result<&'a Cod
         .ok_or_else(|| CodeGraphenError::InvalidInput("failed to open query cache".to_owned()))
 }
 
+fn query_for_mut<'a>(
+    state: &'a mut ServerState,
+    target_db: &Path,
+) -> Result<&'a mut CodeGraphQuery> {
+    if !state.queries.contains_key(target_db) {
+        let opened = CodeGraphQuery::open(target_db)?;
+        state.queries.insert(target_db.to_path_buf(), opened);
+    }
+    state
+        .queries
+        .get_mut(target_db)
+        .ok_or_else(|| CodeGraphenError::InvalidInput("failed to open query cache".to_owned()))
+}
+
 fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<String> {
     let (target_repo, target_db) = resolve_target(state, args)?;
 
@@ -305,6 +320,39 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
     }
 
     maybe_auto_sync(state, target_repo.as_deref(), &target_db)?;
+
+    if name == "codegraph_resolve" {
+        let action = req_str(args, "action")?;
+        let query = query_for_mut(state, &target_db)?;
+        return match action {
+            "accept" => {
+                let from = req_str(args, "from")?;
+                let target = req_str(args, "target")?;
+                let relation = opt_str(args, "relation").unwrap_or("calls");
+                let notes = opt_str(args, "notes");
+                let res = query.accept_resolution(from, target, relation, notes)?;
+                Ok(format::format_resolution_mutation(&res))
+            }
+            "remove" => {
+                let from = opt_str(args, "from");
+                let target = opt_str(args, "target");
+                let relation = opt_str(args, "relation").unwrap_or("calls");
+                let key = opt_str(args, "key");
+                let res = query.remove_resolution(from, target, relation, key)?;
+                Ok(format::format_resolution_mutation(&res))
+            }
+            "list" => {
+                let from = opt_str(args, "from");
+                let relation = opt_str(args, "relation");
+                let records = query.list_resolutions(from, relation)?;
+                Ok(format::format_resolutions(&records))
+            }
+            other => Err(CodeGraphenError::InvalidInput(format!(
+                "invalid `action` {other:?}: expected \"accept\", \"remove\", or \"list\""
+            ))),
+        };
+    }
+
     let query = query_for(state, &target_db)?;
 
     match name {
@@ -397,8 +445,19 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
         "codegraph_impact" => {
             let target = req_str(args, "target")?;
             let depth = opt_usize(args, "depth", 3);
-            let report = query.impact(target, depth)?;
+            let max_callers = opt_usize(args, "max_callers", DEFAULT_IMPACT_MAX_CALLERS);
+            let summary = opt_bool(args, "summary", false);
+            let report = query.impact_with_options(target, depth, Some(max_callers), summary)?;
             Ok(format::format_impact(&report))
+        }
+        "codegraph_overview" => {
+            let seed = opt_str(args, "seed");
+            let depth = opt_usize(args, "depth", 2);
+            let budget = opt_usize(args, "budget", 25);
+            let signatures_only =
+                opt_bool(args, "signatures_only", false) || opt_bool(args, "signatures", false);
+            let report = query.overview(seed, depth, budget)?;
+            Ok(format::format_overview(&report, signatures_only))
         }
         "codegraph_verify" => {
             let from = req_str(args, "from")?;
@@ -615,15 +674,48 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "codegraph_impact",
-            "description": "Guaranteed impact report combining definite prod/test callers, ambiguous/reference/trait candidates, spec links, and HigherGraphen obstructions.",
+            "description": "Guaranteed impact report combining definite prod/test callers, hub-symbol dominator summarization, ambiguous/reference/trait candidates, spec links, and HigherGraphen obstructions.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "repo": repo_prop(),
                     "target": { "type": "string" },
-                    "depth": { "type": "integer" }
+                    "depth": { "type": "integer" },
+                    "max_callers": { "type": "integer" },
+                    "summary": { "type": "boolean" }
                 },
                 "required": ["target"]
+            }
+        },
+        {
+            "name": "codegraph_overview",
+            "description": "Budgeted hierarchical code-graph overview powered by HigherGraphen projection with explicit coverage and information-loss metrics.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": repo_prop(),
+                    "seed": { "type": "string" },
+                    "depth": { "type": "integer" },
+                    "budget": { "type": "integer" },
+                    "signatures_only": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "codegraph_resolve",
+            "description": "Persist, remove, or list accepted call/relation resolutions in hg_accepted_resolutions and immediately upgrade matching possible_calls edges.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": repo_prop(),
+                    "action": { "type": "string", "enum": ["accept", "remove", "list"] },
+                    "from": { "type": "string" },
+                    "target": { "type": "string" },
+                    "relation": { "type": "string" },
+                    "notes": { "type": "string" },
+                    "key": { "type": "string" }
+                },
+                "required": ["action"]
             }
         },
         {

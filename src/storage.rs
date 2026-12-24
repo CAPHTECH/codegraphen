@@ -3,15 +3,22 @@
 //! and single-JOIN queries avoiding N+1 overhead.
 
 use crate::error::{CodeGraphenError, Result};
-use crate::model::{HopNode, RelationEdge, SearchHit, SymbolPayload};
-use higher_graphen_core::{Id, Provenance};
-use higher_graphen_store_sqlite::SqliteSpaceStore;
+use crate::model::{
+    HopNode, RelationEdge, ResolutionMutationResult, ResolutionRecord, SearchHit, SymbolPayload,
+};
+use higher_graphen_core::{Confidence, Id, Provenance, ReviewStatus, SourceKind, SourceRef};
+use higher_graphen_store_sqlite::{AcceptedResolution, SqliteSpaceStore};
 use higher_graphen_structure::space::{
     Incidence, IncidenceOrientation, Space, SpacePatch, SpacePatchReceipt,
 };
 use rusqlite::{params, OptionalExtension};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::str::FromStr;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Synthetic `SourceRef.uri` assigned to incidences materialized from accepted resolutions.
+pub const ACCEPTED_RESOLUTION_URI: &str = "codegraphen://accepted";
 
 /// Tracked file watermark stored in SQLite.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -79,6 +86,8 @@ pub struct SyncCommit<'a> {
     pub reset_all: bool,
     /// Extractor format version persisted in `hg_meta.extractor_version`.
     pub extractor_version: &'a str,
+    /// Accepted resolution keys whose source or target cell no longer exists and must be pruned.
+    pub stale_resolution_keys: &'a [String],
 }
 
 /// SQL expression computing a cell's primary HigherGraphen context ID.
@@ -243,7 +252,8 @@ impl CodeGraphDb {
         unresolved_uri: &str,
     ) -> Result<Vec<Incidence>> {
         let mut stmt = self.store.connection().prepare(
-            "SELECT i.inc_id, i.space_id, i.from_cell_id, i.to_cell_id, i.relation_type, i.orientation, i.weight, i.provenance_json
+            "SELECT i.inc_id, i.space_id, i.from_cell_id, i.to_cell_id, i.relation_type, i.orientation, i.weight,
+                    i.source_kind, i.source_uri, i.source_local_id, i.confidence, i.provenance_json
              FROM hg_incidences i
              JOIN hg_cells c ON c.cell_id = i.to_cell_id
              WHERE i.space_id = ?1 AND c.source_uri = ?2
@@ -259,11 +269,28 @@ impl CodeGraphDb {
                 row.get::<_, String>(5)?,
                 row.get::<_, Option<f64>>(6)?,
                 row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<f64>>(10)?,
+                row.get::<_, Option<String>>(11)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (inc_id, sp_id, from_id, to_id, rel, orient, weight, prov_json) = row?;
+            let (
+                inc_id,
+                sp_id,
+                from_id,
+                to_id,
+                rel,
+                orient,
+                weight,
+                src_kind,
+                src_uri,
+                src_local,
+                conf,
+                prov_json,
+            ) = row?;
             let orientation = if orient == "undirected" {
                 IncidenceOrientation::Undirected
             } else {
@@ -271,7 +298,24 @@ impl CodeGraphDb {
             };
             let provenance: Option<Provenance> = match prov_json {
                 Some(raw) => serde_json::from_str(&raw).ok(),
-                None => None,
+                None => match (src_kind, conf) {
+                    (Some(kind_raw), Some(conf_val)) => SourceKind::from_str(&kind_raw)
+                        .ok()
+                        .zip(Confidence::new(conf_val).ok())
+                        .map(|(kind, confidence)| {
+                            Provenance::new(
+                                SourceRef {
+                                    kind,
+                                    uri: src_uri,
+                                    title: None,
+                                    captured_at: None,
+                                    source_local_id: src_local,
+                                },
+                                confidence,
+                            )
+                        }),
+                    _ => None,
+                },
             };
             out.push(Incidence {
                 id: Id::new(inc_id)?,
@@ -967,6 +1011,10 @@ impl CodeGraphDb {
                 higher_graphen_core::CoreError::storage_failure("sidecar_updates", err.to_string())
             })?;
 
+            for key in commit.stale_resolution_keys {
+                tx.remove_accepted_resolution(&space_id, key)?;
+            }
+
             tx.set_meta("unindexed_extensions", &unindexed_json)?;
             tx.set_meta("skipped_files", &skipped_json)?;
             tx.set_meta("extractor_version", commit.extractor_version)?;
@@ -975,6 +1023,285 @@ impl CodeGraphDb {
             Ok(receipt)
         })?;
         Ok(receipt)
+    }
+
+    /// Enriches a single cell ID into a [`HopNode`] using `hg_cells` + `symbol_payloads`.
+    pub fn load_hop_node_meta(
+        &self,
+        cell_id: &str,
+        depth: usize,
+        via_relation: String,
+    ) -> Result<HopNode> {
+        let sql = format!(
+            "SELECT COALESCE(p.kind, CASE WHEN {IS_UNRESOLVED_EXPR} THEN 'unresolved' ELSE c.cell_type END),
+                    COALESCE(c.label, c.cell_id),
+                    p.rel_path,
+                    p.start_line,
+                    p.end_line,
+                    {IS_UNRESOLVED_EXPR}
+             FROM hg_cells c
+             LEFT JOIN symbol_payloads p ON p.cell_id = c.cell_id
+             WHERE c.cell_id = ?1"
+        );
+        let row = self
+            .store
+            .connection()
+            .query_row(&sql, params![cell_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, i64>(5)? != 0,
+                ))
+            })
+            .optional()?;
+        let (kind, label, rel_path, start_line, end_line, unresolved) = row.unwrap_or_else(|| {
+            (
+                "unknown".to_owned(),
+                cell_id.to_owned(),
+                None,
+                None,
+                None,
+                false,
+            )
+        });
+        Ok(HopNode {
+            id: cell_id.to_owned(),
+            kind,
+            label,
+            rel_path,
+            start_line: start_line.map(|v| v.max(0) as usize),
+            end_line: end_line.map(|v| v.max(0) as usize),
+            depth,
+            via_relation,
+            unresolved,
+        })
+    }
+
+    /// Finds `possible_calls` incidence IDs between a specific caller/callee pair.
+    pub fn load_possible_calls_between(
+        &self,
+        space_id: &Id,
+        from_cell_id: &str,
+        to_cell_id: &str,
+    ) -> Result<Vec<Id>> {
+        load_possible_calls_between_conn(
+            self.store.connection(),
+            space_id,
+            from_cell_id,
+            to_cell_id,
+        )
+    }
+
+    /// Persists an accepted resolution in `hg_accepted_resolutions` and immediately upgrades
+    /// the edge in `SqliteSpaceStore`, removing any matching `possible_calls` edge between the pair.
+    pub fn accept_resolution(
+        &mut self,
+        space_id: &Id,
+        from: &str,
+        target: &str,
+        relation_type: &str,
+        notes: Option<&str>,
+    ) -> Result<ResolutionMutationResult> {
+        let relation = relation_type.trim();
+        if relation.is_empty() {
+            return Err(CodeGraphenError::InvalidInput(
+                "relation must not be empty".to_owned(),
+            ));
+        }
+        let from_id_str = self.resolve_target_cell(from)?;
+        let target_id_str = self.resolve_target_cell(target)?;
+        let from_id = Id::new(from_id_str.clone())?;
+        let target_id = Id::new(target_id_str.clone())?;
+        let key = accepted_resolution_key(&from_id_str, &target_id_str, relation);
+        let mut resolution = AcceptedResolution::new(
+            space_id.clone(),
+            key.clone(),
+            from_id,
+            target_id,
+            relation,
+            Confidence::new(1.0)?,
+            ReviewStatus::Accepted,
+            current_utc_timestamp(),
+        );
+        if let Some(raw_notes) = notes {
+            let trimmed = raw_notes.trim();
+            if !trimmed.is_empty() {
+                resolution = resolution.with_notes(trimmed);
+            }
+        }
+        let accepted_inc = build_accepted_incidence(space_id, &resolution)?;
+
+        let cleared_possible_edges = self.store.with_transaction(|tx| {
+            tx.upsert_accepted_resolution(&resolution)?;
+            let mut patch = SpacePatch::new(space_id.clone());
+            let mut cleared = 0usize;
+            if relation == "calls" {
+                let possible_ids = load_possible_calls_between_conn(
+                    tx.connection(),
+                    space_id,
+                    &from_id_str,
+                    &target_id_str,
+                )
+                .map_err(|err| {
+                    higher_graphen_core::CoreError::storage_failure(
+                        "load_possible_calls",
+                        err.to_string(),
+                    )
+                })?;
+                cleared = possible_ids.len();
+                for inc_id in possible_ids {
+                    patch = patch.remove_incidence(inc_id);
+                }
+            }
+            patch = patch.upsert_incidence(accepted_inc);
+            tx.apply_space_patch(patch)?;
+            Ok(cleared)
+        })?;
+
+        let record = self.enrich_resolution(&resolution)?;
+        Ok(ResolutionMutationResult {
+            action: "accepted".to_owned(),
+            resolution_key: key,
+            changed: true,
+            cleared_possible_edges,
+            record: Some(record),
+        })
+    }
+
+    /// Removes a persisted accepted resolution and its materialized accepted incidence.
+    pub fn remove_resolution(
+        &mut self,
+        space_id: &Id,
+        from: Option<&str>,
+        target: Option<&str>,
+        relation_type: &str,
+        resolution_key: Option<&str>,
+    ) -> Result<ResolutionMutationResult> {
+        let key = if let Some(raw_key) = resolution_key {
+            let trimmed = raw_key.trim();
+            if trimmed.is_empty() {
+                return Err(CodeGraphenError::InvalidInput(
+                    "resolution key must not be empty".to_owned(),
+                ));
+            }
+            trimmed.to_owned()
+        } else {
+            let from_q = from.ok_or_else(|| {
+                CodeGraphenError::InvalidInput(
+                    "provide either `--key` or both `--from` and `--target`".to_owned(),
+                )
+            })?;
+            let target_q = target.ok_or_else(|| {
+                CodeGraphenError::InvalidInput(
+                    "provide either `--key` or both `--from` and `--target`".to_owned(),
+                )
+            })?;
+            let from_id = self
+                .resolve_target_cell(from_q)
+                .unwrap_or_else(|_| from_q.trim().to_owned());
+            let target_id = self
+                .resolve_target_cell(target_q)
+                .unwrap_or_else(|_| target_q.trim().to_owned());
+            accepted_resolution_key(&from_id, &target_id, relation_type.trim())
+        };
+
+        let existing = self.store.get_accepted_resolution(space_id, &key)?;
+        let record = match &existing {
+            Some(res) => Some(self.enrich_resolution(res)?),
+            None => None,
+        };
+        let removed = self.store.with_transaction(|tx| {
+            let deleted = tx.remove_accepted_resolution(space_id, &key)?;
+            if let Some(ref res) = existing {
+                let inc_id = accepted_incidence_id(
+                    res.from_cell_id.as_str(),
+                    res.target_cell_id.as_str(),
+                    &res.relation_type,
+                )
+                .map_err(|err| {
+                    higher_graphen_core::CoreError::storage_failure(
+                        "accepted_inc_id",
+                        err.to_string(),
+                    )
+                })?;
+                let exists: Option<i64> = tx
+                    .connection()
+                    .query_row(
+                        "SELECT 1 FROM hg_incidences WHERE space_id = ?1 AND inc_id = ?2",
+                        params![space_id.as_str(), inc_id.as_str()],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|err| {
+                        higher_graphen_core::CoreError::storage_failure(
+                            "check_accepted_inc",
+                            err.to_string(),
+                        )
+                    })?;
+                if exists.is_some() {
+                    tx.apply_space_patch(
+                        SpacePatch::new(space_id.clone()).remove_incidence(inc_id),
+                    )?;
+                }
+            }
+            Ok(deleted)
+        })?;
+
+        Ok(ResolutionMutationResult {
+            action: "removed".to_owned(),
+            resolution_key: key,
+            changed: removed,
+            cleared_possible_edges: 0,
+            record,
+        })
+    }
+
+    /// Lists persistent accepted resolutions enriched with symbol metadata.
+    pub fn list_resolutions(
+        &self,
+        space_id: &Id,
+        from: Option<&str>,
+        relation_type: Option<&str>,
+    ) -> Result<Vec<ResolutionRecord>> {
+        let from_id = match from {
+            Some(q) => Some(Id::new(self.resolve_target_cell(q)?)?),
+            None => None,
+        };
+        let rel = relation_type.map(str::trim).filter(|s| !s.is_empty());
+        let rows = self
+            .store
+            .list_accepted_resolutions(space_id, from_id.as_ref(), rel)?;
+        rows.iter().map(|res| self.enrich_resolution(res)).collect()
+    }
+
+    fn enrich_resolution(&self, res: &AcceptedResolution) -> Result<ResolutionRecord> {
+        let from_info = self.load_cell_info(res.from_cell_id.as_str())?;
+        let from_payload = self.load_payload(res.from_cell_id.as_str())?;
+        let target_info = self.load_cell_info(res.target_cell_id.as_str())?;
+        let target_payload = self.load_payload(res.target_cell_id.as_str())?;
+        Ok(ResolutionRecord {
+            resolution_key: res.resolution_key.clone(),
+            from_cell_id: res.from_cell_id.as_str().to_owned(),
+            from_label: from_info
+                .map(|i| i.label)
+                .unwrap_or_else(|| res.from_cell_id.as_str().to_owned()),
+            from_path: from_payload.as_ref().map(|p| p.rel_path.clone()),
+            from_line: from_payload.as_ref().map(|p| p.start_line),
+            target_cell_id: res.target_cell_id.as_str().to_owned(),
+            target_label: target_info
+                .map(|i| i.label)
+                .unwrap_or_else(|| res.target_cell_id.as_str().to_owned()),
+            target_path: target_payload.as_ref().map(|p| p.rel_path.clone()),
+            target_line: target_payload.as_ref().map(|p| p.start_line),
+            relation_type: res.relation_type.clone(),
+            confidence: res.confidence.value(),
+            review_status: res.review_status.as_str().to_owned(),
+            notes: res.notes.clone(),
+            updated_at: res.updated_at.clone(),
+        })
     }
 
     /// Loads counts of unrecognized file extensions recorded on the last sync.
@@ -1347,6 +1674,106 @@ fn row_to_payload(row: &rusqlite::Row<'_>) -> rusqlite::Result<SymbolPayload> {
         snippet: row.get(9)?,
         is_test: row.get::<_, i64>(10)? != 0,
     })
+}
+
+/// Computes the canonical `hg_accepted_resolutions` key for a `(from, target, relation)` tuple.
+#[must_use]
+pub fn accepted_resolution_key(
+    from_cell_id: &str,
+    target_cell_id: &str,
+    relation_type: &str,
+) -> String {
+    format!("{relation_type}:{from_cell_id}->{target_cell_id}")
+}
+
+/// Computes the canonical HigherGraphen incidence ID for a materialized accepted resolution.
+pub fn accepted_incidence_id(
+    from_cell_id: &str,
+    target_cell_id: &str,
+    relation_type: &str,
+) -> Result<Id> {
+    Ok(Id::new(format!(
+        "inc:accepted:{relation_type}:{from_cell_id}->{target_cell_id}"
+    ))?)
+}
+
+/// Materializes an [`AcceptedResolution`] into a directed HigherGraphen [`Incidence`].
+pub fn build_accepted_incidence(
+    space_id: &Id,
+    resolution: &AcceptedResolution,
+) -> Result<Incidence> {
+    let inc_id = accepted_incidence_id(
+        resolution.from_cell_id.as_str(),
+        resolution.target_cell_id.as_str(),
+        &resolution.relation_type,
+    )?;
+    let mut prov = Provenance::new(
+        SourceRef::new(SourceKind::Code)
+            .with_uri(ACCEPTED_RESOLUTION_URI)?
+            .with_source_local_id(&resolution.resolution_key)?,
+        resolution.confidence,
+    )
+    .with_review_status(resolution.review_status);
+    if let Some(ref notes) = resolution.notes {
+        if !notes.trim().is_empty() {
+            prov = prov.with_notes(notes.clone())?;
+        }
+    }
+    Ok(Incidence::new(
+        inc_id,
+        space_id.clone(),
+        resolution.from_cell_id.clone(),
+        resolution.target_cell_id.clone(),
+        resolution.relation_type.clone(),
+        IncidenceOrientation::Directed,
+    )
+    .with_provenance(prov))
+}
+
+fn load_possible_calls_between_conn(
+    conn: &rusqlite::Connection,
+    space_id: &Id,
+    from_cell_id: &str,
+    to_cell_id: &str,
+) -> Result<Vec<Id>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT inc_id FROM hg_incidences
+         WHERE space_id = ?1 AND from_cell_id = ?2 AND to_cell_id = ?3 AND relation_type = 'possible_calls'
+         ORDER BY inc_id",
+    )?;
+    let rows = stmt.query_map(
+        params![space_id.as_str(), from_cell_id, to_cell_id],
+        |row| row.get::<_, String>(0),
+    )?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(Id::new(row?)?);
+    }
+    Ok(out)
+}
+
+fn current_utc_timestamp() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    // Civil date from Unix days (Howard Hinnant algorithm).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 pub(crate) fn is_test_rel_path(rel_path: &str) -> bool {

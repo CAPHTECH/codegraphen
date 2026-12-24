@@ -1,8 +1,9 @@
 //! Shared ultra-compact text formatters for CLI and MCP tool responses.
 
 use crate::model::{
-    AuditReport, CallPathResult, HopNode, ImpactReport, RelationEdge, SearchHit, SymbolBrief,
-    SymbolContext, SymbolPayload, VerifyReport,
+    AuditReport, CallPathResult, HopNode, ImpactReport, OverviewReport, RelationEdge,
+    ResolutionMutationResult, ResolutionRecord, SearchHit, SymbolBrief, SymbolContext,
+    SymbolPayload, VerifyReport,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -186,30 +187,60 @@ pub fn format_impact(report: &ImpactReport) -> String {
         report.target_label, report.coverage_status
     );
 
-    let _ = write!(
-        out,
-        "\nprod callers ({}):",
-        report.definite_prod_callers.len()
-    );
-    if !report.definite_prod_callers.is_empty() {
+    if report.truncated_callers > 0 {
+        let total_prod = report
+            .total_prod_callers
+            .max(report.definite_prod_callers.len());
+        let total_test = report
+            .total_test_callers
+            .max(report.definite_test_callers.len());
         let _ = write!(
             out,
-            "\n{}",
-            format_hops_grouped(&report.definite_prod_callers)
+            "\nsummary: {total_prod} prod callers, {total_test} test callers ({} raw callers omitted)",
+            report.truncated_callers
         );
-    }
+        if !report.dominator_summary.is_empty() {
+            let _ = write!(out, "\ndominators ({}):", report.dominator_summary.len());
+            for node in &report.dominator_summary {
+                let dloc = fmt_loc(node.rel_path.as_deref(), node.start_line);
+                let dom_tag = node
+                    .via_relation
+                    .strip_prefix("dominates:")
+                    .map(|n| format!(" [dom {n}]"))
+                    .unwrap_or_default();
+                let _ = write!(out, "\n  {} ({dloc}) d{}{dom_tag}", node.label, node.depth);
+            }
+        }
+        if !report.boundary_summary.is_empty() {
+            let _ = write!(out, "\nboundary ({}):", report.boundary_summary.len());
+            let _ = write!(out, "\n{}", format_hops_grouped(&report.boundary_summary));
+        }
+    } else {
+        let _ = write!(
+            out,
+            "\nprod callers ({}):",
+            report.definite_prod_callers.len()
+        );
+        if !report.definite_prod_callers.is_empty() {
+            let _ = write!(
+                out,
+                "\n{}",
+                format_hops_grouped(&report.definite_prod_callers)
+            );
+        }
 
-    let _ = write!(
-        out,
-        "\ntest callers ({}):",
-        report.definite_test_callers.len()
-    );
-    if !report.definite_test_callers.is_empty() {
         let _ = write!(
             out,
-            "\n{}",
-            format_hops_grouped(&report.definite_test_callers)
+            "\ntest callers ({}):",
+            report.definite_test_callers.len()
         );
+        if !report.definite_test_callers.is_empty() {
+            let _ = write!(
+                out,
+                "\n{}",
+                format_hops_grouped(&report.definite_test_callers)
+            );
+        }
     }
 
     if !report.candidate_callers.is_empty() {
@@ -259,6 +290,124 @@ pub fn format_impact(report: &ImpactReport) -> String {
         );
         for cand in &report.completion_candidates {
             let _ = write!(out, "\n  - {}", cand.suggested_structure.summary);
+        }
+    }
+    out
+}
+
+/// Formats a budgeted hierarchical overview ultra-compactly with explicit loss metrics.
+#[must_use]
+pub fn format_overview(report: &OverviewReport, signatures_only: bool) -> String {
+    let scope = match (&report.seed_label, report.depth) {
+        (Some(label), Some(depth)) => format!("seed: {label}, d<={depth}"),
+        (Some(label), None) => format!("seed: {label}"),
+        _ => "space".to_owned(),
+    };
+    let cov_pct = report.loss_metrics.coverage_ratio * 100.0;
+    let mut out = format!(
+        "overview [{scope}] | {}/{} ({cov_pct:.1}%, {} omitted)",
+        report.loss_metrics.included, report.loss_metrics.total, report.loss_metrics.omitted_count
+    );
+    if !report.loss_metrics.information_loss.is_empty() {
+        let _ = write!(
+            out,
+            "\nloss: {}",
+            report.loss_metrics.information_loss.join("; ")
+        );
+    }
+    if report.entries.is_empty() {
+        out.push_str("\n(no symbols)");
+        return out;
+    }
+    for entry in &report.entries {
+        let loc = fmt_loc(entry.rel_path.as_deref(), entry.start_line);
+        let mut tags = Vec::new();
+        if entry.is_seed {
+            tags.push("seed");
+        }
+        if entry.is_boundary {
+            tags.push("bnd");
+        }
+        if entry.unresolved {
+            tags.push("unres");
+        }
+        let tag_str = if tags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", tags.join(","))
+        };
+        let depth_str = entry.depth.map(|d| format!(" d{d}")).unwrap_or_default();
+        if signatures_only {
+            let sig = entry.signature.as_deref().unwrap_or(&entry.label);
+            let _ = write!(
+                out,
+                "\n  {}.{tag_str} ({loc}){depth_str} deg={} {sig}",
+                entry.priority_rank + 1,
+                entry.connectivity
+            );
+        } else {
+            let _ = write!(
+                out,
+                "\n  {}.{tag_str} {} [{}] ({loc}){depth_str} deg={}",
+                entry.priority_rank + 1,
+                entry.label,
+                entry.kind,
+                entry.connectivity
+            );
+        }
+    }
+    out
+}
+
+/// Formats the result of accepting or removing a persistent resolution.
+#[must_use]
+pub fn format_resolution_mutation(res: &ResolutionMutationResult) -> String {
+    if res.action == "accepted" {
+        let mut out = if let Some(ref rec) = res.record {
+            let fl = fmt_loc(rec.from_path.as_deref(), rec.from_line);
+            let tl = fmt_loc(rec.target_path.as_deref(), rec.target_line);
+            format!(
+                "accepted [{}]: {} ({fl}) -> {} ({tl})",
+                rec.relation_type, rec.from_label, rec.target_label
+            )
+        } else {
+            format!("accepted: {}", res.resolution_key)
+        };
+        if res.cleared_possible_edges > 0 {
+            let _ = write!(
+                out,
+                " | cleared {} possible_calls edge(s)",
+                res.cleared_possible_edges
+            );
+        }
+        if let Some(notes) = res.record.as_ref().and_then(|r| r.notes.as_deref()) {
+            let _ = write!(out, "\nnotes: {notes}");
+        }
+        out
+    } else if res.changed {
+        format!("removed resolution: {}", res.resolution_key)
+    } else {
+        format!("resolution not found: {}", res.resolution_key)
+    }
+}
+
+/// Formats the list of persistent accepted resolutions.
+#[must_use]
+pub fn format_resolutions(records: &[ResolutionRecord]) -> String {
+    if records.is_empty() {
+        return "no accepted resolutions".to_owned();
+    }
+    let mut out = format!("accepted resolutions ({}):", records.len());
+    for rec in records {
+        let fl = fmt_loc(rec.from_path.as_deref(), rec.from_line);
+        let tl = fmt_loc(rec.target_path.as_deref(), rec.target_line);
+        let _ = write!(
+            out,
+            "\n  [{}] {} ({fl}) -> {} ({tl}) | key={}",
+            rec.relation_type, rec.from_label, rec.target_label, rec.resolution_key
+        );
+        if let Some(ref notes) = rec.notes {
+            let _ = write!(out, " | notes: {notes}");
         }
     }
     out

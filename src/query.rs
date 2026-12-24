@@ -3,8 +3,9 @@
 
 use crate::error::{CodeGraphenError, Result};
 use crate::model::{
-    AuditReport, CallPathResult, CycleWitness, GraphStats, HopNode, ImpactReport, SearchHit,
-    SymbolBrief, SymbolContext, SymbolPayload, VerifyReport,
+    AuditReport, CallPathResult, CycleWitness, GraphStats, HopNode, ImpactReport, OverviewReport,
+    ResolutionMutationResult, ResolutionRecord, SearchHit, SymbolBrief, SymbolContext,
+    SymbolPayload, VerifyReport,
 };
 use crate::reasoning;
 use crate::storage::CodeGraphDb;
@@ -184,6 +185,69 @@ impl CodeGraphQuery {
     /// ambiguous/reference/trait candidates, spec links, obstructions, and completions).
     pub fn impact(&self, target: &str, max_depth: usize) -> Result<ImpactReport> {
         reasoning::compute_impact(&self.db, &self.space_id, target, max_depth)
+    }
+
+    /// Computes a guaranteed HigherGraphen impact report with optional hub-symbol dominator
+    /// summarization (`max_callers` cap and/or `--summary` mode).
+    pub fn impact_with_options(
+        &self,
+        target: &str,
+        max_depth: usize,
+        max_callers: Option<usize>,
+        summary: bool,
+    ) -> Result<ImpactReport> {
+        reasoning::compute_impact_with_options(
+            &self.db,
+            &self.space_id,
+            target,
+            max_depth,
+            max_callers,
+            summary,
+        )
+    }
+
+    /// Computes a budgeted hierarchical overview via `higher_graphen_projection::project_budgeted_in`.
+    pub fn overview(
+        &self,
+        seed: Option<&str>,
+        depth: usize,
+        budget: usize,
+    ) -> Result<OverviewReport> {
+        reasoning::compute_overview(&self.db, &self.space_id, seed, depth, budget)
+    }
+
+    /// Persists an accepted resolution and immediately upgrades the edge in `SqliteSpaceStore`.
+    pub fn accept_resolution(
+        &mut self,
+        from: &str,
+        target: &str,
+        relation_type: &str,
+        notes: Option<&str>,
+    ) -> Result<ResolutionMutationResult> {
+        self.db
+            .accept_resolution(&self.space_id, from, target, relation_type, notes)
+    }
+
+    /// Removes a persisted accepted resolution and its materialized accepted edge.
+    pub fn remove_resolution(
+        &mut self,
+        from: Option<&str>,
+        target: Option<&str>,
+        relation_type: &str,
+        resolution_key: Option<&str>,
+    ) -> Result<ResolutionMutationResult> {
+        self.db
+            .remove_resolution(&self.space_id, from, target, relation_type, resolution_key)
+    }
+
+    /// Lists persistent accepted resolutions optionally filtered by caller and/or relation type.
+    pub fn list_resolutions(
+        &self,
+        from: Option<&str>,
+        relation_type: Option<&str>,
+    ) -> Result<Vec<ResolutionRecord>> {
+        self.db
+            .list_resolutions(&self.space_id, from, relation_type)
     }
 
     /// Verifies a `forbidden` reachability or `always_before` ordering property using

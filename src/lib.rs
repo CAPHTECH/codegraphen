@@ -18,11 +18,13 @@ pub use config::RepoConfig;
 pub use error::{CodeGraphenError, Result};
 pub use model::{
     AuditReport, CallPathResult, CandidateCaller, CycleWitness, ExtractedFile, ExtractedRelation,
-    ExtractedSymbol, GraphStats, HopNode, ImpactReport, ParseWarning, PathStepNode, RelationEdge,
-    RelationTarget, SearchHit, SpecLink, SymbolBrief, SymbolContext, SymbolKind, SymbolPayload,
-    SymbolRefTarget, SyncReport, VerifyReport,
+    ExtractedSymbol, GraphStats, HopNode, ImpactReport, OverviewEntry, OverviewLossMetrics,
+    OverviewReport, ParseWarning, PathStepNode, RelationEdge, RelationTarget,
+    ResolutionMutationResult, ResolutionRecord, SearchHit, SpecLink, SymbolBrief, SymbolContext,
+    SymbolKind, SymbolPayload, SymbolRefTarget, SyncReport, VerifyReport,
 };
 pub use query::CodeGraphQuery;
+pub use reasoning::DEFAULT_IMPACT_MAX_CALLERS;
 pub use storage::CodeGraphDb;
 pub use sync::{
     sync_repository, sync_repository_with_options, SyncOptions, CODE_SPACE_ID, EXTRACTOR_VERSION,

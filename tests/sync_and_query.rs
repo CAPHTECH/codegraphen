@@ -813,3 +813,130 @@ fn migrates_legacy_v02_database_to_hg_sqlite_tables() {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn upgrades_extractor_v3_database_to_v4_with_sqlite_v2_compression() {
+    let dir = temp_dir("upgrade_v3_to_v4");
+    let repo = dir.join("repo");
+    let db = dir.join("code.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(&repo, "src/a.rs", "pub fn alpha() { beta(); }\n");
+    write(&repo, "src/b.rs", "pub fn beta() {}\n");
+
+    let first = sync_repository(&repo, &db, &registry).expect("initial v4 sync");
+    assert!(!first.reindexed);
+    assert_eq!(EXTRACTOR_VERSION, "4");
+
+    // Simulate a v0.3.0 database with extractor_version = "3" and populated provenance_json.
+    {
+        let conn = rusqlite::Connection::open(&db).expect("open raw sqlite");
+        conn.execute(
+            "UPDATE hg_meta SET value = '3' WHERE key = 'extractor_version'",
+            [],
+        )
+        .expect("downgrade version to 3");
+        conn.execute(
+            "UPDATE hg_cells SET provenance_json = '{\"source\":{\"kind\":\"code\",\"uri\":\"src/a.rs\",\"source_local_id\":\"alpha\"},\"confidence\":1.0,\"review_status\":\"unreviewed\"}' WHERE label = 'alpha'",
+            [],
+        )
+        .expect("populate legacy provenance_json");
+    }
+
+    let upgraded = sync_repository(&repo, &db, &registry).expect("upgrade v3 -> v4");
+    assert!(upgraded.reindexed);
+    assert_eq!(upgraded.files_added, 2);
+    assert_eq!(
+        CodeGraphDb::open(&db)
+            .expect("open db")
+            .load_extractor_version()
+            .expect("version"),
+        Some("4".to_owned())
+    );
+
+    // Verify schema v2 compression: standard cells have provenance_json = NULL and has_undirected = 0.
+    {
+        let conn = rusqlite::Connection::open(&db).expect("open upgraded sqlite");
+        let schema_ver: String = conn
+            .query_row(
+                "SELECT value FROM hg_meta WHERE key = 'hg_sqlite_schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("schema version");
+        assert_eq!(schema_ver, "2");
+
+        let non_null_prov: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM hg_cells WHERE provenance_json IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count non-null provenance_json");
+        assert_eq!(non_null_prov, 0);
+
+        let has_undirected: i64 = conn
+            .query_row(
+                "SELECT has_undirected FROM hg_spaces WHERE space_id = 'space:codegraphen'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("has_undirected");
+        assert_eq!(has_undirected, 0);
+    }
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn skips_hidden_dot_directories_and_gitignore_ignored_files() {
+    let dir = temp_dir("gitignore_dotdirs");
+    let repo = dir.join("repo");
+    let db = dir.join("code.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        ".gitignore",
+        "generated/\n*.gen.rs\nignored_file.rs\n",
+    );
+    write(&repo, "src/lib.rs", "pub fn live_fn() {}\n");
+    write(&repo, ".codex/tmp/scratch.rs", "pub fn codex_tmp_fn() {}\n");
+    write(
+        &repo,
+        ".claude/scratch/helper.rs",
+        "pub fn claude_tmp_fn() {}\n",
+    );
+    write(&repo, "generated/auto.rs", "pub fn gen_dir_fn() {}\n");
+    write(&repo, "src/schema.gen.rs", "pub fn gen_ext_fn() {}\n");
+    write(&repo, "ignored_file.rs", "pub fn ignored_root_fn() {}\n");
+
+    let first = sync_repository(&repo, &db, &registry).expect("initial sync");
+    assert_eq!(first.files_added, 1);
+
+    let q = CodeGraphQuery::open(&db).expect("open query");
+    assert!(q.context("live_fn", false, false).is_ok());
+    for ghost in [
+        "codex_tmp_fn",
+        "claude_tmp_fn",
+        "gen_dir_fn",
+        "gen_ext_fn",
+        "ignored_root_fn",
+    ] {
+        assert!(
+            q.search(ghost, None, None, false, 5)
+                .expect("search ghost")
+                .is_empty(),
+            "expected {ghost} to be excluded from index"
+        );
+    }
+
+    // Adding more ignored/dotdir files should be a clean incremental no-op sync.
+    write(&repo, ".codex/tmp/more.rs", "pub fn codex_more() {}\n");
+    write(&repo, "generated/more.rs", "pub fn gen_more() {}\n");
+    let second = sync_repository(&repo, &db, &registry).expect("second sync");
+    assert_eq!(second.files_added, 0);
+    assert_eq!(second.files_unchanged, 1);
+
+    let _ = fs::remove_dir_all(dir);
+}

@@ -378,7 +378,457 @@ fn mcp_serves_impact_verify_and_audit_tools() {
         .unwrap()
         .contains("audit space:codegraphen"));
 
+    let ov = call(
+        4,
+        "codegraph_overview",
+        json!({ "seed": "sink", "depth": 2, "budget": 2, "signatures_only": true }),
+    );
+    assert_eq!(ov["result"]["isError"], false);
+    let ov_text = ov["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(ov_text.contains("overview [seed: sink, d<=2] | 2/3"));
+    assert!(ov_text.contains("1 omitted"));
+    assert!(ov_text.contains("pub fn sink()"));
+
+    let acc = call(
+        5,
+        "codegraph_resolve",
+        json!({
+            "action": "accept",
+            "from": "api",
+            "target": "sink",
+            "relation": "calls",
+            "notes": "confirmed direct fast-path"
+        }),
+    );
+    assert_eq!(acc["result"]["isError"], false);
+    let acc_text = acc["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(acc_text.contains("accepted [calls]: api"));
+    assert!(acc_text.contains("confirmed direct fast-path"));
+
+    let listed = call(6, "codegraph_resolve", json!({ "action": "list" }));
+    assert_eq!(listed["result"]["isError"], false);
+    assert!(listed["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("accepted resolutions (1)"));
+
+    let rem = call(
+        7,
+        "codegraph_resolve",
+        json!({ "action": "remove", "from": "api", "target": "sink", "relation": "calls" }),
+    );
+    assert_eq!(rem["result"]["isError"], false);
+    assert!(rem["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("removed resolution:"));
+
+    let listed_after = call(8, "codegraph_resolve", json!({ "action": "list" }));
+    assert_eq!(listed_after["result"]["isError"], false);
+    assert!(listed_after["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("no accepted resolutions"));
+
     drop(stdin);
     let _ = child.wait();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn hub_symbol_impact_summarizes_dominators_and_truncates_callers() {
+    let dir = temp_dir("hub_dominators");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    // Build a hub symbol `core_hub` called via 2 dominator gateways (`gw_alpha`, `gw_beta`),
+    // each called by 15 upstream leaf callers -> 32 total callers (> max_callers = 10).
+    let mut src = String::from(
+        "pub fn core_hub() {}\n\
+         pub fn gw_alpha() { core_hub(); }\n\
+         pub fn gw_beta() { core_hub(); }\n",
+    );
+    for i in 0..15 {
+        src.push_str(&format!("pub fn caller_a_{i}() {{ gw_alpha(); }}\n"));
+        src.push_str(&format!("pub fn caller_b_{i}() {{ gw_beta(); }}\n"));
+    }
+    write(&repo, "src/hub.rs", &src);
+
+    sync_repository(&repo, &db, &registry).expect("sync hub");
+    let q = CodeGraphQuery::open(&db).expect("open query");
+
+    // Auto-truncation when callers exceed max_callers (10).
+    let capped = q
+        .impact_with_options("core_hub", 3, Some(10), false)
+        .expect("impact capped");
+    assert_eq!(capped.total_prod_callers, 32);
+    assert_eq!(capped.truncated_callers, 22);
+    assert_eq!(capped.definite_prod_callers.len(), 10);
+    assert!(
+        capped
+            .dominator_summary
+            .iter()
+            .any(|n| n.label == "gw_alpha"),
+        "expected gw_alpha in dominator_summary: {:?}",
+        capped.dominator_summary
+    );
+    assert!(
+        capped
+            .dominator_summary
+            .iter()
+            .any(|n| n.label == "gw_beta"),
+        "expected gw_beta in dominator_summary: {:?}",
+        capped.dominator_summary
+    );
+
+    let formatted = codegraphen::format::format_impact(&capped);
+    assert!(formatted.contains("summary: 32 prod callers"));
+    assert!(formatted.contains("dominators ("));
+    assert!(formatted.contains("gw_alpha"));
+    assert!(formatted.contains("[dom 15]"));
+    assert!(!formatted.contains("caller_a_0"));
+
+    // Explicit --summary mode omits all raw callers and still shows dominators.
+    let summary = q
+        .impact_with_options("core_hub", 3, Some(100), true)
+        .expect("impact summary");
+    assert!(summary.definite_prod_callers.is_empty());
+    assert_eq!(summary.truncated_callers, 32);
+    assert!(!summary.dominator_summary.is_empty());
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn overview_budget_returns_prioritized_symbols_and_loss_metrics() {
+    let dir = temp_dir("overview_budget");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        "src/lib.rs",
+        r#"
+pub fn hub() {}
+pub fn mid_a() { hub(); }
+pub fn mid_b() { hub(); }
+pub fn top_1() { mid_a(); }
+pub fn top_2() { mid_a(); }
+pub fn top_3() { mid_b(); }
+pub fn top_4() { mid_b(); }
+pub fn isolated() {}
+"#,
+    );
+    sync_repository(&repo, &db, &registry).expect("sync overview");
+    let q = CodeGraphQuery::open(&db).expect("open query");
+
+    // Seeded overview with tight budget=3 over 7 reachable symbols -> 4 omitted.
+    let seeded = q.overview(Some("hub"), 2, 3).expect("seeded overview");
+    assert_eq!(seeded.entries.len(), 3);
+    assert!(seeded.entries[0].is_seed);
+    assert_eq!(seeded.entries[0].label, "hub");
+    assert_eq!(seeded.loss_metrics.included, 3);
+    assert_eq!(seeded.loss_metrics.total, 7);
+    assert_eq!(seeded.loss_metrics.omitted_count, 4);
+    assert!(seeded.loss_metrics.truncated);
+    assert!((seeded.loss_metrics.coverage_ratio - (3.0 / 7.0)).abs() < 1e-6);
+    assert!(!seeded.loss_metrics.information_loss.is_empty());
+
+    // Whole-space overview with budget=4.
+    let space_ov = q.overview(None, 2, 4).expect("space overview");
+    assert_eq!(space_ov.entries.len(), 4);
+    assert!(space_ov.loss_metrics.truncated);
+    assert_eq!(
+        space_ov.loss_metrics.included + space_ov.loss_metrics.omitted_count,
+        space_ov.loss_metrics.total
+    );
+
+    let text = codegraphen::format::format_overview(&seeded, true);
+    assert!(text.contains("overview [seed: hub, d<=2] | 3/7"));
+    assert!(text.contains("4 omitted"));
+    assert!(text.contains("loss:"));
+    assert!(text.contains("pub fn hub()"));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn persistent_resolutions_clear_obstruction_survive_sync_and_gc_on_delete() {
+    let dir = temp_dir("resolutions");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        "src/a.rs",
+        "pub struct A;\nimpl A { pub fn validate(&self) {} }\n",
+    );
+    write(
+        &repo,
+        "src/b.rs",
+        "pub struct B;\nimpl B { pub fn validate(&self) {} }\n",
+    );
+    write(
+        &repo,
+        "src/use_it.rs",
+        "pub fn run(x: &dyn std::fmt::Debug) { x.validate(); }\n",
+    );
+
+    sync_repository(&repo, &db, &registry).expect("initial sync");
+    let mut q = CodeGraphQuery::open(&db).expect("open query");
+
+    // Before resolution: `A::validate` has an ambiguous_call_resolution obstruction.
+    let before = q.impact("A::validate", 3).expect("impact before");
+    assert_eq!(before.coverage_status, "open_with_obstructions");
+    assert!(before
+        .candidate_callers
+        .iter()
+        .any(|c| c.label == "run" && c.relation_type == "possible_calls"));
+
+    // Accept resolution `run -> A::validate`: clears possible_calls immediately & closes impact!
+    let res = q
+        .accept_resolution("run", "A::validate", "calls", Some("verified concrete A"))
+        .expect("accept resolution");
+    assert!(res.changed);
+    assert_eq!(res.cleared_possible_edges, 1);
+
+    let after = q.impact("A::validate", 3).expect("impact after");
+    assert_eq!(after.coverage_status, "closed");
+    assert!(after.candidate_callers.is_empty());
+    assert!(after.definite_prod_callers.iter().any(|n| n.label == "run"));
+    assert!(!after
+        .obstructions
+        .iter()
+        .any(|o| o.id.as_str().starts_with("obs:ambiguous:")));
+
+    let listed = q.list_resolutions(None, None).expect("list resolutions");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].notes.as_deref(), Some("verified concrete A"));
+
+    // Modify `src/use_it.rs` and re-sync: accepted resolution MUST survive and keep impact closed!
+    write(
+        &repo,
+        "src/use_it.rs",
+        "// edited comment\npub fn run(x: &dyn std::fmt::Debug) { x.validate(); }\n",
+    );
+    let sync2 = sync_repository(&repo, &db, &registry).expect("re-sync after edit");
+    assert_eq!(sync2.files_modified, 1);
+
+    let q2 = CodeGraphQuery::open(&db).expect("reopen query");
+    let post_sync = q2.impact("A::validate", 3).expect("impact post-sync");
+    assert_eq!(post_sync.coverage_status, "closed");
+    assert!(post_sync.candidate_callers.is_empty());
+    assert!(post_sync
+        .definite_prod_callers
+        .iter()
+        .any(|n| n.label == "run"));
+    assert_eq!(
+        q2.list_resolutions(None, None)
+            .expect("list post-sync")
+            .len(),
+        1
+    );
+
+    // Delete `src/a.rs` and re-sync: stale accepted resolution must be cleaned up gracefully!
+    fs::remove_file(repo.join("src/a.rs")).expect("delete a.rs");
+    let sync3 = sync_repository(&repo, &db, &registry).expect("sync after delete");
+    assert_eq!(sync3.files_deleted, 1);
+
+    let mut q3 = CodeGraphQuery::open(&db).expect("reopen after delete");
+    assert!(q3
+        .list_resolutions(None, None)
+        .expect("list after delete")
+        .is_empty());
+
+    // Also test accept + unresolve on surviving symbols.
+    let acc_b = q3
+        .accept_resolution("run", "B::validate", "calls", None)
+        .expect("accept B");
+    assert!(acc_b.changed);
+    assert_eq!(q3.list_resolutions(None, None).expect("list B").len(), 1);
+    let rem_b = q3
+        .remove_resolution(Some("run"), Some("B::validate"), "calls", None)
+        .expect("unresolve B");
+    assert!(rem_b.changed);
+    assert!(q3
+        .list_resolutions(None, None)
+        .expect("list empty")
+        .is_empty());
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn prevents_cross_module_same_name_false_positives_in_callers_and_impact() {
+    let dir = temp_dir("fix_b_write_needs_space");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    // Formatter module: `formatter::write` legitimately calls `needs_space`.
+    write(
+        &repo,
+        "src/formatter.rs",
+        r#"
+pub fn needs_space(ch: char) -> bool { ch != '\n' }
+
+pub fn write(out: &mut String, s: &str) {
+    if needs_space('a') {
+        out.push_str(s);
+    }
+}
+
+pub fn render_doc(out: &mut String) {
+    write(out, "hi");
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn test_needs_space() {
+        assert!(super::needs_space('x'));
+    }
+}
+"#,
+    );
+
+    // Legitimate cross-file caller using explicit module qualification.
+    write(
+        &repo,
+        "src/cli.rs",
+        r#"
+use crate::formatter;
+
+pub fn print_formatted() {
+    let mut s = String::new();
+    formatter::write(&mut s, "ok");
+}
+"#,
+    );
+
+    // Unrelated module with its own `write` function.
+    write(
+        &repo,
+        "src/other_mod.rs",
+        r#"
+pub fn write(_path: &str, _data: &str) {}
+
+pub fn save_via_other_mod() {
+    write("a", "b");
+}
+"#,
+    );
+
+    // Unrelated file-writing code using `fs::write`, `std::fs::write`, `use std::fs::write`,
+    // `other_mod::write`, untyped `.write(...)`, and bare ambiguous `write(...)`.
+    write(
+        &repo,
+        "src/file_saver.rs",
+        r#"
+use std::fs;
+use crate::other_mod;
+
+pub fn save_with_fs_write() {
+    let _ = fs::write("/tmp/x", "data");
+}
+
+pub fn save_with_std_fs_write() {
+    let _ = std::fs::write("/tmp/y", "data");
+}
+
+pub fn save_with_other_mod() {
+    other_mod::write("/tmp/z", "data");
+}
+
+pub fn save_with_untyped_method(w: &mut dyn std::io::Write) {
+    let _ = w.write(b"bytes");
+}
+"#,
+    );
+
+    write(
+        &repo,
+        "src/imported_std_write.rs",
+        r#"
+use std::fs::write;
+
+pub fn save_with_imported_std_write() {
+    let _ = write("/tmp/w", "data");
+}
+"#,
+    );
+
+    write(
+        &repo,
+        "src/ambiguous_caller.rs",
+        r#"
+pub fn ambiguous_bare_write() {
+    write("/tmp/a", "b");
+}
+"#,
+    );
+
+    sync_repository(&repo, &db, &registry).expect("sync fix_b repo");
+    let q = CodeGraphQuery::open(&db).expect("open query");
+
+    // Multi-hop callers of `needs_space` must include ONLY true callers:
+    // `formatter::write` (d1), `render_doc` (d2), `print_formatted` (d2), and test `test_needs_space`.
+    let impact = q.impact("needs_space", 4).expect("impact needs_space");
+    let prod_labels: Vec<&str> = impact
+        .definite_prod_callers
+        .iter()
+        .map(|n| n.label.as_str())
+        .collect();
+    assert!(
+        prod_labels.contains(&"write"),
+        "missing direct caller write: {prod_labels:?}"
+    );
+    assert!(
+        prod_labels.contains(&"render_doc"),
+        "missing same-file caller render_doc: {prod_labels:?}"
+    );
+    assert!(
+        prod_labels.contains(&"print_formatted"),
+        "missing qualified caller print_formatted: {prod_labels:?}"
+    );
+    assert!(
+        impact
+            .definite_test_callers
+            .iter()
+            .any(|n| n.label.contains("test_needs_space")),
+        "missing test caller: {:?}",
+        impact.definite_test_callers
+    );
+
+    // Zero false positives from unrelated file-writing code!
+    for bogus in [
+        "save_via_other_mod",
+        "save_with_fs_write",
+        "save_with_std_fs_write",
+        "save_with_other_mod",
+        "save_with_untyped_method",
+        "save_with_imported_std_write",
+        "ambiguous_bare_write",
+    ] {
+        assert!(
+            !prod_labels.contains(&bogus),
+            "false positive caller {bogus} contaminated needs_space impact: {prod_labels:?}"
+        );
+    }
+
+    // Same cleanliness for `callers` traversal.
+    let callers = q
+        .callers("needs_space", "calls", 4, false)
+        .expect("callers");
+    let caller_labels: Vec<&str> = callers.iter().map(|n| n.label.as_str()).collect();
+    assert_eq!(
+        caller_labels.len(),
+        3,
+        "expected exactly 3 prod callers, got {caller_labels:?}"
+    );
+
     let _ = fs::remove_dir_all(dir);
 }
