@@ -63,7 +63,7 @@ const DEPENDS_SOURCE_URI: &str = "codegraphen://depends";
 /// Bump whenever AST extraction, symbol IDs, edge semantics, context mapping, or
 /// storage schema change so existing `.codegraphen/index.db` files rebuild cleanly
 /// on the next sync.
-pub const EXTRACTOR_VERSION: &str = "8";
+pub const EXTRACTOR_VERSION: &str = "9";
 
 struct DiskFile {
     rel_path: String,
@@ -116,6 +116,11 @@ pub fn sync_repository_with_options(
         registry
     };
 
+    let canonical_root = repo_root
+        .canonicalize()
+        .unwrap_or_else(|_| repo_root.to_path_buf());
+    let repo_root_str = canonical_root.to_string_lossy().into_owned();
+
     let (scanned_initial, unindexed_initial) = scan_files(repo_root, effective_registry)?;
 
     // Lock-free read-only fast path: skip advisory lock and SQLite writes completely
@@ -132,6 +137,7 @@ pub fn sync_repository_with_options(
                 && modified.is_empty()
                 && deleted.is_empty()
                 && db.sync_metadata_matches(&unindexed_initial, &[])?
+                && db.load_repo_root()?.as_deref() == Some(repo_root_str.as_str())
             {
                 let (_, unresolved_cells) = db.count_cells()?;
                 return Ok(SyncReport {
@@ -167,6 +173,7 @@ pub fn sync_repository_with_options(
         && had_snapshot
     {
         db.save_sync_metadata(&unindexed_extensions, &[])?;
+        db.save_repo_root(&repo_root_str)?;
         let (_, unresolved_cells) = db.count_cells()?;
         return Ok(SyncReport {
             files_unchanged: unchanged,
@@ -196,6 +203,7 @@ pub fn sync_repository_with_options(
         && (!needs_full_reindex || !scanned.is_empty())
     {
         db.save_sync_metadata(&unindexed_extensions, &skipped_files)?;
+        db.save_repo_root(&repo_root_str)?;
         let (_, unresolved_cells) = db.count_cells()?;
         return Ok(SyncReport {
             files_unchanged: unchanged,
@@ -317,7 +325,7 @@ pub fn sync_repository_with_options(
                 start_line: sym.start_line,
                 end_line: sym.end_line,
                 signature: sym.signature.clone(),
-                snippet: sym.snippet.clone(),
+                snippet: String::new(),
                 is_test: sym.is_test,
             });
         }
@@ -473,7 +481,7 @@ pub fn sync_repository_with_options(
         let group = crate_group_for_file(&symbol_index, &file.rel_path);
         let crate_id = Id::new(format!("crate:{group}"))?;
         let file_id = Id::new(format!("file:{}", file.rel_path))?;
-        let inc_id = Id::new(format!(
+        let inc_id = compact_inc_id(&format!(
             "inc:{}:contains:{}->{}",
             file.rel_path, crate_id, file_id
         ))?;
@@ -487,7 +495,7 @@ pub fn sync_repository_with_options(
                 "contains".to_owned(),
                 IncidenceOrientation::Directed,
             )
-            .with_provenance(code_provenance(&file.rel_path, &file.rel_path)?),
+            .with_provenance(code_provenance_uri_only(&file.rel_path)?),
         );
     }
     // Drop previously aggregated `depends_on` edges and orphan `crate:*` cells before rebuilding.
@@ -558,7 +566,7 @@ pub fn sync_repository_with_options(
     for (f_src, f_dst) in file_deps {
         let from_id = Id::new(format!("file:{f_src}"))?;
         let to_id = Id::new(format!("file:{f_dst}"))?;
-        let inc_id = Id::new(format!("inc:dep:file:{f_src}->{f_dst}"))?;
+        let inc_id = compact_inc_id(&format!("inc:dep:file:{f_src}->{f_dst}"))?;
         new_incidences.insert(
             inc_id.clone(),
             Incidence::new(
@@ -576,7 +584,7 @@ pub fn sync_repository_with_options(
         let from_id = Id::new(format!("crate:{c_src}"))?;
         let to_id = Id::new(format!("crate:{c_dst}"))?;
         if live_crate_ids.contains(&from_id) && live_crate_ids.contains(&to_id) {
-            let inc_id = Id::new(format!("inc:dep:crate:{c_src}->{c_dst}"))?;
+            let inc_id = compact_inc_id(&format!("inc:dep:crate:{c_src}->{c_dst}"))?;
             new_incidences.insert(
                 inc_id.clone(),
                 Incidence::new(
@@ -637,6 +645,7 @@ pub fn sync_repository_with_options(
         extractor_version: EXTRACTOR_VERSION,
         stale_resolution_keys: &stale_resolution_keys,
         new_mod_path_aliases: &new_mod_path_aliases,
+        repo_root: Some(&repo_root_str),
     })?;
 
     let (_, unresolved_cells) = db.count_cells()?;
@@ -2705,11 +2714,15 @@ fn resolve_relation(
     match &rel.target {
         RelationTarget::LocalCell(cell_id) => {
             let to_id = Id::new(cell_id.clone())?;
-            let inc_id = Id::new(format!(
+            let inc_id = compact_inc_id(&format!(
                 "inc:{}:{}:{}->{}",
                 extracted.rel_path, rel.relation_type, rel.from_id, cell_id
             ))?;
-            let prov = code_provenance(&extracted.rel_path, cell_id)?;
+            let prov = if rel.relation_type == "contains" {
+                code_provenance_uri_only(&extracted.rel_path)?
+            } else {
+                code_provenance(&extracted.rel_path, cell_id)?
+            };
             Ok(vec![Incidence::new(
                 inc_id,
                 space_id.clone(),
@@ -2737,7 +2750,7 @@ fn resolve_relation(
                 &extracted.import_aliases,
             ) {
                 ResolveOutcome::Unique(resolved) => {
-                    let inc_id = Id::new(format!(
+                    let inc_id = compact_inc_id(&format!(
                         "inc:{}:{}:{}->{}",
                         extracted.rel_path, rel.relation_type, rel.from_id, local_hint
                     ))?;
@@ -2770,7 +2783,7 @@ fn resolve_relation(
                             )) {
                                 continue;
                             }
-                            let inc_id = Id::new(format!(
+                            let inc_id = compact_inc_id(&format!(
                                 "inc:{}:possible_calls:{}->{}",
                                 extracted.rel_path, rel.from_id, cand_id
                             ))?;
@@ -2802,7 +2815,7 @@ fn resolve_relation(
                         let conf = Confidence::new(conf_val)?;
                         let mut out = Vec::with_capacity(cands.len());
                         for cand_id in cands {
-                            let inc_id = Id::new(format!(
+                            let inc_id = compact_inc_id(&format!(
                                 "inc:{}:{}:{}->{}",
                                 extracted.rel_path, rel.relation_type, rel.from_id, cand_id
                             ))?;
@@ -2831,7 +2844,7 @@ fn resolve_relation(
                         let stub = make_unresolved_cell(space_id, &rel.relation_type, &local_hint)?;
                         let stub_id = stub.id.clone();
                         needed_stubs.entry(stub_id.clone()).or_insert(stub);
-                        let inc_id = Id::new(format!(
+                        let inc_id = compact_inc_id(&format!(
                             "inc:{}:{}:{}->{}",
                             extracted.rel_path, rel.relation_type, rel.from_id, local_hint
                         ))?;
@@ -2854,7 +2867,7 @@ fn resolve_relation(
                     let stub = make_unresolved_cell(space_id, &rel.relation_type, &local_hint)?;
                     let stub_id = stub.id.clone();
                     needed_stubs.entry(stub_id.clone()).or_insert(stub);
-                    let inc_id = Id::new(format!(
+                    let inc_id = compact_inc_id(&format!(
                         "inc:{}:{}:{}->{}",
                         extracted.rel_path, rel.relation_type, rel.from_id, local_hint
                     ))?;
@@ -2970,6 +2983,18 @@ fn make_unresolved_cell(space_id: &Id, relation_type: &str, symbol_name: &str) -
     Ok(Cell::new(cell_id, space_id.clone(), 0, "code.unresolved")
         .with_label(symbol_name)
         .with_provenance(prov))
+}
+
+fn compact_inc_id(raw_key: &str) -> Result<Id> {
+    let hex = sha256_hex(raw_key.as_bytes());
+    Ok(Id::new(format!("i:{}", &hex[..20]))?)
+}
+
+fn code_provenance_uri_only(rel_path: &str) -> Result<Provenance> {
+    Ok(Provenance::new(
+        SourceRef::new(SourceKind::Code).with_uri(rel_path)?,
+        Confidence::new(1.0)?,
+    ))
 }
 
 fn code_provenance(rel_path: &str, local_id: &str) -> Result<Provenance> {

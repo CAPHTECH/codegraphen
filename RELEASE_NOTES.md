@@ -1,5 +1,36 @@
 # Release Notes
 
+## v0.5.3
+
+Compresses the SQLite index by **>50%** (speeding up both cold indexing and
+every warm query) and adds a real-agent Claude Code A/B benchmark to `README.md`
+(`EXTRACTOR_VERSION = "9"`, auto-rebuilds & `VACUUM`s existing indexes):
+
+1. **Compact SQLite storage (`68.91 MB → 33.95 MB`, `-50.7%` on `higher-graphen`; `-56.6%` vs fragmented `78.25 MB`)**:
+   - **Compact 80-bit `inc_id` (`i:<20-hex>`)**: Replaces verbose ~193-byte
+     string incidence IDs, shrinking `hg_incidences` and all covering indexes
+     dramatically (`idx_hg_inc_space_rel` `7.36 → 1.80 MB`, primary autoindex
+     `6.51 → 0.99 MB`, `idx_hg_inc_to` `10.12 → 3.97 MB`).
+   - **Disk-backed lazy `snippet`**: Stores `""` in `symbol_payloads.snippet`
+     (`8.03 → 1.73 MB`), records canonical `hg_meta.repo_root`, and hydrates
+     verbatim snippets directly from disk on `load_payload` (falling back
+     cleanly to `signature` if a file was removed).
+   - **Trimmed `contains` provenance & rebuild `VACUUM`**: Omits unused
+     `source_local_id` on non-rebindable `contains` edges and runs best-effort
+     `VACUUM;` after full rebuilds/upgrades.
+2. **Faster indexing and queries**:
+   - Cold full `sync` on `higher-graphen` drops `2.81 s → 2.25 s` (`-19.9%`).
+   - Every warm MCP query is faster with smaller B-trees (`brief` `4.07 → 3.46 ms`,
+     `verify` `31.26 → 21.99 ms`, `cut` `35.22 → 25.54 ms`,
+     `impact Id::new --summary` `228.67 → 183.23 ms`,
+     `diff-impact HEAD~1 d3` `417.88 → 317.39 ms`).
+3. **Real AI agent A/B benchmark (`claude -p`, `claude-opus-5-6`)**:
+   - Across 3 multi-file tasks on `higher-graphen`, `codegraphen v0.5.3` MCP
+     won on tokens and API cost in **3/3 tasks**: **-29.6% total tokens**
+     (`1.36M → 0.96M`), **-25.2% API cost** (`$2.75 → $2.06`), **-26.9%
+     cache-creation tokens**, and up to **-39.9% tokens / -36.9% cost** on
+     multi-hop impact analysis.
+
 ## v0.5.2
 
 Improves `minimal tests` selection in `diff-impact` and `impact`

@@ -90,6 +90,8 @@ pub struct SyncCommit<'a> {
     pub stale_resolution_keys: &'a [String],
     /// Rust `#[path = "..."] mod x;` aliases extracted from `replace_payload_files`.
     pub new_mod_path_aliases: &'a [(String, String, String)],
+    /// Canonical repository root path persisted in `hg_meta.repo_root` for lazy snippet reads.
+    pub repo_root: Option<&'a str>,
 }
 
 /// SQL expression computing a cell's primary HigherGraphen context ID.
@@ -529,7 +531,8 @@ impl CodeGraphDb {
         Ok(row)
     }
 
-    /// Loads a single symbol payload row by cell identifier.
+    /// Loads a single symbol payload row by cell identifier, lazily hydrating `snippet`
+    /// from disk when stored empty and `hg_meta.repo_root` is recorded.
     pub fn load_payload(&self, cell_id: &str) -> Result<Option<SymbolPayload>> {
         let row = self
             .store
@@ -541,7 +544,21 @@ impl CodeGraphDb {
                 row_to_payload,
             )
             .optional()?;
-        Ok(row)
+        if let Some(mut payload) = row {
+            if payload.snippet.is_empty() && payload.start_line > 0 {
+                let repo_root = self.load_repo_root()?;
+                payload.snippet = load_snippet_from_disk(
+                    repo_root.as_deref(),
+                    &payload.rel_path,
+                    payload.start_line,
+                    payload.end_line,
+                    &payload.kind,
+                )
+                .unwrap_or_else(|| payload.signature.clone());
+            }
+            return Ok(Some(payload));
+        }
+        Ok(None)
     }
 
     /// Loads all symbol payloads keyed by `cell_id`.
@@ -1253,10 +1270,17 @@ impl CodeGraphDb {
             tx.set_meta("unindexed_extensions", &unindexed_json)?;
             tx.set_meta("skipped_files", &skipped_json)?;
             tx.set_meta("extractor_version", commit.extractor_version)?;
+            if let Some(root) = commit.repo_root {
+                tx.set_meta("repo_root", root)?;
+            }
             tx.set_meta("initialized", "1")?;
 
             Ok(receipt)
         })?;
+        // Reclaim freed pages after a full rebuild/upgrade; ignore BUSY under concurrent readers.
+        if commit.reset_all {
+            let _ = self.store.connection().execute_batch("VACUUM;");
+        }
         Ok(receipt)
     }
 
@@ -1854,6 +1878,23 @@ impl CodeGraphDb {
         Ok((cells, incs))
     }
 
+    /// Returns the stored canonical repository root path, if present in `hg_meta`.
+    pub fn load_repo_root(&self) -> Result<Option<String>> {
+        Ok(self.store.get_meta("repo_root")?)
+    }
+
+    /// Updates `hg_meta.repo_root` when missing or different from `repo_root`.
+    pub fn save_repo_root(&mut self, repo_root: &str) -> Result<()> {
+        if self.store.get_meta("repo_root")?.as_deref() == Some(repo_root) {
+            return Ok(());
+        }
+        self.store.with_transaction(|tx| {
+            tx.set_meta("repo_root", repo_root)?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     /// Returns true when stored sync metadata already matches the given values.
     pub fn sync_metadata_matches(
         &self,
@@ -1991,7 +2032,7 @@ fn apply_sidecar_updates(
                 p.start_line as i64,
                 p.end_line as i64,
                 p.signature,
-                p.snippet,
+                "",
                 i64::from(p.is_test),
             ])?;
         }
@@ -2070,6 +2111,33 @@ pub(crate) fn ensure_self_gitignore(parent: &Path) -> Result<()> {
         std::fs::write(ignore_path, "*\n")?;
     }
     Ok(())
+}
+
+fn load_snippet_from_disk(
+    repo_root: Option<&str>,
+    rel_path: &str,
+    start_line: usize,
+    end_line: usize,
+    kind: &str,
+) -> Option<String> {
+    let root = repo_root?;
+    let full_path = Path::new(root).join(rel_path);
+    let content = std::fs::read_to_string(full_path).ok()?;
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let start_idx = start_line.saturating_sub(1);
+    if start_idx >= lines.len() {
+        return None;
+    }
+    let end_idx = end_line.max(start_line).min(lines.len());
+    let raw = lines[start_idx..end_idx].join("\n");
+    if raw.is_empty() {
+        return None;
+    }
+    let max_chars = if kind == "file" { 8000 } else { 4000 };
+    Some(crate::analyzer::common::truncate_snippet(&raw, max_chars))
 }
 
 fn to_storage_err(err: CodeGraphenError) -> higher_graphen_core::CoreError {

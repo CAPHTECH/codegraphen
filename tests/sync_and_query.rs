@@ -828,7 +828,7 @@ fn upgrades_extractor_v3_database_to_v4_with_sqlite_v2_compression() {
 
     let first = sync_repository(&repo, &db, &registry).expect("initial v6 sync");
     assert!(!first.reindexed);
-    assert_eq!(EXTRACTOR_VERSION, "8");
+    assert_eq!(EXTRACTOR_VERSION, "9");
 
     // Simulate a v0.3.0 database with extractor_version = "3" and populated provenance_json.
     {
@@ -853,7 +853,7 @@ fn upgrades_extractor_v3_database_to_v4_with_sqlite_v2_compression() {
             .expect("open db")
             .load_extractor_version()
             .expect("version"),
-        Some("8".to_owned())
+        Some("9".to_owned())
     );
 
     // Verify schema v2 compression: standard cells have provenance_json = NULL and has_undirected = 0.
@@ -995,6 +995,70 @@ fn emits_hierarchical_file_and_crate_cells_with_depends_on_and_overview_levels()
         .expect("symbols overview");
     assert_eq!(syms_ov.level, "symbols");
     assert!(syms_ov.entries.iter().all(|e| e.dimension == 0));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn stores_empty_snippets_and_compact_inc_ids_while_hydrating_from_disk() {
+    let dir = temp_dir("compact_snippets");
+    let repo = dir.join("repo");
+    let db = dir.join("code.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        "src/lib.rs",
+        "pub fn greet() -> i32 {\n    42\n}\n\npub fn caller() -> i32 {\n    greet()\n}\n",
+    );
+
+    sync_repository(&repo, &db, &registry).expect("sync");
+
+    {
+        let g = CodeGraphDb::open(&db).expect("open db");
+        let conn = g.space_store().connection();
+        let non_empty_snippets: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM symbol_payloads WHERE snippet != ''",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count non-empty snippets");
+        assert_eq!(non_empty_snippets, 0);
+
+        let max_inc_len: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(LENGTH(inc_id)), 0) FROM hg_incidences",
+                [],
+                |r| r.get(0),
+            )
+            .expect("max inc_id len");
+        assert!(
+            max_inc_len > 0 && max_inc_len <= 24,
+            "max_inc_len={max_inc_len}"
+        );
+    }
+
+    let q = CodeGraphQuery::open(&db).expect("query");
+    let ctx = q.context("greet", false, false).expect("context greet");
+    let payload = ctx.payload.expect("payload");
+    assert!(
+        payload.snippet.contains("42"),
+        "expected live disk snippet containing 42, got: {:?}",
+        payload.snippet
+    );
+
+    // Removing the source file on disk falls back gracefully to signature without error.
+    fs::remove_file(repo.join("src/lib.rs")).expect("remove source");
+    let fallback_ctx = q
+        .context("greet", false, false)
+        .expect("fallback context greet");
+    let fallback_payload = fallback_ctx.payload.expect("fallback payload");
+    assert!(
+        fallback_payload.snippet.contains("fn greet"),
+        "expected signature fallback, got: {:?}",
+        fallback_payload.snippet
+    );
 
     let _ = fs::remove_dir_all(dir);
 }
