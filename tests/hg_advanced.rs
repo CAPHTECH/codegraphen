@@ -593,3 +593,301 @@ pub fn dyn_user<T>(x: T) {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn minimal_tests_auto_deepens_past_default_depth_for_uncovered_targets() {
+    let dir = temp_dir("minimal_tests_auto_deepen");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        "src/lib.rs",
+        r#"
+pub fn deep_leaf() {}
+pub fn h1() { deep_leaf(); }
+pub fn h2() { h1(); }
+pub fn h3() { h2(); }
+pub fn h4() { h3(); }
+pub fn h5() { h4(); }
+pub fn h6() { h5(); }
+pub fn h7() { h6(); }
+pub fn h8() { h7(); }
+
+#[test]
+fn deep_e2e_test() {
+    h8();
+}
+"#,
+    );
+
+    sync_repository(&repo, &db, &registry).expect("sync");
+    let q = CodeGraphQuery::open(&db).expect("query");
+    let rep = q
+        .diff_impact(Some(&repo), &["deep_leaf".to_owned()], None, 3, None)
+        .expect("diff_impact");
+    let plan = &rep.minimal_test_plan;
+    assert!(plan.auto_deepened, "expected auto_deepened=true: {plan:?}");
+    assert!(
+        plan.searched_depth >= 10,
+        "expected searched_depth>=10: {plan:?}"
+    );
+    assert_eq!(plan.direct_targets_covered, 1, "plan: {plan:?}");
+    let t = plan
+        .selected_tests
+        .iter()
+        .find(|t| t.label == "deep_e2e_test")
+        .expect("deep_e2e_test selected");
+    assert_eq!(
+        t.min_depth, 9,
+        "expected exact hop depth 9 to deep_leaf: {t:?}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn minimal_tests_prefers_close_and_co_changed_tests_over_distant_catch_all() {
+    let dir = temp_dir("minimal_tests_tiered");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        "Cargo.toml",
+        "[package]\nname = \"sample_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &repo,
+        "src/lib.rs",
+        r#"
+pub fn word_order_fix() -> i32 { 1 }
+pub fn helper_fix() -> i32 { 1 }
+pub fn helper_mid() -> i32 { helper_fix() }
+
+pub fn c1() -> i32 { word_order_fix() + helper_fix() }
+pub fn c2() -> i32 { c1() }
+pub fn c3() -> i32 { c2() }
+pub fn c4() -> i32 { c3() }
+pub fn c5() -> i32 { c4() }
+pub fn c6() -> i32 { c5() }
+pub fn c7() -> i32 { c6() }
+
+#[test]
+fn close_helper_unit_test() {
+    let _ = helper_mid();
+}
+
+#[test]
+fn broad_e2e_catch_all() {
+    let _ = c7();
+}
+"#,
+    );
+    write(
+        &repo,
+        "tests/issue_12_japanese_word_order.rs",
+        r#"
+fn call_fix() -> i32 {
+    sample_pkg::word_order_fix()
+}
+
+#[test]
+fn test_japanese_word_order() {
+    assert_eq!(call_fix(), 1);
+}
+"#,
+    );
+
+    assert!(Command::new("git")
+        .args(["-C", repo.to_str().unwrap(), "init"])
+        .status()
+        .expect("git init")
+        .success());
+    assert!(Command::new("git")
+        .args([
+            "-C",
+            repo.to_str().unwrap(),
+            "config",
+            "user.email",
+            "test@example.com",
+        ])
+        .status()
+        .expect("git email")
+        .success());
+    assert!(Command::new("git")
+        .args([
+            "-C",
+            repo.to_str().unwrap(),
+            "config",
+            "user.name",
+            "Test User",
+        ])
+        .status()
+        .expect("git name")
+        .success());
+    assert!(Command::new("git")
+        .args(["-C", repo.to_str().unwrap(), "add", "."])
+        .status()
+        .expect("git add")
+        .success());
+    assert!(Command::new("git")
+        .args(["-C", repo.to_str().unwrap(), "commit", "-m", "baseline"])
+        .status()
+        .expect("git commit")
+        .success());
+
+    // Modify both prod functions and the dedicated regression test file.
+    write(
+        &repo,
+        "src/lib.rs",
+        r#"
+pub fn word_order_fix() -> i32 { 2 }
+pub fn helper_fix() -> i32 { 2 }
+pub fn helper_mid() -> i32 { helper_fix() }
+
+pub fn c1() -> i32 { word_order_fix() + helper_fix() }
+pub fn c2() -> i32 { c1() }
+pub fn c3() -> i32 { c2() }
+pub fn c4() -> i32 { c3() }
+pub fn c5() -> i32 { c4() }
+pub fn c6() -> i32 { c5() }
+pub fn c7() -> i32 { c6() }
+
+#[test]
+fn close_helper_unit_test() {
+    let _ = helper_mid();
+}
+
+#[test]
+fn broad_e2e_catch_all() {
+    let _ = c7();
+}
+"#,
+    );
+    write(
+        &repo,
+        "tests/issue_12_japanese_word_order.rs",
+        r#"
+fn call_fix() -> i32 {
+    sample_pkg::word_order_fix()
+}
+
+#[test]
+fn test_japanese_word_order() {
+    assert_eq!(call_fix(), 2);
+}
+"#,
+    );
+
+    sync_repository(&repo, &db, &registry).expect("sync");
+    let q = CodeGraphQuery::open(&db).expect("query");
+    let rep = q
+        .diff_impact(Some(&repo), &[], None, 15, None)
+        .expect("diff_impact --depth 15");
+    let plan = &rep.minimal_test_plan;
+    assert_eq!(plan.direct_targets_total, 2, "plan: {plan:?}");
+    assert_eq!(plan.direct_targets_covered, 2, "plan: {plan:?}");
+
+    let co_changed = plan
+        .selected_tests
+        .iter()
+        .find(|t| t.label == "test_japanese_word_order")
+        .expect("expected dedicated co-changed test to be selected");
+    assert!(
+        co_changed.co_changed,
+        "expected co_changed=true: {co_changed:?}"
+    );
+    assert!(
+        plan.selected_tests
+            .iter()
+            .any(|t| t.label == "close_helper_unit_test"),
+        "expected close depth-2 unit test to be selected: {plan:?}"
+    );
+    assert!(
+        !plan
+            .selected_tests
+            .iter()
+            .any(|t| t.label == "broad_e2e_catch_all"),
+        "expected distant 8-hop catch-all NOT to displace co-changed/close tests: {plan:?}"
+    );
+
+    let formatted = codegraphen::format::format_diff_impact(&rep);
+    assert!(
+        formatted.contains("[changed]"),
+        "expected [changed] tag in formatted output:\n{formatted}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn minimal_tests_hints_depth_when_targets_remain_uncovered() {
+    let dir = temp_dir("minimal_tests_hint");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        "src/lib.rs",
+        r#"
+pub fn very_deep_leaf() {}
+pub fn n1() { very_deep_leaf(); }
+pub fn n2() { n1(); }
+pub fn n3() { n2(); }
+pub fn n4() { n3(); }
+pub fn n5() { n4(); }
+pub fn n6() { n5(); }
+pub fn n7() { n6(); }
+pub fn n8() { n7(); }
+pub fn n9() { n8(); }
+pub fn n10() { n9(); }
+pub fn n11() { n10(); }
+pub fn n12() { n11(); }
+pub fn n13() { n12(); }
+pub fn n14() { n13(); }
+
+#[test]
+fn very_deep_test() {
+    n14();
+}
+"#,
+    );
+
+    sync_repository(&repo, &db, &registry).expect("sync");
+    let q = CodeGraphQuery::open(&db).expect("query");
+
+    let rep = q
+        .diff_impact(Some(&repo), &["very_deep_leaf".to_owned()], None, 3, None)
+        .expect("diff_impact default depth");
+    let plan = &rep.minimal_test_plan;
+    assert!(plan.auto_deepened, "expected auto_deepened=true: {plan:?}");
+    assert_eq!(plan.searched_depth, 12, "plan: {plan:?}");
+    assert!(
+        plan.uncovered_targets.iter().any(|t| t == "very_deep_leaf"),
+        "expected very_deep_leaf uncovered at depth 12: {plan:?}"
+    );
+    let formatted = codegraphen::format::format_diff_impact(&rep);
+    assert!(
+        formatted.contains("pass --depth 16 to search deeper"),
+        "expected depth hint in output:\n{formatted}"
+    );
+
+    let rep_deep = q
+        .diff_impact(Some(&repo), &["very_deep_leaf".to_owned()], None, 16, None)
+        .expect("diff_impact depth 16");
+    let plan_deep = &rep_deep.minimal_test_plan;
+    assert_eq!(plan_deep.direct_targets_covered, 1, "plan: {plan_deep:?}");
+    assert!(
+        plan_deep
+            .selected_tests
+            .iter()
+            .any(|t| t.label == "very_deep_test"),
+        "expected very_deep_test at depth 16: {plan_deep:?}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}

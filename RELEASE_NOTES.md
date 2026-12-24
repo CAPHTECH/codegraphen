@@ -1,5 +1,36 @@
 # Release Notes
 
+## v0.5.2
+
+Improves `minimal tests` selection in `diff-impact` and `impact`
+(`EXTRACTOR_VERSION` unchanged at `"8"`, no index rebuild required):
+
+1. **In-memory reverse graph & adaptive deepening**:
+   - Loads `calls`, `possible_calls`, and `references` edges once into an
+     in-memory reverse adjacency map (eliminating nested per-node SQLite queries).
+   - Starts at `initial_depth = max(depth, 6)` and automatically deepens only
+     still-uncovered universe items up to `max(depth, 12)` (`auto_deepened`,
+     `searched_depth`).
+   - When targets still remain uncovered at `searched_depth`, prints a clear
+     hint: `(pass --depth N to search deeper)`.
+2. **Co-changed test prioritization**:
+   - `diff-impact --git-diff` extracts tests touched in the same diff (and
+     callables inside modified dedicated test files) and selects them in Tier 0
+     before any other tests, tagging them with `[changed]` (`co_changed: true`).
+   - If a co-changed test has no static link to the changed symbols (e.g.
+     CLI/fixture/macro tests), retains up to 3 sorted co-changed tests within
+     the budget so regression tests are never dropped.
+3. **Monotonic distance-tiered coverage selection**:
+   - Replaces single-pass raw-weight greedy selection with 5 monotonic tiers on
+     HigherGraphen's `WeightedCoverageSelector`:
+     - Tier 0: co-changed tests (`git diff`)
+     - Tier 1: close definite tests (`d <= 2`, `calls` only)
+     - Tier 2: near tests (`d <= 4`)
+     - Tier 3: medium tests (`d <= 6`)
+     - Tier 4: deep fallback (`d <= searched_depth`) only for still-uncovered items
+   - Raising `--depth` (e.g. `6 -> 15`) never replaces close or co-changed
+     focused tests with a distant catch-all test.
+
 ## v0.5.1
 
 Fixes 4 field-report findings on `v0.5.0` (`EXTRACTOR_VERSION = "8"`,

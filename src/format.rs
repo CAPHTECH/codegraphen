@@ -358,9 +358,18 @@ pub fn format_impact(report: &ImpactReport) -> String {
             } else {
                 String::new()
             };
+            let depth_tag = if plan.searched_depth > 0 {
+                if plan.auto_deepened {
+                    format!(", auto-depth<={}", plan.searched_depth)
+                } else {
+                    format!(", depth<={}", plan.searched_depth)
+                }
+            } else {
+                String::new()
+            };
             let _ = write!(
                 out,
-                "\nminimal tests ({}/{} reachable{targets_tag}, weight {}/{}):",
+                "\nminimal tests ({}/{} reachable{targets_tag}{depth_tag}, weight {}/{}):",
                 plan.selected_tests.len(),
                 plan.total_reachable_tests,
                 plan.covered_weight,
@@ -368,16 +377,28 @@ pub fn format_impact(report: &ImpactReport) -> String {
             );
             for t in &plan.selected_tests {
                 let tloc = fmt_loc(t.rel_path.as_deref(), t.start_line);
+                let changed_tag = if t.co_changed { " [changed]" } else { "" };
                 let _ = write!(
                     out,
-                    "\n  {} ({tloc}) d{} covers=[{}]",
+                    "\n  {} ({tloc}) d{}{changed_tag} covers=[{}]",
                     t.label,
                     t.min_depth,
                     t.covers_labels.join(", ")
                 );
             }
             if !plan.uncovered_targets.is_empty() {
-                let _ = write!(out, "\n  uncovered: {}", plan.uncovered_targets.join(", "));
+                if plan.direct_targets_total == 0
+                    || plan.direct_targets_covered < plan.direct_targets_total
+                {
+                    let next_depth = plan.searched_depth.max(6) + 4;
+                    let _ = write!(
+                        out,
+                        "\n  uncovered: {} (pass --depth {next_depth} to search deeper)",
+                        plan.uncovered_targets.join(", ")
+                    );
+                } else {
+                    let _ = write!(out, "\n  uncovered: {}", plan.uncovered_targets.join(", "));
+                }
             }
         }
     }
@@ -437,9 +458,18 @@ pub fn format_diff_impact(report: &DiffImpactReport) -> String {
     } else {
         String::new()
     };
+    let depth_tag = if plan.searched_depth > 0 {
+        if plan.auto_deepened {
+            format!(", auto-depth<={}", plan.searched_depth)
+        } else {
+            format!(", depth<={}", plan.searched_depth)
+        }
+    } else {
+        String::new()
+    };
     let _ = write!(
         out,
-        "\nminimal tests ({}/{} reachable{targets_tag}, weight {}/{}):",
+        "\nminimal tests ({}/{} reachable{targets_tag}{depth_tag}, weight {}/{}):",
         plan.selected_tests.len(),
         plan.total_reachable_tests,
         plan.covered_weight,
@@ -447,16 +477,27 @@ pub fn format_diff_impact(report: &DiffImpactReport) -> String {
     );
     for t in &plan.selected_tests {
         let tloc = fmt_loc(t.rel_path.as_deref(), t.start_line);
+        let changed_tag = if t.co_changed { " [changed]" } else { "" };
         let _ = write!(
             out,
-            "\n  {} ({tloc}) d{} covers=[{}]",
+            "\n  {} ({tloc}) d{}{changed_tag} covers=[{}]",
             t.label,
             t.min_depth,
             t.covers_labels.join(", ")
         );
     }
     if !plan.uncovered_targets.is_empty() {
-        let _ = write!(out, "\n  uncovered: {}", plan.uncovered_targets.join(", "));
+        if plan.direct_targets_total == 0 || plan.direct_targets_covered < plan.direct_targets_total
+        {
+            let next_depth = plan.searched_depth.max(6) + 4;
+            let _ = write!(
+                out,
+                "\n  uncovered: {} (pass --depth {next_depth} to search deeper)",
+                plan.uncovered_targets.join(", ")
+            );
+        } else {
+            let _ = write!(out, "\n  uncovered: {}", plan.uncovered_targets.join(", "));
+        }
     }
     if !report.propagated_possible_callers.is_empty() {
         let _ = write!(

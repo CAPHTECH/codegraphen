@@ -735,6 +735,9 @@ pub struct SelectedTest {
     pub covers_labels: Vec<String>,
     /// Shortest hop depth from this test to any covered target.
     pub min_depth: usize,
+    /// True when this test (or its dedicated test file) was modified/added in the same git diff.
+    #[serde(default)]
+    pub co_changed: bool,
 }
 
 /// Minimal test set covering changed/target symbols via HigherGraphen weighted set cover.
@@ -758,6 +761,12 @@ pub struct MinimalTestPlan {
     /// Total directly changed/target production symbols in the universe.
     #[serde(default)]
     pub direct_targets_total: usize,
+    /// Maximum reverse call-graph depth actually searched to build this plan.
+    #[serde(default)]
+    pub searched_depth: usize,
+    /// True when uncovered targets triggered automatic deepening past the initial depth.
+    #[serde(default)]
+    pub auto_deepened: bool,
 }
 
 /// Architecture invariant violation from `.codegraphen.toml` `[[invariants]]`.

@@ -34,7 +34,7 @@ use higher_graphen_structure::space::{
     CycleSearchOptions, GraphPath, ReachabilityQuery, SubgraphAnalyticsInput, TraversalDirection,
     TraversalOptions, WeightedCoverageSelector, WeightedUniverseElement,
 };
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::Path;
 use std::process::Command;
 
@@ -360,11 +360,91 @@ fn count_bounded_callers(db: &CodeGraphDb, root_id: &str, max_depth: usize) -> R
     Ok(visited.len().saturating_sub(1))
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ReachInfo {
+    min_hops: usize,
+    min_cost: usize,
+    has_definite: bool,
+}
+
+fn bfs_reach_tests(
+    uid: &str,
+    rev_adj: &HashMap<String, Vec<(String, bool)>>,
+    test_ids: &BTreeSet<String>,
+    max_d: usize,
+    max_nodes: usize,
+) -> BTreeMap<String, ReachInfo> {
+    let mut best: HashMap<String, (usize, usize, bool)> = HashMap::new();
+    best.insert(uid.to_owned(), (0, 0, true));
+    let mut queue: VecDeque<(String, usize, usize, bool)> =
+        VecDeque::from([(uid.to_owned(), 0, 0, true)]);
+    let mut reached: BTreeMap<String, ReachInfo> = BTreeMap::new();
+
+    while let Some((cur, hops, cost, is_def)) = queue.pop_front() {
+        if hops >= max_d {
+            continue;
+        }
+        let Some(callers) = rev_adj.get(&cur) else {
+            continue;
+        };
+        for (caller, edge_def) in callers {
+            let next_hops = hops + 1;
+            let next_cost = cost + if *edge_def { 1 } else { 3 };
+            let next_def = is_def && *edge_def;
+            if test_ids.contains(caller) {
+                reached
+                    .entry(caller.clone())
+                    .and_modify(|info| {
+                        info.min_hops = info.min_hops.min(next_hops);
+                        info.min_cost = info.min_cost.min(next_cost);
+                        info.has_definite = info.has_definite || next_def;
+                    })
+                    .or_insert(ReachInfo {
+                        min_hops: next_hops,
+                        min_cost: next_cost,
+                        has_definite: next_def,
+                    });
+            }
+            match best.get_mut(caller) {
+                Some((ph, pc, pd)) => {
+                    let improves = next_hops < *ph || next_cost < *pc || (next_def && !*pd);
+                    if improves {
+                        *ph = (*ph).min(next_hops);
+                        *pc = (*pc).min(next_cost);
+                        *pd = *pd || next_def;
+                        queue.push_back((caller.clone(), next_hops, next_cost, next_def));
+                    }
+                }
+                None => {
+                    if best.len() < max_nodes {
+                        best.insert(caller.clone(), (next_hops, next_cost, next_def));
+                        queue.push_back((caller.clone(), next_hops, next_cost, next_def));
+                    }
+                }
+            }
+        }
+    }
+    reached
+}
+
 /// Computes a minimal test set covering `target_ids` (weight 10) and up to 30 of their
 /// depth-1 production callers (weight 2) using HigherGraphen's [`WeightedCoverageSelector`].
 pub fn select_minimal_tests(
     db: &CodeGraphDb,
     target_ids: &[String],
+    max_depth: usize,
+    budget: Option<usize>,
+) -> Result<MinimalTestPlan> {
+    select_minimal_tests_with_changed(db, target_ids, &BTreeSet::new(), max_depth, budget)
+}
+
+/// Computes a minimal test set with adaptive deepening and monotonic distance-tiered
+/// selection that prioritizes `co_changed_test_ids` and close focused tests over distant
+/// catch-all tests.
+pub fn select_minimal_tests_with_changed(
+    db: &CodeGraphDb,
+    target_ids: &[String],
+    co_changed_test_ids: &BTreeSet<String>,
     max_depth: usize,
     budget: Option<usize>,
 ) -> Result<MinimalTestPlan> {
@@ -409,134 +489,363 @@ pub fn select_minimal_tests(
             total_weight: 0,
             direct_targets_covered: 0,
             direct_targets_total: 0,
+            searched_depth: 0,
+            auto_deepened: false,
         });
     }
 
     let test_ids = db.load_test_cell_ids()?;
-    let eff_depth = max_depth.max(6);
-    let max_nodes = 2_000usize;
-    // Map each reaching test cell -> (covered universe IDs, weighted path cost, direct hits).
-    let mut test_covers: BTreeMap<String, (BTreeSet<String>, usize, u32)> = BTreeMap::new();
+    // Load the reverse call graph once into memory so adaptive deepening is sub-50ms.
+    let mut rev_raw: HashMap<String, HashMap<String, bool>> = HashMap::new();
+    for (from_id, to_id, rel, _conf) in
+        db.load_typed_edges_by_types(&["calls", "possible_calls", "references"])?
+    {
+        if from_id.starts_with("unresolved:")
+            || to_id.starts_with("unresolved:")
+            || from_id == to_id
+        {
+            continue;
+        }
+        let is_definite = rel == "calls";
+        rev_raw
+            .entry(to_id)
+            .or_default()
+            .entry(from_id)
+            .and_modify(|d| *d = *d || is_definite)
+            .or_insert(is_definite);
+    }
+    let rev_adj: HashMap<String, Vec<(String, bool)>> = rev_raw
+        .into_iter()
+        .map(|(to_id, map)| {
+            let mut list: Vec<(String, bool)> = map.into_iter().collect();
+            list.sort_by(|a, b| a.0.cmp(&b.0));
+            (to_id, list)
+        })
+        .collect();
+
+    // Test helpers (functions in `context:test` called by another test) are deprioritized
+    // behind runnable test entrypoints so `minimal tests` selects `#[test]` functions rather
+    // than internal helpers like `call_fix()` or `setup()`.
+    let test_helper_ids: BTreeSet<String> = test_ids
+        .iter()
+        .filter(|tid| {
+            rev_adj
+                .get(*tid)
+                .is_some_and(|callers| callers.iter().any(|(c, _)| test_ids.contains(c)))
+        })
+        .cloned()
+        .collect();
+
+    let initial_depth = max_depth.max(6);
+    let adaptive_cap = max_depth.max(12);
+    let max_nodes = 4_000usize;
+    let mut test_reach: BTreeMap<String, BTreeMap<String, ReachInfo>> = BTreeMap::new();
+    let mut covered_at_initial: BTreeSet<String> = BTreeSet::new();
+
     for uid in universe_weights.keys() {
-        let mut best_cost: BTreeMap<String, usize> = BTreeMap::new();
-        best_cost.insert(uid.clone(), 0);
-        let mut queue = VecDeque::from([(uid.clone(), 0usize, 0usize)]);
-        while let Some((cur, depth, cost)) = queue.pop_front() {
-            if depth >= eff_depth {
+        let reached = bfs_reach_tests(uid, &rev_adj, &test_ids, initial_depth, max_nodes);
+        if !reached.is_empty() {
+            covered_at_initial.insert(uid.clone());
+        }
+        for (tid, info) in reached {
+            test_reach
+                .entry(tid)
+                .or_default()
+                .entry(uid.clone())
+                .and_modify(|cur| {
+                    cur.min_hops = cur.min_hops.min(info.min_hops);
+                    cur.min_cost = cur.min_cost.min(info.min_cost);
+                    cur.has_definite = cur.has_definite || info.has_definite;
+                })
+                .or_insert(info);
+        }
+    }
+
+    let uncovered_after_initial: Vec<String> = direct_target_ids
+        .iter()
+        .filter(|uid| !covered_at_initial.contains(*uid))
+        .cloned()
+        .collect();
+
+    let (searched_depth, auto_deepened) =
+        if !uncovered_after_initial.is_empty() && initial_depth < adaptive_cap {
+            for uid in &uncovered_after_initial {
+                let reached = bfs_reach_tests(uid, &rev_adj, &test_ids, adaptive_cap, max_nodes);
+                for (tid, info) in reached {
+                    test_reach
+                        .entry(tid)
+                        .or_default()
+                        .entry(uid.clone())
+                        .and_modify(|cur| {
+                            cur.min_hops = cur.min_hops.min(info.min_hops);
+                            cur.min_cost = cur.min_cost.min(info.min_cost);
+                            cur.has_definite = cur.has_definite || info.has_definite;
+                        })
+                        .or_insert(info);
+                }
+            }
+            (adaptive_cap, true)
+        } else {
+            (initial_depth, false)
+        };
+
+    let mut remaining_universe: BTreeMap<String, u32> = universe_weights.clone();
+    let mut selected_order: Vec<String> = Vec::new();
+    let mut selected_set: BTreeSet<String> = BTreeSet::new();
+    let mut co_changed_selected: BTreeSet<String> = BTreeSet::new();
+
+    let run_tier = |eligible: &dyn Fn(&str, &ReachInfo) -> bool,
+                    remaining: &mut BTreeMap<String, u32>,
+                    order: &mut Vec<String>,
+                    selected: &mut BTreeSet<String>| {
+        // Prune any universe element already satisfied by an earlier-selected test at this tier.
+        let already_covered: Vec<String> = remaining
+            .keys()
+            .filter(|uid| {
+                selected.iter().any(|tid| {
+                    test_reach
+                        .get(tid)
+                        .and_then(|m| m.get(*uid))
+                        .is_some_and(|info| eligible(tid, info))
+                })
+            })
+            .cloned()
+            .collect();
+        for uid in already_covered {
+            remaining.remove(&uid);
+        }
+
+        if remaining.is_empty() || budget.is_some_and(|cap| order.len() >= cap) {
+            return;
+        }
+
+        let mut candidates = Vec::new();
+        for (test_id, reach_map) in &test_reach {
+            if selected.contains(test_id) {
                 continue;
             }
-            let incoming =
-                db.load_typed_incoming(&cur, &["calls", "possible_calls", "references"])?;
-            for (cid, _kind, _label, rel, _path, _line, _conf, _is_test, _ctx) in incoming {
-                if cid.starts_with("unresolved:") || cid == cur {
+            let mut cover_ids = Vec::new();
+            let mut min_hops = usize::MAX;
+            let mut min_cost = usize::MAX;
+            let mut direct_hits = 0u32;
+            for uid in remaining.keys() {
+                let Some(info) = reach_map.get(uid) else {
+                    continue;
+                };
+                if !eligible(test_id, info) {
                     continue;
                 }
-                let step_cost = if rel == "calls" { 1 } else { 3 };
-                let next_cost = cost + step_cost;
-                if test_ids.contains(&cid) {
-                    let entry = test_covers
-                        .entry(cid.clone())
-                        .or_insert_with(|| (BTreeSet::new(), usize::MAX, 0));
-                    if entry.0.insert(uid.clone()) && direct_target_ids.contains(uid) {
-                        entry.2 += 1;
+                if let Ok(id) = Id::new(uid.clone()) {
+                    cover_ids.push(id);
+                    min_hops = min_hops.min(info.min_hops);
+                    min_cost = min_cost.min(info.min_cost);
+                    if direct_target_ids.contains(uid) {
+                        direct_hits += 1;
                     }
-                    entry.1 = entry.1.min(next_cost);
                 }
-                let should_push = match best_cost.get(&cid) {
-                    Some(&prev) => next_cost < prev,
-                    None => best_cost.len() < max_nodes,
-                };
-                if should_push {
-                    best_cost.insert(cid.clone(), next_cost);
-                    queue.push_back((cid, depth + 1, next_cost));
+            }
+            if cover_ids.is_empty() {
+                continue;
+            }
+            let Ok(cid) = Id::new(test_id.clone()) else {
+                continue;
+            };
+            let closeness = 64u32.saturating_sub(min_hops.min(63) as u32);
+            let priority = direct_hits.saturating_mul(100).saturating_add(closeness);
+            candidates.push(
+                CoverageCandidate::new(cid, cover_ids)
+                    .with_priority(priority)
+                    .with_cost(min_cost.max(1) as u32),
+            );
+        }
+        if candidates.is_empty() {
+            return;
+        }
+
+        let universe_elems: Vec<WeightedUniverseElement> = remaining
+            .iter()
+            .filter_map(|(uid, w)| {
+                Id::new(uid.clone())
+                    .ok()
+                    .map(|id| WeightedUniverseElement::new(id, *w))
+            })
+            .collect();
+        let mut selector =
+            WeightedCoverageSelector::new(universe_elems).with_candidates(candidates);
+        if let Some(cap) = budget {
+            selector = selector.with_budget(cap - order.len());
+        }
+        let selection = selector.select();
+        for sid in &selection.selected_ids {
+            let s_str = sid.as_str().to_owned();
+            if selected.insert(s_str.clone()) {
+                order.push(s_str);
+            }
+        }
+        for covered_id in &selection.covered_ids {
+            remaining.remove(covered_id.as_str());
+        }
+    };
+
+    // Tier 0: co-changed runnable test entrypoints in the same git diff (any depth <= searched_depth).
+    if !co_changed_test_ids.is_empty() {
+        run_tier(
+            &|tid, _info| !test_helper_ids.contains(tid) && co_changed_test_ids.contains(tid),
+            &mut remaining_universe,
+            &mut selected_order,
+            &mut selected_set,
+        );
+        // Fallback: if co-changed tests weren't statically linked (e.g. CLI/fixture tests),
+        // retain up to 3 sorted co-changed tests (entrypoints first, then helpers) so regression
+        // tests are never dropped.
+        if selected_order.is_empty() {
+            let max_fallback = budget
+                .map(|cap| cap.saturating_sub(selected_order.len()))
+                .unwrap_or(3)
+                .min(3);
+            for tid in co_changed_test_ids
+                .iter()
+                .filter(|tid| !test_helper_ids.contains(*tid))
+            {
+                if co_changed_selected.len() >= max_fallback {
+                    break;
+                }
+                if db.load_cell_info(tid)?.is_some() && selected_set.insert(tid.clone()) {
+                    selected_order.push(tid.clone());
+                    co_changed_selected.insert(tid.clone());
+                }
+            }
+            if co_changed_selected.is_empty() {
+                for tid in co_changed_test_ids
+                    .iter()
+                    .filter(|tid| test_helper_ids.contains(*tid))
+                {
+                    if co_changed_selected.len() >= max_fallback {
+                        break;
+                    }
+                    if db.load_cell_info(tid)?.is_some() && selected_set.insert(tid.clone()) {
+                        selected_order.push(tid.clone());
+                        co_changed_selected.insert(tid.clone());
+                    }
                 }
             }
         }
     }
 
-    let total_reachable_tests = test_covers.len();
-    let universe_elems: Vec<WeightedUniverseElement> = universe_weights
+    // Tier 1: close definite test entrypoints (d <= 2, definite `calls` path).
+    run_tier(
+        &|tid, info| !test_helper_ids.contains(tid) && info.min_hops <= 2 && info.has_definite,
+        &mut remaining_universe,
+        &mut selected_order,
+        &mut selected_set,
+    );
+    // Tier 2: near test entrypoints (d <= 4, definite or possible).
+    run_tier(
+        &|tid, info| !test_helper_ids.contains(tid) && info.min_hops <= 4,
+        &mut remaining_universe,
+        &mut selected_order,
+        &mut selected_set,
+    );
+    // Tier 3: medium test entrypoints (d <= 6, definite or possible).
+    run_tier(
+        &|tid, info| !test_helper_ids.contains(tid) && info.min_hops <= 6,
+        &mut remaining_universe,
+        &mut selected_order,
+        &mut selected_set,
+    );
+    // Deep fallback (d > 6) and helper fallback only chase remaining direct targets,
+    // so distant E2E catch-all tests are never pulled in solely for indirect depth-1 callers.
+    remaining_universe.retain(|uid, _| direct_target_ids.contains(uid));
+    // Tier 4: deep test-entrypoint fallback (d <= searched_depth) only for targets still uncovered.
+    run_tier(
+        &|tid, info| !test_helper_ids.contains(tid) && info.min_hops <= searched_depth,
+        &mut remaining_universe,
+        &mut selected_order,
+        &mut selected_set,
+    );
+    // Tier 5: helper fallback (d <= searched_depth) if no runnable test entrypoint covered the item.
+    run_tier(
+        &|tid, info| test_helper_ids.contains(tid) && info.min_hops <= searched_depth,
+        &mut remaining_universe,
+        &mut selected_order,
+        &mut selected_set,
+    );
+
+    let fallback_not_in_reach = co_changed_selected
         .iter()
-        .filter_map(|(uid, w)| {
-            Id::new(uid.clone())
-                .ok()
-                .map(|id| WeightedUniverseElement::new(id, *w))
-        })
-        .collect();
-    let mut candidates = Vec::with_capacity(test_covers.len());
-    for (test_id, (covers, min_cost, direct_hits)) in &test_covers {
-        let Ok(cid) = Id::new(test_id.clone()) else {
-            continue;
-        };
-        let cover_ids: Vec<Id> = covers
-            .iter()
-            .filter_map(|u| Id::new(u.clone()).ok())
-            .collect();
-        candidates.push(
-            CoverageCandidate::new(cid, cover_ids)
-                .with_priority(*direct_hits)
-                .with_cost((*min_cost).max(1) as u32),
-        );
-    }
+        .filter(|tid| !test_reach.contains_key(*tid))
+        .count();
+    let total_reachable_tests = test_reach.len() + fallback_not_in_reach;
 
-    let mut selector = WeightedCoverageSelector::new(universe_elems).with_candidates(candidates);
-    if let Some(cap) = budget {
-        selector = selector.with_budget(cap);
-    }
-    let selection = selector.select();
-
-    let mut selected_tests = Vec::with_capacity(selection.selected_ids.len());
-    for sid in &selection.selected_ids {
-        let s_str = sid.as_str();
+    let mut final_covered_ids: BTreeSet<String> = BTreeSet::new();
+    let mut selected_tests = Vec::with_capacity(selected_order.len());
+    for s_str in &selected_order {
         let meta = db.load_hop_node_meta(s_str, 1, "test".to_owned())?;
-        let (covers, min_depth, _) = test_covers
-            .get(s_str)
-            .cloned()
-            .unwrap_or_else(|| (BTreeSet::new(), 1, 0));
-        let mut covers_labels: Vec<String> = covers
-            .iter()
-            .filter_map(|u| universe_labels.get(u).cloned())
-            .collect();
-        covers_labels.sort();
+        let (covers_labels, min_depth) = if let Some(reach_map) = test_reach.get(s_str) {
+            let mut labels = Vec::new();
+            let mut md = usize::MAX;
+            for (uid, info) in reach_map {
+                if let Some(label) = universe_labels.get(uid) {
+                    labels.push(label.clone());
+                    md = md.min(info.min_hops);
+                    final_covered_ids.insert(uid.clone());
+                }
+            }
+            labels.sort();
+            if labels.is_empty() && co_changed_selected.contains(s_str) {
+                (vec!["(co-changed test)".to_owned()], 0)
+            } else {
+                (labels, if md == usize::MAX { 1 } else { md })
+            }
+        } else if co_changed_selected.contains(s_str) {
+            (vec!["(co-changed test)".to_owned()], 0)
+        } else {
+            (Vec::new(), 1)
+        };
         selected_tests.push(SelectedTest {
-            id: s_str.to_owned(),
+            id: s_str.clone(),
             label: meta.label,
             rel_path: meta.rel_path,
             start_line: meta.start_line,
             covers_labels,
             min_depth,
+            co_changed: co_changed_test_ids.contains(s_str),
         });
     }
 
     let direct_targets_total = direct_target_ids.len();
-    let direct_targets_covered = selection
-        .covered_ids
+    let direct_targets_covered = final_covered_ids
         .iter()
-        .filter(|id| direct_target_ids.contains(id.as_str()))
+        .filter(|id| direct_target_ids.contains(*id))
         .count();
-    let mut covered_targets: Vec<String> = selection
-        .covered_ids
-        .iter()
-        .filter_map(|id| universe_labels.get(id.as_str()).cloned())
-        .collect();
+    let mut covered_weight = 0u32;
+    let mut total_weight = 0u32;
+    let mut covered_targets = Vec::new();
+    let mut uncovered_targets = Vec::new();
+    for (uid, w) in &universe_weights {
+        total_weight = total_weight.saturating_add(*w);
+        let label = universe_labels.get(uid).cloned().unwrap_or_default();
+        if final_covered_ids.contains(uid) {
+            covered_weight = covered_weight.saturating_add(*w);
+            covered_targets.push(label);
+        } else {
+            uncovered_targets.push(label);
+        }
+    }
     covered_targets.sort();
-    let mut uncovered_targets: Vec<String> = selection
-        .uncovered_ids
-        .iter()
-        .filter_map(|id| universe_labels.get(id.as_str()).cloned())
-        .collect();
     uncovered_targets.sort();
-    let total_weight = selection.covered_weight + selection.uncovered_weight;
 
     Ok(MinimalTestPlan {
         selected_tests,
         total_reachable_tests,
         covered_targets,
         uncovered_targets,
-        covered_weight: selection.covered_weight,
+        covered_weight,
         total_weight,
         direct_targets_covered,
         direct_targets_total,
+        searched_depth,
+        auto_deepened,
     })
 }
 
@@ -882,7 +1191,7 @@ pub fn compute_diff_impact(
     max_tests: Option<usize>,
     invariants: &[InvariantRuleConfig],
 ) -> Result<DiffImpactReport> {
-    let (target_ids, source) = if !explicit_targets.is_empty() {
+    let (target_ids, co_changed_test_ids, source) = if !explicit_targets.is_empty() {
         let mut ids = Vec::new();
         for t in explicit_targets {
             let resolved = db.resolve_target_cell(t)?;
@@ -890,14 +1199,12 @@ pub fn compute_diff_impact(
                 ids.push(resolved);
             }
         }
-        (ids, "explicit".to_owned())
+        (ids, BTreeSet::new(), "explicit".to_owned())
     } else if let Some(root) = repo_root {
-        (
-            resolve_git_diff_symbols(db, root, git_ref)?,
-            "git_diff".to_owned(),
-        )
+        let (ids, changed_tests) = resolve_git_diff_breakdown(db, root, git_ref)?;
+        (ids, changed_tests, "git_diff".to_owned())
     } else {
-        (Vec::new(), "git_diff".to_owned())
+        (Vec::new(), BTreeSet::new(), "git_diff".to_owned())
     };
 
     if target_ids.is_empty() {
@@ -916,6 +1223,8 @@ pub fn compute_diff_impact(
                 total_weight: 0,
                 direct_targets_covered: 0,
                 direct_targets_total: 0,
+                searched_depth: 0,
+                auto_deepened: false,
             },
             candidate_callers: Vec::new(),
             propagated_possible_callers: Vec::new(),
@@ -1003,7 +1312,13 @@ pub fn compute_diff_impact(
         }
     }
 
-    let minimal_test_plan = select_minimal_tests(db, &target_ids, max_depth.max(3), max_tests)?;
+    let minimal_test_plan = select_minimal_tests_with_changed(
+        db,
+        &target_ids,
+        &co_changed_test_ids,
+        max_depth.max(3),
+        max_tests,
+    )?;
     let has_incomplete = !db.load_skipped_files()?.is_empty();
     let abs = propagate_abstract_impact(db, &target_ids, &definite_ids, max_depth, has_incomplete)?;
     let recommended_observations = recommend_next_observations(db, &candidate_callers, 3)?;
@@ -1105,6 +1420,23 @@ pub fn resolve_git_diff_symbols(
     repo_root: &Path,
     git_ref: Option<&str>,
 ) -> Result<Vec<String>> {
+    let hunks = collect_git_diff_hunks(repo_root, git_ref)?;
+    let mut ids = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (rel_path, ranges) in hunks {
+        for cid in db.load_symbols_in_line_ranges(&rel_path, &ranges)? {
+            if seen.insert(cid.clone()) {
+                ids.push(cid);
+            }
+        }
+    }
+    Ok(ids)
+}
+
+fn collect_git_diff_hunks(
+    repo_root: &Path,
+    git_ref: Option<&str>,
+) -> Result<BTreeMap<String, Vec<(usize, usize)>>> {
     let trimmed_ref = git_ref.map(str::trim).filter(|s| !s.is_empty());
     let mut hunks: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
     let invocations: Vec<Vec<&str>> = match trimmed_ref {
@@ -1128,16 +1460,48 @@ pub fn resolve_git_diff_symbols(
             hunks.entry(rel_path).or_default().extend(ranges);
         }
     }
-    let mut ids = Vec::new();
-    let mut seen = BTreeSet::new();
+    Ok(hunks)
+}
+
+fn resolve_git_diff_breakdown(
+    db: &CodeGraphDb,
+    repo_root: &Path,
+    git_ref: Option<&str>,
+) -> Result<(Vec<String>, BTreeSet<String>)> {
+    let hunks = collect_git_diff_hunks(repo_root, git_ref)?;
+    let mut all_ids = Vec::new();
+    let mut seen_all = BTreeSet::new();
+    let mut prod_ids = Vec::new();
+    let mut seen_prod = BTreeSet::new();
+    let mut co_changed_test_ids = BTreeSet::new();
+
     for (rel_path, ranges) in hunks {
+        let is_test_file = crate::storage::is_test_rel_path(&rel_path);
         for cid in db.load_symbols_in_line_ranges(&rel_path, &ranges)? {
-            if seen.insert(cid.clone()) {
-                ids.push(cid);
+            let is_test = is_test_file || db.load_cell_info(&cid)?.is_some_and(|info| info.is_test);
+            if seen_all.insert(cid.clone()) {
+                all_ids.push(cid.clone());
+            }
+            if is_test {
+                co_changed_test_ids.insert(cid);
+            } else if seen_prod.insert(cid.clone()) {
+                prod_ids.push(cid);
+            }
+        }
+        // For dedicated test files (e.g. `tests/issue_12_japanese_word_order.rs`),
+        // editing a helper or fixture counts all test callables in that file as co-changed.
+        if is_test_file {
+            for cid in db.load_symbols_in_line_ranges(&rel_path, &[])? {
+                co_changed_test_ids.insert(cid);
             }
         }
     }
-    Ok(ids)
+    let targets = if !prod_ids.is_empty() {
+        prod_ids
+    } else {
+        all_ids
+    };
+    Ok((targets, co_changed_test_ids))
 }
 
 /// Parses `git diff --unified=0` output into `rel_path -> Vec<(start_line, end_line)>`.
