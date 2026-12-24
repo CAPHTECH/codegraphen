@@ -1421,6 +1421,103 @@ impl CodeGraphDb {
         Ok(out)
     }
 
+    /// Loads unresolved `calls` whose target symbol matches `target_label`'s short name
+    /// (excluding stdlib paths, generic method names, mismatched uppercase type qualifiers,
+    /// other language families, and callers already connected by a definite edge or resolution).
+    #[allow(clippy::type_complexity)]
+    pub fn load_unresolved_same_name_callers(
+        &self,
+        space_id: &Id,
+        target_id: &str,
+        target_label: &str,
+        target_lang_family: &str,
+    ) -> Result<Vec<(String, String, String, Option<String>, Option<usize>, bool)>> {
+        let short = target_label.rsplit("::").next().unwrap_or(target_label);
+        if short.len() < 3 || crate::sync::is_generic_method_name(short) {
+            return Ok(Vec::new());
+        }
+        let target_owner_type = target_label.rsplit_once("::").and_then(|(prefix, _)| {
+            let seg = prefix.rsplit("::").next().unwrap_or(prefix);
+            let bare = seg.split('[').next().unwrap_or(seg).trim();
+            bare.chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_uppercase())
+                .then_some(bare)
+        });
+        let suffix_like = format!("%::{short}");
+        let sql = format!(
+            "SELECT DISTINCT c.cell_id, COALESCE(c.label, c.cell_id), COALESCE(u.label, u.cell_id),
+                    p.rel_path, p.start_line, {IS_TEST_EXPR}, COALESCE(p.language, '')
+             FROM hg_incidences i
+             JOIN hg_cells u ON u.cell_id = i.to_cell_id
+             JOIN hg_cells c ON c.cell_id = i.from_cell_id
+             LEFT JOIN symbol_payloads p ON p.cell_id = c.cell_id
+             WHERE i.space_id = ?1
+               AND i.relation_type = 'calls'
+               AND u.cell_type = 'code.unresolved'
+               AND (u.label = ?2 OR u.label LIKE ?3)
+               AND c.cell_id != ?4
+               AND NOT {IS_UNRESOLVED_EXPR}
+               AND NOT EXISTS (
+                   SELECT 1 FROM hg_incidences d
+                   WHERE d.space_id = ?1
+                     AND d.from_cell_id = c.cell_id
+                     AND d.to_cell_id = ?4
+                     AND d.relation_type = 'calls'
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM hg_accepted_resolutions ar
+                   WHERE ar.space_id = ?1
+                     AND ar.from_cell_id = c.cell_id
+                     AND ar.target_cell_id = ?4
+                     AND ar.relation_type = 'calls'
+               )
+             ORDER BY {IS_TEST_EXPR} ASC, COALESCE(p.rel_path, c.source_uri), COALESCE(c.label, c.cell_id), c.cell_id
+             LIMIT 25"
+        );
+        let mut stmt = self.store.connection().prepare(&sql)?;
+        let rows = stmt.query_map(
+            params![space_id.as_str(), short, suffix_like, target_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<i64>>(4)?.map(|v| v.max(0) as usize),
+                    row.get::<_, i64>(5)? != 0,
+                    row.get::<_, String>(6)?,
+                ))
+            },
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (cid, clabel, ulabel, rel_path, start_line, is_test, lang) = row?;
+            if ulabel.starts_with("std::")
+                || ulabel.starts_with("core::")
+                || ulabel.starts_with("alloc::")
+            {
+                continue;
+            }
+            if let Some((prefix, _)) = ulabel.rsplit_once("::") {
+                let seg = prefix.rsplit("::").next().unwrap_or(prefix).trim();
+                if seg.chars().next().is_some_and(|ch| ch.is_ascii_uppercase())
+                    && target_owner_type != Some(seg)
+                {
+                    continue;
+                }
+            }
+            if !target_lang_family.is_empty() && !lang.is_empty() {
+                let caller_fam = crate::sync::language_family_for_id(&lang);
+                if caller_fam != target_lang_family {
+                    continue;
+                }
+            }
+            out.push((cid, clabel, ulabel, rel_path, start_line, is_test));
+        }
+        Ok(out)
+    }
+
     /// Loads outgoing edges of a specific `relation_type` (used for trait dispatch).
     pub fn load_typed_outgoing_ids(
         &self,

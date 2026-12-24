@@ -199,6 +199,16 @@ pub fn format_impact(report: &ImpactReport) -> String {
             "\nsummary: {total_prod} prod callers, {total_test} test callers ({} raw callers omitted)",
             report.truncated_callers
         );
+        if !report.definite_prod_callers.is_empty()
+            && report.definite_prod_callers.len() == total_prod
+        {
+            let _ = write!(out, "\nprod callers ({total_prod}):");
+            let _ = write!(
+                out,
+                "\n{}",
+                format_hops_grouped(&report.definite_prod_callers)
+            );
+        }
         if !report.dominator_summary.is_empty() {
             let _ = write!(out, "\ndominators ({}):", report.dominator_summary.len());
             for node in &report.dominator_summary {

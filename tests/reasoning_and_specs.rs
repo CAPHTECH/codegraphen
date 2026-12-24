@@ -999,3 +999,352 @@ fn run_all() {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn prevents_stdlib_method_false_bindings_and_enforces_cargo_deps() {
+    let dir = temp_dir("stdlib_methods_cargo_deps");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/core\", \"crates/tools\"]\n",
+    );
+    write(
+        &repo,
+        "crates/core/Cargo.toml",
+        "[package]\nname = \"demo-core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &repo,
+        "crates/core/src/lib.rs",
+        r#"
+pub fn use_stdlib_methods(text: &str, m: &std::collections::HashMap<String, i32>) {
+    let _ = text.strip_prefix("by");
+    let _ = m.keys();
+    unrelated_tool_helper();
+}
+"#,
+    );
+    write(
+        &repo,
+        "crates/tools/Cargo.toml",
+        "[package]\nname = \"demo-tools\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ndemo-core = { path = \"../core\" }\n",
+    );
+    write(
+        &repo,
+        "crates/tools/src/lib.rs",
+        r#"
+pub fn strip_prefix<'a>(s: &'a str, p: &str) -> Option<&'a str> {
+    s.strip_prefix(p)
+}
+pub struct TypedBindings;
+impl TypedBindings {
+    pub fn keys(&self) -> Vec<String> { Vec::new() }
+}
+pub fn unrelated_tool_helper() {}
+"#,
+    );
+
+    sync_repository(&repo, &db, &registry).expect("sync");
+    let q = CodeGraphQuery::open(&db).expect("open query");
+
+    for sym in [
+        "strip_prefix",
+        "TypedBindings::keys",
+        "unrelated_tool_helper",
+    ] {
+        let impact = q.impact(sym, 2).expect("impact");
+        assert!(
+            impact
+                .definite_prod_callers
+                .iter()
+                .all(|n| n.label != "use_stdlib_methods"),
+            "use_stdlib_methods must NOT bind to {sym}: {:?}",
+            impact.definite_prod_callers
+        );
+    }
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn unresolved_same_name_call_marks_impact_open_with_obstructions() {
+    let dir = temp_dir("unresolved_same_name_obstruction");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    // Minimal layout with NO Cargo.toml: `crate_a::target_fn()` stays unresolved.
+    write(&repo, "crate_a/lib.rs", "pub fn target_fn() {}\n");
+    write(
+        &repo,
+        "crate_b/lib.rs",
+        "pub fn caller() { unknown_ext::target_fn(); }\n",
+    );
+
+    sync_repository(&repo, &db, &registry).expect("sync");
+    let q = CodeGraphQuery::open(&db).expect("open query");
+
+    let impact = q.impact("target_fn", 2).expect("impact target_fn");
+    assert_eq!(
+        impact.coverage_status, "open_with_obstructions",
+        "expected open_with_obstructions when unresolved same-name call exists: {impact:?}"
+    );
+    assert!(
+        impact
+            .candidate_callers
+            .iter()
+            .any(|c| c.label == "caller" && c.relation_type.starts_with("unresolved_call:")),
+        "expected caller in candidate_callers: {:?}",
+        impact.candidate_callers
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn impact_summary_prioritizes_production_callers_over_tests() {
+    let dir = temp_dir("prod_first_summary");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        "Cargo.toml",
+        "[package]\nname = \"demo-pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let mut prod_src = String::from("pub fn parse_kernel_source() {}\n");
+    for i in 0..5 {
+        prod_src.push_str(&format!(
+            "pub fn prod_entry_{i}() {{ parse_kernel_source(); }}\n"
+        ));
+    }
+    let mut test_src = String::from("use demo_pkg::parse_kernel_source;\n");
+    for i in 0..40 {
+        test_src.push_str(&format!(
+            "#[test]\nfn test_case_{i}() {{ parse_kernel_source(); }}\n"
+        ));
+    }
+    write(&repo, "src/lib.rs", &prod_src);
+    write(&repo, "tests/many.rs", &test_src);
+
+    sync_repository(&repo, &db, &registry).expect("sync");
+    let q = CodeGraphQuery::open(&db).expect("open query");
+
+    // Default max_callers=30: all 5 production callers fit and must be shown upfront.
+    let capped = q
+        .impact_with_options("parse_kernel_source", 2, Some(30), false)
+        .expect("impact capped");
+    assert_eq!(capped.total_prod_callers, 5);
+    assert_eq!(capped.total_test_callers, 40);
+    let formatted = codegraphen::format::format_impact(&capped);
+    assert!(
+        formatted.contains("prod callers (5):"),
+        "expected explicit prod callers section upfront:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("prod_entry_0"),
+        "expected prod_entry_0 visible upfront:\n{formatted}"
+    );
+
+    // Explicit --summary mode: production callers must appear in boundary_summary before tests.
+    let summary = q
+        .impact_with_options("parse_kernel_source", 2, Some(30), true)
+        .expect("impact summary");
+    assert!(summary.definite_prod_callers.is_empty());
+    assert!(
+        summary
+            .boundary_summary
+            .first()
+            .is_some_and(|n| n.label.starts_with("prod_entry_")),
+        "expected prod caller first in boundary_summary: {:?}",
+        summary.boundary_summary
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn resolves_same_crate_inline_mod_turbofish_and_dep_reexports() {
+    let dir = temp_dir("inline_mod_turbofish_reexport");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/base\", \"crates/facade\", \"crates/cli\"]\n",
+    );
+    write(
+        &repo,
+        "crates/base/Cargo.toml",
+        "[package]\nname = \"base-lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &repo,
+        "crates/base/src/lib.rs",
+        "pub struct InnerReq;\nimpl InnerReq { pub fn create() -> Self { Self } }\n",
+    );
+    write(
+        &repo,
+        "crates/facade/Cargo.toml",
+        "[package]\nname = \"facade-lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nbase-lib = { path = \"../base\" }\n",
+    );
+    write(
+        &repo,
+        "crates/facade/src/lib.rs",
+        "pub use base_lib::InnerReq;\n",
+    );
+    write(
+        &repo,
+        "crates/cli/Cargo.toml",
+        "[package]\nname = \"cli-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nfacade-lib = { path = \"../facade\" }\n",
+    );
+    write(
+        &repo,
+        "crates/cli/src/lib.rs",
+        r#"
+pub mod census {
+    pub fn json_kinds<T>() {}
+}
+
+pub fn call_everything() {
+    census::json_kinds::<u32>();
+    let _ = facade_lib::InnerReq::create();
+}
+
+#[cfg(test)]
+mod tests {
+    pub fn test_cache_root() {}
+    #[test]
+    fn runs_inline_qualified() {
+        tests::test_cache_root();
+        super::census::json_kinds::<String>();
+    }
+}
+"#,
+    );
+
+    sync_repository(&repo, &db, &registry).expect("sync");
+    let q = CodeGraphQuery::open(&db).expect("open query");
+
+    let jk = q.impact("json_kinds", 1).expect("impact json_kinds");
+    assert!(
+        jk.definite_prod_callers
+            .iter()
+            .any(|n| n.label == "call_everything"),
+        "missing turbofish caller call_everything: {:?}",
+        jk.definite_prod_callers
+    );
+    assert!(
+        jk.definite_test_callers
+            .iter()
+            .any(|n| n.label.contains("runs_inline_qualified")),
+        "missing super::census::json_kinds caller: {:?}",
+        jk.definite_test_callers
+    );
+
+    let tcr = q
+        .impact("test_cache_root", 1)
+        .expect("impact test_cache_root");
+    assert!(
+        tcr.definite_test_callers
+            .iter()
+            .any(|n| n.label.contains("runs_inline_qualified")),
+        "missing inline tests::test_cache_root caller: {:?}",
+        tcr.definite_test_callers
+    );
+
+    let ir = q
+        .impact("InnerReq::create", 1)
+        .expect("impact InnerReq::create");
+    assert!(
+        ir.definite_prod_callers
+            .iter()
+            .any(|n| n.label == "call_everything"),
+        "missing re-exported dep type call facade_lib::InnerReq::create: {:?}",
+        ir.definite_prod_callers
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn captures_rust_function_values_in_returns_lets_structs_and_arrays() {
+    let dir = temp_dir("fn_values_everywhere");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        "src/lib.rs",
+        r#"
+pub fn target() -> i32 { 42 }
+
+pub fn as_value() -> fn() -> i32 {
+    target
+}
+
+pub fn via_return() -> fn() -> i32 {
+    return target;
+}
+
+pub fn via_let() -> fn() -> i32 {
+    let f: fn() -> i32 = target;
+    f
+}
+
+pub struct Handler {
+    pub cb: fn() -> i32,
+}
+
+pub fn via_struct() -> Handler {
+    Handler { cb: target }
+}
+
+pub fn via_array() -> [fn() -> i32; 1] {
+    [target]
+}
+
+pub fn shadows_local(target: i32) -> i32 {
+    target
+}
+"#,
+    );
+
+    sync_repository(&repo, &db, &registry).expect("sync");
+    let q = CodeGraphQuery::open(&db).expect("open query");
+
+    let impact = q.impact("target", 1).expect("impact target");
+    assert_eq!(impact.coverage_status, "open_with_obstructions");
+    let ref_labels: Vec<&str> = impact
+        .candidate_callers
+        .iter()
+        .filter(|c| c.relation_type == "references")
+        .map(|c| c.label.as_str())
+        .collect();
+    for expected in [
+        "as_value",
+        "via_return",
+        "via_let",
+        "via_struct",
+        "via_array",
+    ] {
+        assert!(
+            ref_labels.contains(&expected),
+            "missing function-value reference from {expected}: {ref_labels:?}"
+        );
+    }
+    assert!(
+        !ref_labels.contains(&"shadows_local"),
+        "local parameter shadowing `target` must NOT be recorded as a reference: {ref_labels:?}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}

@@ -7,7 +7,7 @@ use crate::analyzer::common::{
 use crate::analyzer::LanguageAnalyzer;
 use crate::error::{CodeGraphenError, Result};
 use crate::model::{ExtractedFile, SymbolKind, SymbolRefTarget};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::Node;
 
 /// Extracts Rust files, modules, types, traits, functions, methods, consts, and relations.
@@ -177,7 +177,7 @@ fn visit_items<'a>(
                 );
             }
             "const_item" => {
-                record_named_item(
+                if let Some(const_id) = record_named_item(
                     builder,
                     child,
                     owner_id,
@@ -186,7 +186,29 @@ fn visit_items<'a>(
                     SymbolKind::Const,
                     false,
                     item_test,
-                );
+                ) {
+                    if let Some(value) = child.child_by_field_name("value") {
+                        let empty_locals = BTreeSet::new();
+                        collect_value_ref(builder, value, &const_id, owner_type, &empty_locals);
+                    }
+                }
+            }
+            "static_item" => {
+                if let Some(static_id) = record_named_item(
+                    builder,
+                    child,
+                    owner_id,
+                    scope_prefix,
+                    owner_type,
+                    SymbolKind::Const,
+                    false,
+                    item_test,
+                ) {
+                    if let Some(value) = child.child_by_field_name("value") {
+                        let empty_locals = BTreeSet::new();
+                        collect_value_ref(builder, value, &static_id, owner_type, &empty_locals);
+                    }
+                }
             }
             "impl_item" => visit_impl(builder, child, owner_id, scope_prefix, item_test),
             "use_declaration" => {
@@ -243,11 +265,13 @@ fn record_named_item(
     if scan_calls {
         if let Some(body) = node.child_by_field_name("body") {
             let mut var_types = BTreeMap::new();
-            if let Some(params) = node.child_by_field_name("parameters") {
-                collect_param_types(params, builder.source, &mut var_types);
+            let params = node.child_by_field_name("parameters");
+            if let Some(params_node) = params {
+                collect_param_types(params_node, builder.source, &mut var_types);
             }
             collect_let_types(body, builder.source, &mut var_types);
-            collect_calls(builder, body, &sym_id, owner_type, &var_types);
+            let local_vars = collect_local_var_names(params, body, builder.source);
+            collect_calls(builder, body, &sym_id, owner_type, &var_types, &local_vars);
         }
     }
     Some(sym_id)
@@ -290,6 +314,7 @@ fn collect_calls(
     caller_id: &str,
     owner_type: Option<&str>,
     var_types: &BTreeMap<String, String>,
+    local_vars: &BTreeSet<String>,
 ) {
     match node.kind() {
         "call_expression" => {
@@ -299,7 +324,62 @@ fn collect_calls(
                 }
             }
             if let Some(args) = node.child_by_field_name("arguments") {
-                collect_fn_value_refs(builder, args, caller_id, owner_type, var_types);
+                let mut cursor = args.walk();
+                for arg in args.named_children(&mut cursor) {
+                    collect_value_ref(builder, arg, caller_id, owner_type, local_vars);
+                }
+            }
+        }
+        "block" => {
+            if let Some(last) = last_named_non_comment_child(node) {
+                if !matches!(
+                    last.kind(),
+                    "expression_statement"
+                        | "let_declaration"
+                        | "use_declaration"
+                        | "function_item"
+                        | "struct_item"
+                        | "enum_item"
+                        | "impl_item"
+                        | "trait_item"
+                        | "mod_item"
+                        | "const_item"
+                        | "static_item"
+                        | "type_item"
+                        | "attribute_item"
+                ) {
+                    collect_value_ref(builder, last, caller_id, owner_type, local_vars);
+                }
+            }
+        }
+        "return_expression" => {
+            if let Some(val) = node.named_child(0) {
+                collect_value_ref(builder, val, caller_id, owner_type, local_vars);
+            }
+        }
+        "let_declaration" => {
+            if let Some(val) = node.child_by_field_name("value") {
+                collect_value_ref(builder, val, caller_id, owner_type, local_vars);
+            }
+        }
+        "assignment_expression" => {
+            if let Some(right) = node.child_by_field_name("right") {
+                collect_value_ref(builder, right, caller_id, owner_type, local_vars);
+            }
+        }
+        "field_initializer" => {
+            if let Some(val) = node.child_by_field_name("value") {
+                collect_value_ref(builder, val, caller_id, owner_type, local_vars);
+            }
+        }
+        "match_arm" => {
+            if let Some(val) = node.child_by_field_name("value") {
+                collect_value_ref(builder, val, caller_id, owner_type, local_vars);
+            }
+        }
+        "closure_expression" => {
+            if let Some(body) = node.child_by_field_name("body") {
+                collect_value_ref(builder, body, caller_id, owner_type, local_vars);
             }
         }
         "macro_invocation" => {
@@ -315,63 +395,166 @@ fn collect_calls(
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_calls(builder, child, caller_id, owner_type, var_types);
+        collect_calls(builder, child, caller_id, owner_type, var_types, local_vars);
     }
 }
 
-fn collect_fn_value_refs(
+fn last_named_non_comment_child(node: Node<'_>) -> Option<Node<'_>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .filter(|child| !matches!(child.kind(), "line_comment" | "block_comment"))
+        .last()
+}
+
+fn collect_value_ref(
     builder: &mut FileBuilder<'_>,
-    args: Node<'_>,
+    expr: Node<'_>,
     caller_id: &str,
     owner_type: Option<&str>,
-    var_types: &BTreeMap<String, String>,
+    local_vars: &BTreeSet<String>,
 ) {
-    let mut cursor = args.walk();
-    for arg in args.named_children(&mut cursor) {
-        match arg.kind() {
-            "identifier" => {
-                let name = normalize_inline(node_text(arg, builder.source));
-                if !name.is_empty()
-                    && name != "self"
-                    && !var_types.contains_key(&name)
-                    && !is_rust_ignored_macro_ident(&name)
-                {
-                    builder.add_ref(
-                        caller_id,
-                        "references",
-                        SymbolRefTarget {
-                            name,
-                            is_self_call: false,
-                            is_method_call: false,
-                            receiver_type_hint: None,
-                            owner_type: owner_type.map(str::to_owned),
-                        },
-                    );
-                }
+    match expr.kind() {
+        "identifier" => {
+            let name = normalize_inline(node_text(expr, builder.source));
+            if !name.is_empty()
+                && !matches!(name.as_str(), "self" | "Self")
+                && !starts_uppercase(&name)
+                && !local_vars.contains(&name)
+                && !is_rust_ignored_macro_ident(&name)
+            {
+                builder.add_ref(
+                    caller_id,
+                    "references",
+                    SymbolRefTarget {
+                        name,
+                        is_self_call: false,
+                        is_method_call: false,
+                        receiver_type_hint: None,
+                        owner_type: owner_type.map(str::to_owned),
+                    },
+                );
             }
-            "scoped_identifier" => {
-                let raw = strip_turbofish(&normalize_inline(node_text(arg, builder.source)));
-                if !raw.is_empty() {
-                    let receiver_type_hint = raw
-                        .rsplit_once("::")
-                        .map(|(prefix, _)| prefix.rsplit("::").next().unwrap_or(prefix))
-                        .filter(|ty| starts_uppercase(ty))
-                        .map(str::to_owned);
-                    builder.add_ref(
-                        caller_id,
-                        "references",
-                        SymbolRefTarget {
-                            name: raw,
-                            is_self_call: false,
-                            is_method_call: false,
-                            receiver_type_hint,
-                            owner_type: owner_type.map(str::to_owned),
-                        },
-                    );
-                }
-            }
-            _ => {}
         }
+        "scoped_identifier" => {
+            let raw = strip_turbofish(&normalize_inline(node_text(expr, builder.source)));
+            if !raw.is_empty() {
+                let receiver_type_hint = raw
+                    .rsplit_once("::")
+                    .map(|(prefix, _)| prefix.rsplit("::").next().unwrap_or(prefix))
+                    .filter(|ty| starts_uppercase(ty))
+                    .map(str::to_owned);
+                builder.add_ref(
+                    caller_id,
+                    "references",
+                    SymbolRefTarget {
+                        name: raw,
+                        is_self_call: false,
+                        is_method_call: false,
+                        receiver_type_hint,
+                        owner_type: owner_type.map(str::to_owned),
+                    },
+                );
+            }
+        }
+        "generic_function" => {
+            if let Some(func) = expr.child_by_field_name("function") {
+                collect_value_ref(builder, func, caller_id, owner_type, local_vars);
+            }
+        }
+        "reference_expression" | "type_cast_expression" => {
+            if let Some(inner) = expr.child_by_field_name("value") {
+                collect_value_ref(builder, inner, caller_id, owner_type, local_vars);
+            }
+        }
+        "parenthesized_expression" => {
+            if let Some(inner) = expr.named_child(0) {
+                collect_value_ref(builder, inner, caller_id, owner_type, local_vars);
+            }
+        }
+        "tuple_expression" | "array_expression" => {
+            let mut cursor = expr.walk();
+            for item in expr.named_children(&mut cursor) {
+                collect_value_ref(builder, item, caller_id, owner_type, local_vars);
+            }
+        }
+        "if_expression" => {
+            if let Some(cons) = expr.child_by_field_name("consequence") {
+                collect_value_ref(builder, cons, caller_id, owner_type, local_vars);
+            }
+            if let Some(alt) = expr.child_by_field_name("alternative") {
+                collect_value_ref(builder, alt, caller_id, owner_type, local_vars);
+            }
+        }
+        "else_clause" => {
+            if let Some(inner) = expr.named_child(0) {
+                collect_value_ref(builder, inner, caller_id, owner_type, local_vars);
+            }
+        }
+        "block" => {
+            if let Some(last) = last_named_non_comment_child(expr) {
+                if !matches!(last.kind(), "expression_statement" | "let_declaration") {
+                    collect_value_ref(builder, last, caller_id, owner_type, local_vars);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_local_var_names(
+    params: Option<Node<'_>>,
+    body: Node<'_>,
+    source: &str,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    if let Some(params_node) = params {
+        collect_pattern_idents(params_node, source, &mut out);
+    }
+    collect_body_binding_idents(body, source, &mut out);
+    out
+}
+
+fn collect_body_binding_idents(node: Node<'_>, source: &str, out: &mut BTreeSet<String>) {
+    match node.kind() {
+        "let_declaration" | "for_expression" | "let_condition" => {
+            if let Some(pat) = node.child_by_field_name("pattern") {
+                collect_pattern_idents(pat, source, out);
+            }
+        }
+        "closure_parameters" | "match_pattern" => {
+            collect_pattern_idents(node, source, out);
+        }
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_body_binding_idents(child, source, out);
+    }
+}
+
+fn collect_pattern_idents(node: Node<'_>, source: &str, out: &mut BTreeSet<String>) {
+    match node.kind() {
+        "identifier" => {
+            let name = normalize_inline(node_text(node, source));
+            if is_ident(&name) && !starts_uppercase(&name) && name != "_" {
+                out.insert(name);
+            }
+            return;
+        }
+        "parameter" => {
+            if let Some(pat) = node.child_by_field_name("pattern") {
+                collect_pattern_idents(pat, source, out);
+            }
+            return;
+        }
+        "type_identifier" | "scoped_type_identifier" | "generic_type" | "scoped_identifier" => {
+            return;
+        }
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_pattern_idents(child, source, out);
     }
 }
 
@@ -694,6 +877,9 @@ fn extract_callee(
     var_types: &BTreeMap<String, String>,
 ) -> Option<SymbolRefTarget> {
     match node.kind() {
+        "generic_function" => node
+            .child_by_field_name("function")
+            .and_then(|func| extract_callee(func, source, owner_type, var_types)),
         "identifier" => {
             let name = normalize_inline(node_text(node, source));
             (!name.is_empty()).then(|| SymbolRefTarget {

@@ -824,9 +824,9 @@ fn upgrades_extractor_v3_database_to_v4_with_sqlite_v2_compression() {
     write(&repo, "src/a.rs", "pub fn alpha() { beta(); }\n");
     write(&repo, "src/b.rs", "pub fn beta() {}\n");
 
-    let first = sync_repository(&repo, &db, &registry).expect("initial v5 sync");
+    let first = sync_repository(&repo, &db, &registry).expect("initial v6 sync");
     assert!(!first.reindexed);
-    assert_eq!(EXTRACTOR_VERSION, "5");
+    assert_eq!(EXTRACTOR_VERSION, "6");
 
     // Simulate a v0.3.0 database with extractor_version = "3" and populated provenance_json.
     {
@@ -851,7 +851,7 @@ fn upgrades_extractor_v3_database_to_v4_with_sqlite_v2_compression() {
             .expect("open db")
             .load_extractor_version()
             .expect("version"),
-        Some("5".to_owned())
+        Some("6".to_owned())
     );
 
     // Verify schema v2 compression: standard cells have provenance_json = NULL and has_undirected = 0.

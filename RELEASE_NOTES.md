@@ -1,5 +1,46 @@
 # Release Notes
 
+## v0.4.3
+
+Addresses 5 real-world Rust call-graph accuracy and UX findings from field
+testing (`EXTRACTOR_VERSION = "6"`, auto-rebuilds existing indexes):
+
+- **Stdlib method false-binding & `Cargo.toml` dependency isolation**:
+  - In Rust, method calls (`.f()`) now resolve exclusively to `code.method`
+    cells (never binding `text.strip_prefix("by")` to a free function
+    `strip_prefix`), and `is_generic_method_name` now covers common Rust stdlib
+    collection/string/path/sync/numeric methods (e.g. `strip_prefix`, `keys`,
+    `values`, `split_once`, `lock`).
+  - `discover_workspace_crates` now parses `[dependencies]`,
+    `[dev-dependencies]`, `[build-dependencies]`, `[target.*.dependencies]`,
+    dotted dep tables, and `package = "..."` aliases, and enforces transitive
+    workspace dependency reachability so unrelated crates cannot cross-bind.
+- **Unresolved same-name call obstructions (`impact`)**:
+  - Added `load_unresolved_same_name_callers` so unresolved non-generic calls
+    matching a symbol's short name (e.g. `unknown_ext::target_fn()` in minimal
+    repos without `Cargo.toml`) surface as `unresolved_call:...` candidates
+    and mark `impact` as `open_with_obstructions` instead of falsely reporting
+    `status: closed`.
+- **Production-first hub-symbol `impact` summaries**:
+  - `dominator_summary` and `boundary_summary` now order production callers
+    ahead of test callers (seeding production callers when heavy test fan-in
+    fills the subgraph cap), and `format_impact` prints `prod callers (N):`
+    upfront whenever all production callers fit within `max_callers`.
+- **Same-crate inline modules, turbofish & transitive re-exports**:
+  - Added `generic_function` support in `extract_callee` so turbofish calls
+    (`foo::<T>()`, `census::json_kinds::<String>()`) are captured.
+  - Added inline `mod` and mixed `file_mod::inline_mod::fn` resolution across
+    `self::`, `super::`, `crate::`, workspace crate, and relative qualified
+    paths (e.g. `tests::test_cache_root()`, `census::json_kinds()`), plus
+    transitive workspace dependency lookup for re-exported types
+    (e.g. `facade_lib::InnerReq::create()`).
+- **Function-value references in Rust**:
+  - Expanded value-position `references` extraction beyond call arguments to
+    cover tail expressions (`fn as_value() -> fn() -> i32 { target }`),
+    `return`, `let`, assignments, struct field initializers, match arms,
+    closures, arrays/tuples, casts, references, `const`/`static` items, and
+    branch blocks — while excluding local parameter/pattern bindings.
+
 ## v0.4.2
 
 Fixes the v0.4.0/v0.4.1 cross-crate Rust call-resolution regression where fresh

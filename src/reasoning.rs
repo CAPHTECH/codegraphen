@@ -126,6 +126,39 @@ pub fn compute_impact_with_options(
         }
     }
 
+    // Surface unresolved calls with the same non-generic short name so callers like
+    // `unknown_crate::target_fn()` prevent a false `status: closed`.
+    if target_is_callable {
+        let target_lang_family = payload
+            .as_ref()
+            .map(|p| crate::sync::language_family_for_id(&p.language))
+            .unwrap_or("");
+        let definite_ids: BTreeSet<&str> = all_callers.iter().map(|n| n.id.as_str()).collect();
+        for (cid, label, ulabel, rel_path, start_line, is_test) in db
+            .load_unresolved_same_name_callers(
+                space_id,
+                &target_id,
+                &target_label,
+                target_lang_family,
+            )?
+        {
+            let rel_tag = format!("unresolved_call:{ulabel}");
+            if !definite_ids.contains(cid.as_str())
+                && seen_cand.insert((cid.clone(), rel_tag.clone()))
+            {
+                candidate_callers.push(CandidateCaller {
+                    id: cid,
+                    label,
+                    rel_path,
+                    start_line,
+                    relation_type: rel_tag,
+                    confidence_pct: 30,
+                    is_test,
+                });
+            }
+        }
+    }
+
     // Linked specifications & documentation (`context:spec` -> `corresponds_to`).
     let mut spec_references = Vec::new();
     let mut seen_specs = BTreeSet::new();
@@ -259,33 +292,83 @@ pub fn compute_impact_with_options(
             .with_max_cells(SUBGRAPH_MAX_CELLS)
             .with_summary_limit(summary_cap);
         let subgraph = analyze_subgraph_in(db.space_store(), &subgraph_input)?;
+        let test_id_set: BTreeSet<&str> = definite_test_callers
+            .iter()
+            .map(|n| n.id.as_str())
+            .collect();
 
         let mut seen_summary = BTreeSet::new();
         seen_summary.insert(target_id.clone());
+        let mut prod_doms = Vec::new();
+        let mut test_doms = Vec::new();
         for cand in subgraph.dominator_candidates.iter().take(summary_cap) {
             let cid = cand.dominator_cell_id.as_str();
             if seen_summary.insert(cid.to_owned()) {
                 let depth = caller_depths.get(cid).copied().unwrap_or(1);
                 let via = format!("dominates:{}", cand.dominated_cell_ids.len());
-                dominator_summary.push(db.load_hop_node_meta(cid, depth, via)?);
+                let node = db.load_hop_node_meta(cid, depth, via)?;
+                if test_id_set.contains(cid) {
+                    test_doms.push(node);
+                } else {
+                    prod_doms.push(node);
+                }
             }
         }
+        dominator_summary.extend(prod_doms);
+        let has_prod_dom = !dominator_summary.is_empty();
+        dominator_summary.extend(test_doms);
+
         let boundary_cap = if dominator_summary.is_empty() {
             summary_cap
         } else {
             summary_cap.min(10)
         };
+        let mut prod_boundaries = Vec::new();
+        let mut test_boundaries = Vec::new();
         for bid in &subgraph.boundary_cell_ids {
+            let cid = bid.as_str();
+            if seen_summary.contains(cid) {
+                continue;
+            }
+            let depth = caller_depths
+                .get(cid)
+                .copied()
+                .unwrap_or_else(|| max_depth.max(1));
+            let node = db.load_hop_node_meta(cid, depth, "boundary".to_owned())?;
+            if test_id_set.contains(cid) {
+                test_boundaries.push(node);
+            } else {
+                seen_summary.insert(cid.to_owned());
+                prod_boundaries.push(node);
+            }
+        }
+        // Only seed production callers directly when heavy test fan-in starved ALL
+        // production nodes out of the bounded subgraph (SUBGRAPH_MAX_CELLS).
+        if !has_prod_dom && prod_boundaries.is_empty() && !definite_prod_callers.is_empty() {
+            for pnode in &definite_prod_callers {
+                if prod_boundaries.len() >= boundary_cap {
+                    break;
+                }
+                if seen_summary.insert(pnode.id.clone()) {
+                    prod_boundaries.push(HopNode {
+                        via_relation: "boundary".to_owned(),
+                        ..pnode.clone()
+                    });
+                }
+            }
+        }
+        for node in prod_boundaries {
             if boundary_summary.len() >= boundary_cap {
                 break;
             }
-            let cid = bid.as_str();
-            if seen_summary.insert(cid.to_owned()) {
-                let depth = caller_depths
-                    .get(cid)
-                    .copied()
-                    .unwrap_or_else(|| max_depth.max(1));
-                boundary_summary.push(db.load_hop_node_meta(cid, depth, "boundary".to_owned())?);
+            boundary_summary.push(node);
+        }
+        for node in test_boundaries {
+            if boundary_summary.len() >= boundary_cap {
+                break;
+            }
+            if seen_summary.insert(node.id.clone()) {
+                boundary_summary.push(node);
             }
         }
 
