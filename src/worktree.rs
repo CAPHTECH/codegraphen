@@ -158,7 +158,7 @@ pub fn seed_worktree_db_if_needed(repo_root: &Path, target_db_path: &Path) -> bo
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         let stored_version: Option<String> = conn
             .query_row(
-                "SELECT value FROM meta WHERE key = 'extractor_version'",
+                "SELECT value FROM hg_meta WHERE key = 'extractor_version'",
                 [],
                 |row| row.get(0),
             )

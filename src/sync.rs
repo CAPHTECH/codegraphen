@@ -11,8 +11,8 @@ use crate::model::{
 use crate::storage::{is_test_rel_path, CodeGraphDb, IndexedFileRecord, SyncCommit};
 use higher_graphen_core::{Confidence, Id, Provenance, SourceKind, SourceRef};
 use higher_graphen_structure::space::{
-    Cell, CellQuery, DanglingPolicy, InMemorySpaceStore, Incidence, IncidenceOrientation, Space,
-    SpacePatch,
+    Cell, CellQuery, DanglingPolicy, Incidence, IncidenceOrientation, IncidenceQuery, SpacePatch,
+    SpaceReader, TraversalDirection,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,10 +23,11 @@ use walkdir::{DirEntry, WalkDir};
 pub const CODE_SPACE_ID: &str = "space:codegraphen";
 /// Synthetic `SourceRef.uri` assigned to unresolved placeholder symbol cells.
 pub const UNRESOLVED_SOURCE_URI: &str = "codegraphen://unresolved";
-/// Monotonic index/extractor format version persisted in SQLite `meta`.
-/// Bump whenever AST extraction, symbol IDs, edge semantics, or context mapping
-/// change so existing `.codegraphen/index.db` files rebuild cleanly on the next sync.
-pub const EXTRACTOR_VERSION: &str = "2";
+/// Monotonic index/extractor format version persisted in SQLite `hg_meta`.
+/// Bump whenever AST extraction, symbol IDs, edge semantics, context mapping, or
+/// storage schema change so existing `.codegraphen/index.db` files rebuild cleanly
+/// on the next sync.
+pub const EXTRACTOR_VERSION: &str = "3";
 
 struct DiskFile {
     rel_path: String,
@@ -153,38 +154,46 @@ pub fn sync_repository_with_options(
     let files_modified = succeeded_files.len() - files_added;
 
     let space_id = Id::new(CODE_SPACE_ID)?;
-    let mut store = if needs_full_reindex {
-        InMemorySpaceStore::new()
-    } else {
-        db.load_store(&space_id)?
-    };
-    if store.space(&space_id).is_none() {
-        store.insert_space(Space::new(space_id.clone(), "CodeGraph"))?;
-    }
-
     let deleted_set: BTreeSet<&str> = deleted.iter().map(String::as_str).collect();
     let replaced_uris: BTreeSet<&str> = parsed_files.iter().map(|f| f.rel_path.as_str()).collect();
-    let existing_test_ids = if needs_full_reindex {
-        BTreeSet::new()
+    let symbol_index = if needs_full_reindex {
+        build_symbol_index(
+            &[],
+            &existing_files,
+            &deleted_set,
+            &replaced_uris,
+            &parsed_files,
+        )
     } else {
-        db.load_test_cell_ids()?
+        let rows = db.load_symbol_index_rows(&space_id)?;
+        build_symbol_index(
+            &rows,
+            &existing_files,
+            &deleted_set,
+            &replaced_uris,
+            &parsed_files,
+        )
     };
-    let symbol_index = build_symbol_index(
-        &store,
-        &space_id,
-        &existing_files,
-        &deleted_set,
-        &replaced_uris,
-        &existing_test_ids,
-        &parsed_files,
-    );
 
-    let existing_incidences = store.incidences_in_space(&space_id)?;
     let mut drop_inc_ids = BTreeSet::new();
-    for inc in &existing_incidences {
-        let uri = inc_source_uri(inc);
-        if deleted_set.contains(uri) || replaced_uris.contains(uri) {
-            drop_inc_ids.insert(inc.id.clone());
+    let mut existing_changed_cells = Vec::new();
+    if !needs_full_reindex {
+        for uri in deleted_set.iter().chain(replaced_uris.iter()) {
+            let incs = db.space_store().query_incidences_view(
+                &IncidenceQuery::new()
+                    .in_space(space_id.clone())
+                    .with_source_uri(*uri),
+            )?;
+            for inc in incs {
+                drop_inc_ids.insert(inc.id);
+            }
+            existing_changed_cells.extend(
+                db.space_store().query_cells_view(
+                    &CellQuery::new()
+                        .in_space(space_id.clone())
+                        .with_source_uri(*uri),
+                )?,
+            );
         }
     }
 
@@ -226,13 +235,15 @@ pub fn sync_repository_with_options(
         }
     }
 
-    let doomed_cell_ids = collect_doomed_defined_cells(
-        &store,
-        &space_id,
-        &deleted_set,
-        &replaced_uris,
-        &keep_cell_ids,
-    )?;
+    let doomed_cell_ids: BTreeSet<Id> = existing_changed_cells
+        .into_iter()
+        .filter(|cell| {
+            cell.cell_type != "code.unresolved"
+                && (deleted_set.contains(cell_source_uri(cell))
+                    || !keep_cell_ids.contains(&cell.id))
+        })
+        .map(|cell| cell.id)
+        .collect();
 
     let mut needed_stubs: BTreeMap<Id, Cell> = BTreeMap::new();
     let mut new_incidences: BTreeMap<Id, Incidence> = BTreeMap::new();
@@ -246,44 +257,42 @@ pub fn sync_repository_with_options(
         }
     }
 
-    let mut active_endpoints = BTreeSet::new();
-    for inc in &existing_incidences {
-        if drop_inc_ids.contains(&inc.id) {
-            continue;
+    if !needs_full_reindex {
+        let mut candidate_rebinds: BTreeMap<Id, Incidence> = BTreeMap::new();
+        for doomed_id in &doomed_cell_ids {
+            for inc in db.space_store().incident_edges(
+                &space_id,
+                doomed_id,
+                TraversalDirection::Incoming,
+                &[],
+            )? {
+                if !drop_inc_ids.contains(&inc.id) {
+                    candidate_rebinds.insert(inc.id.clone(), inc);
+                }
+            }
         }
-        if let Some(rebound) = maybe_rebind_incidence(
-            &store,
-            &space_id,
-            inc,
-            &doomed_cell_ids,
-            &existing_files,
-            effective_registry,
-            &symbol_index,
-            &mut needed_stubs,
-        )? {
-            active_endpoints.insert(rebound.from_cell_id.clone());
-            active_endpoints.insert(rebound.to_cell_id.clone());
-            new_incidences.insert(rebound.id.clone(), rebound);
-        } else if !new_incidences.contains_key(&inc.id) {
-            active_endpoints.insert(inc.from_cell_id.clone());
-            active_endpoints.insert(inc.to_cell_id.clone());
+        if !parsed_files.is_empty() {
+            for inc in db.load_unresolved_incoming_incidences(&space_id, UNRESOLVED_SOURCE_URI)? {
+                if !drop_inc_ids.contains(&inc.id) {
+                    candidate_rebinds.insert(inc.id.clone(), inc);
+                }
+            }
+        }
+        for inc in candidate_rebinds.values() {
+            if let Some(rebound) = maybe_rebind_incidence(
+                db.space_store(),
+                &space_id,
+                inc,
+                &doomed_cell_ids,
+                &existing_files,
+                effective_registry,
+                &symbol_index,
+                &mut needed_stubs,
+            )? {
+                new_incidences.insert(rebound.id.clone(), rebound);
+            }
         }
     }
-    for inc in new_incidences.values() {
-        active_endpoints.insert(inc.from_cell_id.clone());
-        active_endpoints.insert(inc.to_cell_id.clone());
-    }
-
-    let existing_stubs = store.query_cells(
-        &CellQuery::new()
-            .in_space(space_id.clone())
-            .with_source_uri(UNRESOLVED_SOURCE_URI),
-    );
-    let orphan_stub_ids: Vec<Id> = existing_stubs
-        .into_iter()
-        .map(|cell| cell.id)
-        .filter(|id| !needed_stubs.contains_key(id) && !active_endpoints.contains(id))
-        .collect();
 
     // Build ONE atomic SpacePatch in dependency-safe order.
     let mut patch = SpacePatch::new(space_id.clone()).with_dangling_policy(DanglingPolicy::Reject);
@@ -302,11 +311,6 @@ pub fn sync_repository_with_options(
     for cell_id in doomed_cell_ids {
         patch = patch.remove_cell(cell_id);
     }
-    for stub_id in orphan_stub_ids {
-        patch = patch.remove_cell(stub_id);
-    }
-
-    let receipt = store.apply_patch(patch)?;
 
     let upserted_files: Vec<IndexedFileRecord> = succeeded_files
         .iter()
@@ -318,13 +322,13 @@ pub fn sync_repository_with_options(
         .collect();
     let replace_payload_files: Vec<String> =
         parsed_files.iter().map(|f| f.rel_path.clone()).collect();
-    db.commit_sync(SyncCommit {
+    let receipt = db.commit_sync(SyncCommit {
+        space_id: &space_id,
         upserted_files: &upserted_files,
         deleted_files: &deleted,
         replace_payload_files: &replace_payload_files,
         new_payloads: &new_payloads,
-        store: &store,
-        receipt: &receipt,
+        patch,
         unresolved_uri: UNRESOLVED_SOURCE_URI,
         unindexed_extensions: &unindexed_extensions,
         skipped_files: &skipped_files,
@@ -1096,45 +1100,37 @@ fn parent_dir(rel_path: &str) -> &str {
 }
 
 fn build_symbol_index(
-    store: &InMemorySpaceStore,
-    space_id: &Id,
+    existing_rows: &[crate::storage::SymbolIndexRow],
     existing_files: &BTreeMap<String, IndexedFileRecord>,
     deleted_uris: &BTreeSet<&str>,
     replaced_uris: &BTreeSet<&str>,
-    existing_test_ids: &BTreeSet<String>,
     parsed_files: &[ExtractedFile],
 ) -> SymbolIndex {
     let mut index = SymbolIndex {
         by_short_name: BTreeMap::new(),
         by_qualified: BTreeMap::new(),
     };
-    if let Ok(cells) = store.cells_in_space(space_id) {
-        for cell in cells {
-            if cell.cell_type == "code.file" || cell.cell_type == "code.unresolved" {
-                continue;
-            }
-            let uri = cell_source_uri(&cell).to_owned();
-            if deleted_uris.contains(uri.as_str()) || replaced_uris.contains(uri.as_str()) {
-                continue;
-            }
-            if let Some(label) = cell.label {
-                let is_test =
-                    existing_test_ids.contains(cell.id.as_str()) || is_test_rel_path(&uri);
-                let prefix = crate_prefix(&uri);
-                let fam = existing_files
-                    .get(&uri)
-                    .map(|rec| language_family(&rec.language))
-                    .unwrap_or("other");
-                index.insert(SymbolEntry {
-                    id: cell.id,
-                    rel_path: uri,
-                    crate_prefix: prefix,
-                    cell_type: cell.cell_type,
-                    qualified_name: label,
-                    is_test,
-                    language_family: fam,
-                });
-            }
+    for row in existing_rows {
+        if deleted_uris.contains(row.source_uri.as_str())
+            || replaced_uris.contains(row.source_uri.as_str())
+        {
+            continue;
+        }
+        let prefix = crate_prefix(&row.source_uri);
+        let fam = existing_files
+            .get(&row.source_uri)
+            .map(|rec| language_family(&rec.language))
+            .unwrap_or("other");
+        if let Ok(id) = Id::new(row.cell_id.clone()) {
+            index.insert(SymbolEntry {
+                id,
+                rel_path: row.source_uri.clone(),
+                crate_prefix: prefix,
+                cell_type: row.cell_type.clone(),
+                qualified_name: row.label.clone(),
+                is_test: row.is_test || is_test_rel_path(&row.source_uri),
+                language_family: fam,
+            });
         }
     }
     for file in parsed_files {
@@ -1338,8 +1334,8 @@ fn hint_key(target: &SymbolRefTarget) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn maybe_rebind_incidence(
-    store: &InMemorySpaceStore,
+fn maybe_rebind_incidence<S: SpaceReader + ?Sized>(
+    store: &S,
     space_id: &Id,
     inc: &Incidence,
     doomed_cells: &BTreeSet<Id>,
@@ -1348,9 +1344,10 @@ fn maybe_rebind_incidence(
     index: &SymbolIndex,
     needed_stubs: &mut BTreeMap<Id, Cell>,
 ) -> Result<Option<Incidence>> {
+    let target_cell = store.get_cell(&inc.to_cell_id)?;
     let target_is_doomed = doomed_cells.contains(&inc.to_cell_id);
-    let target_is_stub = store
-        .cell(&inc.to_cell_id)
+    let target_is_stub = target_cell
+        .as_ref()
         .is_some_and(|cell| cell.cell_type == "code.unresolved");
     if !target_is_doomed && !target_is_stub {
         return Ok(None);
@@ -1370,11 +1367,7 @@ fn maybe_rebind_incidence(
         .as_ref()
         .and_then(|p| p.source.source_local_id.as_deref())
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            store
-                .cell(&inc.to_cell_id)
-                .and_then(|cell| cell.label.as_deref())
-        })
+        .or_else(|| target_cell.as_ref().and_then(|cell| cell.label.as_deref()))
         .unwrap_or(inc.to_cell_id.as_str());
     let mut ref_target = SymbolRefTarget::plain(target_symbol);
     if let Some((prefix, _)) = target_symbol.rsplit_once("::") {
@@ -1384,7 +1377,7 @@ fn maybe_rebind_incidence(
         }
     }
     let empty_aliases = BTreeMap::new();
-    let caller_is_test = store.cell(&inc.from_cell_id).is_some_and(|cell| {
+    let caller_is_test = store.get_cell(&inc.from_cell_id)?.is_some_and(|cell| {
         cell.context_ids
             .iter()
             .any(|c| c.as_str() == "context:test")
@@ -1411,28 +1404,6 @@ fn maybe_rebind_incidence(
     let mut updated = inc.clone();
     updated.to_cell_id = desired_to;
     Ok(Some(updated))
-}
-
-fn collect_doomed_defined_cells(
-    store: &InMemorySpaceStore,
-    space_id: &Id,
-    deleted_uris: &BTreeSet<&str>,
-    replaced_uris: &BTreeSet<&str>,
-    keep_cell_ids: &BTreeSet<Id>,
-) -> Result<BTreeSet<Id>> {
-    let mut doomed = BTreeSet::new();
-    for cell in store.cells_in_space(space_id)? {
-        if cell.cell_type == "code.unresolved" {
-            continue;
-        }
-        let uri = cell_source_uri(&cell);
-        if deleted_uris.contains(uri)
-            || (replaced_uris.contains(uri) && !keep_cell_ids.contains(&cell.id))
-        {
-            doomed.insert(cell.id);
-        }
-    }
-    Ok(doomed)
 }
 
 fn make_unresolved_cell(space_id: &Id, relation_type: &str, symbol_name: &str) -> Result<Cell> {

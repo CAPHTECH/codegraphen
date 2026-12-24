@@ -423,8 +423,8 @@ fn bidirectional_sqlite_path_matches_higher_graphen_reachable() {
 
     let hg_db = CodeGraphDb::open(&db).expect("open db");
     let space_id = higher_graphen_core::Id::new(codegraphen::CODE_SPACE_ID).expect("id");
-    let store = hg_db.load_store(&space_id).expect("load store");
-    let hg_res = store
+    let hg_res = hg_db
+        .space_store()
         .reachable(
             &higher_graphen_structure::space::ReachabilityQuery::new(
                 space_id,
@@ -470,20 +470,28 @@ fn incremental_sqlite_diff_stays_in_sync_with_store_across_edits() {
     fs::remove_file(repo.join("src/two.rs")).expect("remove two");
     sync_repository(&repo, &db, &registry).expect("sync 2");
 
+    use higher_graphen_structure::space::SpaceReader;
     let hg_db = CodeGraphDb::open(&db).expect("open db");
     let space_id = higher_graphen_core::Id::new(codegraphen::CODE_SPACE_ID).expect("id");
-    let store = hg_db.load_store(&space_id).expect("load store");
     let stats = CodeGraphQuery::open(&db)
         .expect("open q")
         .stats()
         .expect("stats");
     assert_eq!(
         stats.defined_cells + stats.unresolved_cells,
-        store.cells_in_space(&space_id).expect("cells").len()
+        hg_db
+            .space_store()
+            .list_cells_in_space(&space_id)
+            .expect("cells")
+            .len()
     );
     assert_eq!(
         stats.incidences,
-        store.incidences_in_space(&space_id).expect("incs").len()
+        hg_db
+            .space_store()
+            .list_incidences_in_space(&space_id)
+            .expect("incs")
+            .len()
     );
     assert_eq!(stats.defined_cells, stats.payloads);
 
@@ -635,14 +643,14 @@ fn auto_reindexes_when_extractor_version_missing_or_stale() {
         Some(EXTRACTOR_VERSION.to_owned())
     );
 
-    // Case 1: missing extractor_version (simulates v0.1.x / v0.2.0 DB) + stale dummy row.
+    // Case 1: missing extractor_version (simulates older DB) + stale dummy row.
     {
         let conn = rusqlite::Connection::open(&db).expect("open raw sqlite");
-        conn.execute("DELETE FROM meta WHERE key = 'extractor_version'", [])
+        conn.execute("DELETE FROM hg_meta WHERE key = 'extractor_version'", [])
             .expect("delete version");
         conn.execute(
-            "INSERT INTO graph_cells (cell_id, cell_type, label, source_uri, source_local_id, is_unresolved, is_test, context_id)
-             VALUES ('sym:stale.rs:function:ghost', 'code.function', 'ghost', 'stale.rs', '', 0, 0, 'context:code')",
+            "INSERT INTO hg_cells (cell_id, space_id, dimension, cell_type, label, source_uri, boundary_json, coboundary_json, contexts_json)
+             VALUES ('sym:stale.rs:function:ghost', 'space:codegraphen', 0, 'code.function', 'ghost', 'stale.rs', '[]', '[]', '[\"context:code\"]')",
             [],
         )
         .expect("insert stale cell");
@@ -677,7 +685,7 @@ fn auto_reindexes_when_extractor_version_missing_or_stale() {
     {
         let conn = rusqlite::Connection::open(&db).expect("open raw sqlite");
         conn.execute(
-            "UPDATE meta SET value = '1' WHERE key = 'extractor_version'",
+            "UPDATE hg_meta SET value = '1' WHERE key = 'extractor_version'",
             [],
         )
         .expect("set stale version");
@@ -711,7 +719,7 @@ fn strict_parse_error_preserves_old_index_on_extractor_upgrade() {
     {
         let conn = rusqlite::Connection::open(&db).expect("open raw sqlite");
         conn.execute(
-            "UPDATE meta SET value = '1' WHERE key = 'extractor_version'",
+            "UPDATE hg_meta SET value = '1' WHERE key = 'extractor_version'",
             [],
         )
         .expect("set stale version");
@@ -743,6 +751,65 @@ fn strict_parse_error_preserves_old_index_on_extractor_upgrade() {
     );
     assert!(q.context("beta_fixed", false, false).is_ok());
     assert!(q.context("beta", false, false).is_err());
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn migrates_legacy_v02_database_to_hg_sqlite_tables() {
+    let dir = temp_dir("legacy_v02");
+    let repo = dir.join("repo");
+    let db = dir.join("code.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(&repo, "src/a.rs", "pub fn alpha() { beta(); }\n");
+    write(&repo, "src/b.rs", "pub fn beta() {}\n");
+
+    // Seed a legacy v0.2 schema database.
+    {
+        let conn = rusqlite::Connection::open(&db).expect("open legacy sqlite");
+        conn.execute_batch(
+            "
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE indexed_files (rel_path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, language TEXT NOT NULL);
+            CREATE TABLE symbol_payloads (cell_id TEXT PRIMARY KEY, rel_path TEXT NOT NULL, language TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, qualified_name TEXT NOT NULL, start_line INTEGER NOT NULL, end_line INTEGER NOT NULL, signature TEXT NOT NULL, snippet TEXT NOT NULL, is_test INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE graph_cells (cell_id TEXT PRIMARY KEY, cell_type TEXT NOT NULL, label TEXT NOT NULL, source_uri TEXT NOT NULL, source_local_id TEXT NOT NULL DEFAULT '', is_unresolved INTEGER NOT NULL, is_test INTEGER NOT NULL DEFAULT 0, context_id TEXT NOT NULL DEFAULT 'context:code');
+            CREATE TABLE graph_incidences (inc_id TEXT PRIMARY KEY, from_cell_id TEXT NOT NULL, to_cell_id TEXT NOT NULL, relation_type TEXT NOT NULL, source_uri TEXT NOT NULL, source_local_id TEXT NOT NULL DEFAULT '', confidence REAL NOT NULL DEFAULT 1.0);
+            INSERT INTO meta (key, value) VALUES ('initialized', '1'), ('extractor_version', '2');
+            INSERT INTO graph_cells (cell_id, cell_type, label, source_uri, is_unresolved) VALUES ('sym:old:fn:ghost', 'code.function', 'ghost', 'old.rs', 0);
+            ",
+        )
+        .expect("seed legacy db");
+    }
+
+    let report = sync_repository(&repo, &db, &registry).expect("migrate legacy db");
+    assert!(report.reindexed);
+    assert_eq!(report.files_added, 2);
+    assert_eq!(
+        CodeGraphDb::open(&db)
+            .expect("open db")
+            .load_extractor_version()
+            .expect("version"),
+        Some(EXTRACTOR_VERSION.to_owned())
+    );
+
+    // Legacy v0.2 tables are dropped cleanly after migration.
+    {
+        let conn = rusqlite::Connection::open(&db).expect("open migrated sqlite");
+        let legacy_tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('graph_cells', 'graph_incidences', 'meta')",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count legacy tables");
+        assert_eq!(legacy_tables, 0);
+    }
+
+    let q = CodeGraphQuery::open(&db).expect("query migrated");
+    assert!(q.context("alpha", false, false).is_ok());
+    assert!(q.context("beta", false, false).is_ok());
+    assert!(q.context("ghost", false, false).is_err());
 
     let _ = fs::remove_dir_all(dir);
 }

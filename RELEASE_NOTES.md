@@ -1,5 +1,34 @@
 # Release Notes
 
+## v0.3.0
+
+Adopts HigherGraphen's persistent SQLite adapter (`higher-graphen-store-sqlite
+0.9.1`) and adds zero-`cargo`-build prebuilt binary releases:
+
+- **HigherGraphen SQLite adapter (`higher-graphen-store-sqlite`)**:
+  - `CodeGraphDb` wraps `SqliteSpaceStore` and co-locates `indexed_files` and
+    `symbol_payloads` in the same ACID transaction (`with_transaction`).
+  - Incremental `sync` no longer loads the entire graph into RAM; it queries
+    only changed/deleted `source_uri`s and unresolved stubs via indexed
+    `SpaceReader` methods and commits one atomic `SpacePatch`.
+  - `verify` runs HigherGraphen's `ModelChecker` directly on `SqliteSpaceStore`
+    (**4.7x faster**: `~116 ms` → `~25 ms` on `higher-graphen`), `cycles` uses
+    `find_simple_cycles_in`, and `path` uses `reachable_in`.
+  - Automatic migration (`EXTRACTOR_VERSION = "3"`): legacy v0.2.x databases
+    automatically rebuild into `hg_*` tables and drop old `graph_cells` /
+    `graph_incidences` / `meta` tables on next `sync` / `mcp --auto-sync` /
+    `hook`.
+- **Prebuilt binaries (no Rust / `cargo` required)**:
+  - GitHub Actions `release.yml` builds and attaches signed-with-SHA256
+    archives for Linux (`x86_64`, `aarch64`), macOS (`arm64`, `x86_64`), and
+    Windows (`x86_64-pc-windows-msvc`) plus `SHA256SUMS.txt`.
+  - Added `install.sh` (curl-pipe-sh with SHA-256 verification) and
+    `[package.metadata.binstall]` for `cargo binstall codegraphen`.
+- **Performance**:
+  - AI agent token consumption reduction preserved at **90.6%–99.6%**
+    (**97.4%** / **97.8%** combined across 4 independent tasks on
+    `higher-graphen`).
+
 ## v0.2.0
 
 HigherGraphen-powered reasoning, recall hardening, and multi-context spec/doc

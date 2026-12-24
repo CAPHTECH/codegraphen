@@ -235,40 +235,13 @@ pub fn verify_property(
     let from_id = Id::new(from_id_str.clone())?;
     let target_id = Id::new(target_id_str.clone())?;
 
-    let rel_types: &[&str] = if include_possible {
-        &["calls", "possible_calls"]
-    } else {
-        &["calls"]
-    };
-    let store = db.load_relation_store_multi(space_id, rel_types)?;
-    if store.cell(&from_id).is_none() || store.cell(&target_id).is_none() {
-        return Ok(VerifyReport {
-            mode: if before.is_some() {
-                "always_before".to_owned()
-            } else {
-                "forbidden".to_owned()
-            },
-            status: if before.is_some() {
-                "satisfied".to_owned()
-            } else {
-                "safe".to_owned()
-            },
-            from_id: from_id_str,
-            checked_target_ids: vec![target_id_str],
-            guard_ids: before
-                .map(|g| db.resolve_target_cell(g))
-                .transpose()?
-                .into_iter()
-                .collect(),
-            witness_nodes: Vec::new(),
-            explored_states: 0,
-            explored_edges: 0,
-            message: "One or both endpoints have no call edges; target is unreachable.".to_owned(),
-        });
+    let mut options = ModelCheckingOptions::default()
+        .with_max_depth(max_depth)
+        .with_relation_type("calls");
+    if include_possible {
+        options = options.with_relation_type("possible_calls");
     }
-
-    let options = ModelCheckingOptions::default().with_max_depth(max_depth);
-    let checker = ModelChecker::new(&store);
+    let checker = ModelChecker::new(db.space_store());
 
     if let Some(guard_query) = before {
         let guard_id_str = db.resolve_target_cell(guard_query)?;

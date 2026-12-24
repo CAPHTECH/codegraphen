@@ -10,7 +10,9 @@ use crate::reasoning;
 use crate::storage::CodeGraphDb;
 use crate::sync::CODE_SPACE_ID;
 use higher_graphen_core::Id;
-use higher_graphen_structure::space::CycleSearchOptions;
+use higher_graphen_structure::space::{
+    find_simple_cycles_in, reachable_in, CycleSearchOptions, ReachabilityQuery, TraversalOptions,
+};
 use std::collections::{BTreeSet, VecDeque};
 use std::path::Path;
 
@@ -229,7 +231,7 @@ impl CodeGraphQuery {
         )
     }
 
-    /// Computes the shortest directed path over `relation_type` using indexed bidirectional BFS.
+    /// Computes the shortest directed path over `relation_type` using HigherGraphen's `reachable_in`.
     pub fn path(
         &self,
         from_target: &str,
@@ -237,13 +239,31 @@ impl CodeGraphQuery {
         relation_type: &str,
         max_depth: usize,
     ) -> Result<CallPathResult> {
-        let from_id = self.db.resolve_target_cell(from_target)?;
-        let to_id = self.db.resolve_target_cell(to_target)?;
-        match self
-            .db
-            .find_shortest_path(&from_id, &to_id, relation_type, max_depth)?
-        {
-            Some((cell_ids, incidence_ids)) => {
+        let from_id_str = self.db.resolve_target_cell(from_target)?;
+        let to_id_str = self.db.resolve_target_cell(to_target)?;
+        let query = ReachabilityQuery::new(
+            self.space_id.clone(),
+            Id::new(from_id_str)?,
+            Id::new(to_id_str)?,
+        )
+        .with_options(
+            TraversalOptions::new()
+                .with_relation_type(relation_type)
+                .with_max_depth(max_depth),
+        );
+        let res = reachable_in(self.db.space_store(), &query)?;
+        match res.shortest_path {
+            Some(path) => {
+                let cell_ids: Vec<String> = path
+                    .cell_ids()
+                    .into_iter()
+                    .map(|id| id.to_string())
+                    .collect();
+                let incidence_ids: Vec<String> = path
+                    .steps
+                    .into_iter()
+                    .map(|step| step.incidence_id.to_string())
+                    .collect();
                 let nodes = self.db.load_path_nodes(&cell_ids)?;
                 Ok(CallPathResult {
                     reachable: true,
@@ -261,13 +281,12 @@ impl CodeGraphQuery {
         }
     }
 
-    /// Detects simple directed cycles over `relation_type` using HigherGraphen traversal.
+    /// Detects simple directed cycles over `relation_type` directly over `SqliteSpaceStore`.
     pub fn cycles(&self, relation_type: &str, max_cycles: usize) -> Result<Vec<CycleWitness>> {
-        let store = self.db.load_relation_store(&self.space_id, relation_type)?;
         let options = CycleSearchOptions::new()
             .with_relation_type(relation_type)
             .with_max_cycles(max_cycles);
-        let found = store.find_simple_cycles(&self.space_id, &options)?;
+        let found = find_simple_cycles_in(self.db.space_store(), &self.space_id, &options)?;
         Ok(found
             .into_iter()
             .map(|cycle| CycleWitness {

@@ -27,10 +27,11 @@ unrelated languages).
 
 The primary performance goal of `codegraphen` is minimizing **AI agent token
 consumption** while preserving exact call-graph, test-caller, and specification
-context. All measurements below were collected with `v0.2.1` (`--release` on
-Linux) on [`CAPHTECH/higher-graphen`](https://github.com/CAPHTECH/higher-graphen)
-(`306` files including `.rs`, `.md`, and `.xry`; `5,790` defined symbols,
-`747` unresolved stubs, `27,424` incidences). Exact figures depend on hardware
+context. All measurements below were collected with `v0.3.0` (`--release` on
+Linux, backed by [`higher-graphen-store-sqlite`](https://crates.io/crates/higher-graphen-store-sqlite)
+`0.9.1`) on [`CAPHTECH/higher-graphen`](https://github.com/CAPHTECH/higher-graphen)
+(`317` files including `.rs`, `.md`, and `.xry`; `6,031` defined symbols,
+`790` unresolved stubs, `28,879` incidences). Exact figures depend on hardware
 and repository size.
 
 ### AI Agent Token Consumption Reduction
@@ -44,10 +45,10 @@ files in full:
 | File structure survey (`outline --signatures` on `patch.rs`) | ~4,526 tok (1 file) | ~426 tok | **90.6%** (10.6x) |
 | Symbol context + 2-hop callers (`brief validate_cell_references`) | ~9,758 tok (`rg` + 2 files) | ~492 tok | **95.0%** (19.8x) |
 | Symbol survey (`brief --signatures validate_cell_references`) | ~9,758 tok (`rg` + 2 files) | ~277 tok | **97.2%** (35.2x) |
-| Change impact incl. tests & specs (`impact apply_patch --depth 2`) | ~13,299 tok (`rg` + 4 files) | ~258 tok | **98.1%** (51.5x) |
-| Multi-hop call path (`path run_architecture_input_lift insert_cell`) | ~14,594 tok (`rg` + 2 files) | ~63 tok | **99.6%** (231.7x) |
-| Reachability verification (`verify --from ... --target ...`) | ~14,594 tok (`rg` + 2 files) | ~88 tok | **99.4%** (165.8x) |
-| **Combined (4 independent tasks: outline + brief + impact + path)** | **~42,177 tok** | **~1,239 tok** (`~1,024` w/ `--signatures`) | **97.1%** (34.0x) / **97.6%** (41.2x) |
+| Change impact incl. tests & specs (`impact apply_patch --depth 2`) | ~21,900 tok (`rg` + 6 files) | ~335 tok | **98.5%** (65.4x) |
+| Multi-hop call path (`path run_architecture_input_lift insert_cell`) | ~14,595 tok (`rg` + 2 files) | ~63 tok | **99.6%** (231.7x) |
+| Reachability verification (`verify --from ... --target ...`) | ~14,595 tok (`rg` + 2 files) | ~88 tok | **99.4%** (165.9x) |
+| **Combined (4 independent tasks: outline + brief + impact + path)** | **~50,779 tok** | **~1,316 tok** (`~1,101` w/ `--signatures`) | **97.4%** (38.6x) / **97.8%** (46.1x) |
 
 Outputs stay compact without sacrificing recall because `codegraphen` returns
 exact symbol snippets (or signatures only via `--signatures`), elides repeated
@@ -59,8 +60,8 @@ obstructions into a single `impact` response instead of dumping full files.
 
 | Operation | Time |
 | --- | ---: |
-| Cold full `index` (parallel parsing + atomic `SpacePatch` + SQLite commit) | ~725 ms |
-| Incremental no-op `sync` (SHA-256 fast-path, median of 3 runs) | ~6.5 ms |
+| Cold full `index` (parallel parsing + atomic `SpacePatch` on `SqliteSpaceStore`) | ~2.2 s |
+| Incremental no-op `sync` (SHA-256 fast-path, median of 3 runs) | ~7.9 ms |
 
 ### Warm MCP Query Latency
 
@@ -70,21 +71,46 @@ savings add only milliseconds of latency):
 | Tool | Time |
 | --- | ---: |
 | `codegraph_outline` | ~0.1 ms |
-| `codegraph_impact` (`depth: 2`) | ~3.4 ms |
-| `codegraph_brief` (`depth: 2`) | ~3.6 ms |
-| `codegraph_search` | ~4.4 ms |
-| `codegraph_path` (bidirectional SQLite BFS) | ~6.8 ms |
-| `codegraph_audit` (`IncidenceConsistencyEngine`) | ~24 ms |
-| `codegraph_verify` (`ModelChecker`) | ~116 ms |
+| `codegraph_brief` (`depth: 2`) | ~3.2 ms |
+| `codegraph_search` | ~4.5 ms |
+| `codegraph_impact` (`depth: 2`) | ~6.6 ms |
+| `codegraph_path` (HigherGraphen `reachable_in`) | ~9.2 ms |
+| `codegraph_verify` (HigherGraphen `ModelChecker` on `SqliteSpaceStore`) | ~25 ms |
+| `codegraph_audit` (`IncidenceConsistencyEngine`) | ~34 ms |
+
+Running `ModelChecker` directly on `SqliteSpaceStore` avoids loading the full
+relation graph into RAM, making `codegraph_verify` **4.7x faster** than v0.2.1
+(`~116 ms` → `~25 ms`).
 
 ## Install
+
+### Prebuilt Binary (No Rust / `cargo` Required)
+
+Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/CAPHTECH/codegraphen/main/install.sh | sh
+```
+
+The installer downloads the matching archive from GitHub Releases, verifies its
+SHA-256 checksum against `SHA256SUMS.txt`, and installs into `~/.local/bin`
+(override with `CODEGRAPHEN_INSTALL_DIR` and `CODEGRAPHEN_VERSION`). Windows
+(`x86_64-pc-windows-msvc`) `.zip` archives are also attached to every release.
+
+### `cargo-binstall` (Prebuilt Binary)
+
+```sh
+cargo binstall codegraphen
+```
+
+### Build from Source
 
 ```sh
 # From crates.io
 cargo install codegraphen
 
 # From GitHub
-cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.2.1
+cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.3.0
 ```
 
 ## Upgrading
@@ -92,22 +118,31 @@ cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.2.1
 1. **Upgrade the binary**
 
    ```sh
+   # Prebuilt binary (no Rust/cargo required)
+   curl -fsSL https://raw.githubusercontent.com/CAPHTECH/codegraphen/main/install.sh | sh
+
+   # Or via cargo-binstall
+   cargo binstall codegraphen
+
+   # Or rebuild from source
    cargo install codegraphen --locked --force
    ```
 
 2. **Restart MCP sessions**
-   Existing MCP and hook configurations that point to `codegraphen` (for
-   example `~/.cargo/bin/codegraphen`) do not need changes. Start a new agent
-   session or restart the MCP server so newly added tools become visible.
+   Existing MCP and hook configurations that point to `codegraphen` do not need
+   changes. Start a new agent session or restart the MCP server so newly added
+   tools become visible.
 
-3. **Automatic index rebuild**
-   `codegraphen` stores an `extractor_version` in `.codegraphen/index.db`.
-   Whenever a release changes AST extraction, symbol IDs, edge semantics, or
-   context mapping, the next `sync`, `mcp --auto-sync`, or `hook` call
-   automatically performs a transactional full rebuild — no manual
-   `rm -rf .codegraphen` is required. Strict parse failures preserve the prior
-   index and version until the broken file is fixed. (Git worktrees skip
-   seeding from a stale main-worktree DB and rebuild cleanly.)
+3. **Automatic index rebuild & migration**
+   `codegraphen` stores an `extractor_version` in `hg_meta` inside
+   `.codegraphen/index.db`. Whenever a release changes AST extraction, symbol
+   IDs, edge semantics, or storage schema (including upgrading from v0.2.x to
+   v0.3.0's `higher-graphen-store-sqlite` `hg_*` tables), the next `sync`,
+   `mcp --auto-sync`, or `hook` call automatically performs a transactional
+   rebuild and drops legacy tables — no manual `rm -rf .codegraphen` is
+   required. Strict parse failures preserve the prior index and version until
+   the broken file is fixed. (Git worktrees skip seeding from a stale
+   main-worktree DB and rebuild cleanly.)
 
 4. **Update agent instructions (when new tools are added)**
    Refresh the `codegraphen` section in `CLAUDE.md`, `AGENTS.md`, or your

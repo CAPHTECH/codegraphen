@@ -350,7 +350,7 @@ fn worktree_skips_seeding_when_main_db_extractor_version_is_stale_or_missing() {
     {
         let conn = rusqlite::Connection::open(&main_db).expect("open main db raw");
         conn.execute(
-            "UPDATE meta SET value = '1' WHERE key = 'extractor_version'",
+            "UPDATE hg_meta SET value = '1' WHERE key = 'extractor_version'",
             [],
         )
         .expect("set stale version");
@@ -378,7 +378,7 @@ fn worktree_skips_seeding_when_main_db_extractor_version_is_stale_or_missing() {
     );
     {
         let conn = rusqlite::Connection::open(&main_db).expect("open main db raw");
-        conn.execute("DELETE FROM meta WHERE key = 'extractor_version'", [])
+        conn.execute("DELETE FROM hg_meta WHERE key = 'extractor_version'", [])
             .expect("delete version");
     }
     let wt2_db = wt2.join(".codegraphen/index.db");
