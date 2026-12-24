@@ -59,7 +59,7 @@ pub const UNRESOLVED_SOURCE_URI: &str = "codegraphen://unresolved";
 /// Bump whenever AST extraction, symbol IDs, edge semantics, context mapping, or
 /// storage schema change so existing `.codegraphen/index.db` files rebuild cleanly
 /// on the next sync.
-pub const EXTRACTOR_VERSION: &str = "4";
+pub const EXTRACTOR_VERSION: &str = "5";
 
 struct DiskFile {
     rel_path: String,
@@ -217,6 +217,7 @@ pub fn sync_repository_with_options(
     let space_id = Id::new(CODE_SPACE_ID)?;
     let deleted_set: BTreeSet<&str> = deleted.iter().map(String::as_str).collect();
     let replaced_uris: BTreeSet<&str> = parsed_files.iter().map(|f| f.rel_path.as_str()).collect();
+    let workspace_crates = discover_workspace_crates(repo_root);
     let symbol_index = if needs_full_reindex {
         build_symbol_index(
             &[],
@@ -224,6 +225,7 @@ pub fn sync_repository_with_options(
             &deleted_set,
             &replaced_uris,
             &parsed_files,
+            workspace_crates,
         )
     } else {
         let rows = db.load_symbol_index_rows(&space_id)?;
@@ -233,6 +235,7 @@ pub fn sync_repository_with_options(
             &deleted_set,
             &replaced_uris,
             &parsed_files,
+            workspace_crates,
         )
     };
 
@@ -780,6 +783,8 @@ impl SymbolEntry {
 struct SymbolIndex {
     by_short_name: BTreeMap<String, Vec<SymbolEntry>>,
     by_qualified: BTreeMap<String, Vec<SymbolEntry>>,
+    workspace_crates: BTreeMap<String, Vec<String>>,
+    non_empty_crate_roots: Vec<String>,
 }
 
 impl SymbolIndex {
@@ -894,8 +899,13 @@ impl SymbolIndex {
                 if is_external_stdlib_path(aliased) {
                     return ResolveOutcome::Unresolved;
                 }
-                let alias_cands = self.resolve_qualified_callables(aliased, caller_lang_family);
-                match pick_outcome(&alias_cands, caller_rel_path, caller_is_test) {
+                let outcome = self.resolve_qualified_path(
+                    aliased,
+                    caller_rel_path,
+                    caller_lang_family,
+                    caller_is_test,
+                );
+                match outcome {
                     ResolveOutcome::Unresolved => {
                         // Explicit import from an external crate or unindexed module must never
                         // fall through and mis-bind to an unrelated local symbol of the same name.
@@ -950,68 +960,15 @@ impl SymbolIndex {
             return pick_outcome(&all_short, caller_rel_path, caller_is_test);
         }
 
-        // 3. Qualified calls (`std::fs::write`, `fs::write`, `formatter::write`, `Store::new`, `super::leaf`).
+        // 3. Qualified calls (`std::fs::write`, `fs::write`, `formatter::write`, `core_lib::fn`, `Store::new`, `super::leaf`).
         if target.name.contains("::") {
             let expanded = expand_leading_module_alias(&target.name, import_aliases);
-            if is_external_stdlib_path(&expanded) {
-                return ResolveOutcome::Unresolved;
-            }
-            if let Some(rest) = expanded.strip_prefix("self::") {
-                let rest_short = rest.rsplit("::").next().unwrap_or(rest);
-                let same_file: Vec<&SymbolEntry> = self
-                    .by_short_name
-                    .get(rest_short)
-                    .map(|list| {
-                        list.iter()
-                            .filter(|e| {
-                                e.language_family == caller_lang_family
-                                    && is_callable(&e.cell_type)
-                                    && e.rel_path == caller_rel_path
-                                    && (e.qualified_name == rest
-                                        || e.qualified_name.ends_with(&format!("::{rest}"))
-                                        || rest == rest_short)
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                return pick_outcome(&same_file, caller_rel_path, caller_is_test);
-            }
-            if let Some(rest) = expanded.strip_prefix("super::") {
-                let rest_short = rest.rsplit("::").next().unwrap_or(rest);
-                let caller_dir = parent_dir(caller_rel_path);
-                let grand_dir = parent_dir(caller_dir);
-                let super_cands: Vec<&SymbolEntry> = self
-                    .by_short_name
-                    .get(rest_short)
-                    .map(|list| {
-                        list.iter()
-                            .filter(|e| {
-                                e.language_family == caller_lang_family
-                                    && is_callable(&e.cell_type)
-                                    && (e.rel_path == caller_rel_path
-                                        || parent_dir(&e.rel_path) == caller_dir
-                                        || (!caller_dir.is_empty()
-                                            && parent_dir(&e.rel_path) == grand_dir))
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                return pick_outcome(&super_cands, caller_rel_path, caller_is_test);
-            }
-            if let Some(ref recv_ty) = target.receiver_type_hint {
-                let typed: Vec<&SymbolEntry> = all_short
-                    .iter()
-                    .copied()
-                    .filter(|e| {
-                        e.matches_type_method(recv_ty, short)
-                            || e.qualified_name == expanded
-                            || e.qualified_name.ends_with(&format!("::{expanded}"))
-                    })
-                    .collect();
-                return pick_outcome(&typed, caller_rel_path, caller_is_test);
-            }
-            let qual_cands = self.resolve_qualified_callables(&expanded, caller_lang_family);
-            return pick_outcome(&qual_cands, caller_rel_path, caller_is_test);
+            return self.resolve_qualified_path(
+                &expanded,
+                caller_rel_path,
+                caller_lang_family,
+                caller_is_test,
+            );
         }
 
         // 4. Typed receiver method call (`recv.method(...)` where `recv`'s type was inferred).
@@ -1068,50 +1025,266 @@ impl SymbolIndex {
         ResolveOutcome::Unresolved
     }
 
-    fn resolve_qualified_callables(
+    fn crate_root_for_file<'a>(&'a self, rel_path: &'a str) -> Option<&'a str> {
+        for root in &self.non_empty_crate_roots {
+            if rel_path.starts_with(root.as_str())
+                && rel_path.as_bytes().get(root.len()) == Some(&b'/')
+            {
+                return Some(root.as_str());
+            }
+        }
+        if let Some(prefix) = infer_crate_root_from_path(rel_path) {
+            return Some(prefix);
+        }
+        Some("")
+    }
+
+    fn file_in_crate_root(&self, rel_path: &str, crate_root: &str) -> bool {
+        if crate_root.is_empty() {
+            return !self.non_empty_crate_roots.iter().any(|root| {
+                rel_path.starts_with(root.as_str())
+                    && rel_path.as_bytes().get(root.len()) == Some(&b'/')
+            });
+        }
+        rel_path.starts_with(crate_root) && rel_path.as_bytes().get(crate_root.len()) == Some(&b'/')
+    }
+
+    fn resolve_qualified_path(
         &self,
-        qualified: &str,
+        raw_path: &str,
+        caller_rel_path: &str,
         caller_lang_family: &str,
-    ) -> Vec<&SymbolEntry> {
-        let clean = qualified.strip_prefix("crate::").unwrap_or(qualified);
-        let short = clean.rsplit("::").next().unwrap_or(clean);
+        caller_is_test: bool,
+    ) -> ResolveOutcome {
+        if is_external_stdlib_path(raw_path) {
+            return ResolveOutcome::Unresolved;
+        }
+        let short = raw_path.rsplit("::").next().unwrap_or(raw_path);
         let Some(cands) = self.by_short_name.get(short) else {
-            return Vec::new();
+            return ResolveOutcome::Unresolved;
         };
         let callable: Vec<&SymbolEntry> = cands
             .iter()
             .filter(|e| e.language_family == caller_lang_family && is_callable(&e.cell_type))
             .collect();
-        if !clean.contains("::") {
-            return callable;
+        if callable.is_empty() {
+            return ResolveOutcome::Unresolved;
         }
-        let suffix = format!("::{clean}");
-        let by_qual: Vec<&SymbolEntry> = callable
+        if !raw_path.contains("::") {
+            return pick_outcome(&callable, caller_rel_path, caller_is_test);
+        }
+
+        // Case A: `self::...` relative to caller's file/module.
+        if let Some(rest) = raw_path.strip_prefix("self::") {
+            let caller_dir = parent_dir(caller_rel_path);
+            let matched = if let Some((mod_prefix, _)) = rest.rsplit_once("::") {
+                let last_seg = mod_prefix.rsplit("::").next().unwrap_or(mod_prefix);
+                if last_seg
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_uppercase())
+                {
+                    callable
+                        .into_iter()
+                        .filter(|e| {
+                            e.rel_path == caller_rel_path && e.matches_type_method(last_seg, short)
+                        })
+                        .collect()
+                } else {
+                    let target_mod = if caller_dir.is_empty() {
+                        mod_prefix.to_owned()
+                    } else {
+                        format!("{}/{}", caller_dir, mod_prefix.replace("::", "/"))
+                    };
+                    match_module_or_subtree(&callable, &target_mod)
+                }
+            } else {
+                callable
+                    .into_iter()
+                    .filter(|e| e.rel_path == caller_rel_path)
+                    .collect()
+            };
+            return pick_outcome(&matched, caller_rel_path, caller_is_test);
+        }
+
+        // Case B: `super::...` relative to caller's enclosing module directory.
+        if raw_path.starts_with("super::") {
+            let mut rest = raw_path;
+            let mut levels = 0usize;
+            while let Some(tail) = rest.strip_prefix("super::") {
+                levels += 1;
+                rest = tail;
+            }
+            let caller_crate_root = self.crate_root_for_file(caller_rel_path).unwrap_or("");
+            let base_in_crate: Vec<&SymbolEntry> = callable
+                .iter()
+                .copied()
+                .filter(|e| self.file_in_crate_root(&e.rel_path, caller_crate_root))
+                .collect();
+            let mut ancestor = parent_dir(caller_rel_path);
+            let steps = if is_mod_root_file(caller_rel_path) {
+                levels
+            } else {
+                levels.saturating_sub(1)
+            };
+            for _ in 0..steps {
+                ancestor = parent_dir(ancestor);
+            }
+            let matched = if let Some((mod_prefix, _)) = rest.rsplit_once("::") {
+                let last_seg = mod_prefix.rsplit("::").next().unwrap_or(mod_prefix);
+                if last_seg
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_uppercase())
+                {
+                    let type_cands: Vec<&SymbolEntry> = base_in_crate
+                        .into_iter()
+                        .filter(|e| e.matches_type_method(last_seg, short))
+                        .collect();
+                    let in_same: Vec<&SymbolEntry> = type_cands
+                        .iter()
+                        .copied()
+                        .filter(|e| e.rel_path == caller_rel_path)
+                        .collect();
+                    if !in_same.is_empty() {
+                        in_same
+                    } else {
+                        let in_ancestor: Vec<&SymbolEntry> = type_cands
+                            .iter()
+                            .copied()
+                            .filter(|e| parent_dir(&e.rel_path) == ancestor)
+                            .collect();
+                        if !in_ancestor.is_empty() {
+                            in_ancestor
+                        } else {
+                            type_cands
+                        }
+                    }
+                } else {
+                    let target_mod = if ancestor.is_empty() {
+                        mod_prefix.replace("::", "/")
+                    } else {
+                        format!("{ancestor}/{}", mod_prefix.replace("::", "/"))
+                    };
+                    match_module_or_subtree(&base_in_crate, &target_mod)
+                }
+            } else {
+                if levels == 1 {
+                    let same_file: Vec<&SymbolEntry> = base_in_crate
+                        .iter()
+                        .copied()
+                        .filter(|e| e.rel_path == caller_rel_path)
+                        .collect();
+                    if !same_file.is_empty() {
+                        return pick_outcome(&same_file, caller_rel_path, caller_is_test);
+                    }
+                }
+                let direct: Vec<&SymbolEntry> = base_in_crate
+                    .iter()
+                    .copied()
+                    .filter(|e| parent_dir(&e.rel_path) == ancestor)
+                    .collect();
+                if !direct.is_empty() {
+                    direct
+                } else {
+                    let fallback_dir = parent_dir(ancestor);
+                    base_in_crate
+                        .into_iter()
+                        .filter(|e| parent_dir(&e.rel_path) == fallback_dir)
+                        .collect()
+                }
+            };
+            return pick_outcome(&matched, caller_rel_path, caller_is_test);
+        }
+
+        // Case C: `crate::...` scoped strictly to the caller's own workspace crate.
+        if let Some(rest) = raw_path.strip_prefix("crate::") {
+            let caller_crate_root = self.crate_root_for_file(caller_rel_path).unwrap_or("");
+            let crate_cands: Vec<&SymbolEntry> = callable
+                .into_iter()
+                .filter(|e| self.file_in_crate_root(&e.rel_path, caller_crate_root))
+                .collect();
+            let matched =
+                match_within_crate_roots(&crate_cands, &[caller_crate_root], rest, short, false);
+            return pick_outcome(&matched, caller_rel_path, caller_is_test);
+        }
+
+        // Case D: Leading segment matches a known workspace crate (including custom `[lib] name`).
+        if let Some((first_seg, rest)) = raw_path.split_once("::") {
+            if let Some(roots) = self.workspace_crates.get(first_seg) {
+                let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+                let crate_cands: Vec<&SymbolEntry> = callable
+                    .into_iter()
+                    .filter(|e| {
+                        root_refs
+                            .iter()
+                            .any(|root| self.file_in_crate_root(&e.rel_path, root))
+                    })
+                    .collect();
+                if crate_cands.is_empty() {
+                    return ResolveOutcome::Unresolved;
+                }
+                let matched = match_within_crate_roots(&crate_cands, &root_refs, rest, short, true);
+                return pick_outcome(&matched, caller_rel_path, caller_is_test);
+            }
+        }
+
+        // Case E: Type-qualified (`Store::new`) or relative module-qualified (`formatter::write`).
+        let (mod_prefix, _) = raw_path.rsplit_once("::").unwrap_or((raw_path, short));
+        let last_seg = mod_prefix.rsplit("::").next().unwrap_or(mod_prefix);
+        if last_seg
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_uppercase())
+        {
+            let typed: Vec<&SymbolEntry> = callable
+                .into_iter()
+                .filter(|e| {
+                    e.matches_type_method(last_seg, short)
+                        || e.qualified_name == raw_path
+                        || e.qualified_name.ends_with(&format!("::{raw_path}"))
+                })
+                .collect();
+            return pick_outcome(&typed, caller_rel_path, caller_is_test);
+        }
+
+        let caller_crate_root = self.crate_root_for_file(caller_rel_path).unwrap_or("");
+        let exact: Vec<&SymbolEntry> = callable
             .iter()
             .copied()
-            .filter(|e| e.qualified_name == clean || e.qualified_name.ends_with(&suffix))
+            .filter(|e| rel_path_matches_module(&e.rel_path, mod_prefix))
             .collect();
-        if !by_qual.is_empty() {
-            return by_qual;
-        }
-        if let Some((mod_prefix, _)) = clean.rsplit_once("::") {
-            let last_seg = mod_prefix.rsplit("::").next().unwrap_or(mod_prefix);
-            if last_seg
-                .chars()
-                .next()
-                .is_some_and(|ch| ch.is_ascii_uppercase())
-            {
-                return callable
-                    .into_iter()
-                    .filter(|e| e.matches_type_method(last_seg, short))
-                    .collect();
-            }
-            return callable
-                .into_iter()
-                .filter(|e| rel_path_matches_module(&e.rel_path, mod_prefix))
+        if !exact.is_empty() {
+            let same_crate: Vec<&SymbolEntry> = exact
+                .iter()
+                .copied()
+                .filter(|e| self.file_in_crate_root(&e.rel_path, caller_crate_root))
                 .collect();
+            let chosen = if same_crate.is_empty() {
+                exact
+            } else {
+                same_crate
+            };
+            return pick_outcome(&chosen, caller_rel_path, caller_is_test);
         }
-        Vec::new()
+        let subtree: Vec<&SymbolEntry> = callable
+            .into_iter()
+            .filter(|e| rel_path_matches_module_subtree(&e.rel_path, mod_prefix))
+            .collect();
+        if !subtree.is_empty() {
+            let same_crate: Vec<&SymbolEntry> = subtree
+                .iter()
+                .copied()
+                .filter(|e| self.file_in_crate_root(&e.rel_path, caller_crate_root))
+                .collect();
+            let chosen = if same_crate.is_empty() {
+                subtree
+            } else {
+                same_crate
+            };
+            return pick_outcome(&chosen, caller_rel_path, caller_is_test);
+        }
+        ResolveOutcome::Unresolved
     }
 
     fn candidates_for_name<'a, F>(&'a self, name: &str, pred: F) -> Vec<&'a SymbolEntry>
@@ -1196,6 +1369,212 @@ fn rel_path_matches_module(rel_path: &str, mod_prefix: &str) -> bool {
         || stem.ends_with(&format!("/{mod_path}/lib"))
         || stem == format!("{mod_path}/index")
         || stem.ends_with(&format!("/{mod_path}/index"))
+}
+
+fn rel_path_matches_module_subtree(rel_path: &str, mod_prefix: &str) -> bool {
+    let mod_path = mod_prefix.replace("::", "/");
+    let stem = rel_path
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(rel_path);
+    stem.starts_with(&format!("{mod_path}/")) || stem.contains(&format!("/{mod_path}/"))
+}
+
+fn match_module_or_subtree<'a>(
+    cands: &[&'a SymbolEntry],
+    target_mod: &str,
+) -> Vec<&'a SymbolEntry> {
+    let exact: Vec<&SymbolEntry> = cands
+        .iter()
+        .copied()
+        .filter(|e| rel_path_matches_module(&e.rel_path, target_mod))
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    cands
+        .iter()
+        .copied()
+        .filter(|e| rel_path_matches_module_subtree(&e.rel_path, target_mod))
+        .collect()
+}
+
+fn match_within_crate_roots<'a>(
+    crate_cands: &[&'a SymbolEntry],
+    roots: &[&str],
+    rest: &str,
+    short: &str,
+    prefer_lib_root: bool,
+) -> Vec<&'a SymbolEntry> {
+    if crate_cands.is_empty() {
+        return Vec::new();
+    }
+    if let Some((mod_prefix, _)) = rest.rsplit_once("::") {
+        let last_seg = mod_prefix.rsplit("::").next().unwrap_or(mod_prefix);
+        if last_seg
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_uppercase())
+        {
+            return crate_cands
+                .iter()
+                .copied()
+                .filter(|e| {
+                    e.matches_type_method(last_seg, short)
+                        || e.qualified_name == rest
+                        || e.qualified_name.ends_with(&format!("::{rest}"))
+                })
+                .collect();
+        }
+        let exact: Vec<&SymbolEntry> = crate_cands
+            .iter()
+            .copied()
+            .filter(|e| {
+                roots.iter().any(|root| {
+                    rel_path_within_crate(&e.rel_path, root)
+                        .is_some_and(|rel| rel_path_matches_module(rel, mod_prefix))
+                })
+            })
+            .collect();
+        if !exact.is_empty() {
+            return exact;
+        }
+        let subtree: Vec<&SymbolEntry> = crate_cands
+            .iter()
+            .copied()
+            .filter(|e| {
+                roots.iter().any(|root| {
+                    rel_path_within_crate(&e.rel_path, root)
+                        .is_some_and(|rel| rel_path_matches_module_subtree(rel, mod_prefix))
+                })
+            })
+            .collect();
+        if !subtree.is_empty() {
+            return subtree;
+        }
+        // Handle `pub use` re-exports inside this workspace crate (except generic method names).
+        if !is_generic_method_name(short) {
+            return crate_cands.to_vec();
+        }
+        return Vec::new();
+    }
+
+    // Single segment (`crate::foo` or `core_lib::foo`): prefer `lib.rs` / `main.rs`,
+    // then fall back to crate-wide re-export candidates inside this crate.
+    let root_files: Vec<&SymbolEntry> = crate_cands
+        .iter()
+        .copied()
+        .filter(|e| {
+            roots.iter().any(|root| {
+                rel_path_within_crate(&e.rel_path, root)
+                    .is_some_and(|rel| rel == "lib.rs" || (!prefer_lib_root && rel == "main.rs"))
+            })
+        })
+        .collect();
+    if !root_files.is_empty() {
+        return root_files;
+    }
+    crate_cands.to_vec()
+}
+
+fn rel_path_within_crate<'a>(rel_path: &'a str, crate_root: &str) -> Option<&'a str> {
+    let stripped = if crate_root.is_empty() {
+        rel_path
+    } else if rel_path.starts_with(crate_root)
+        && rel_path.as_bytes().get(crate_root.len()) == Some(&b'/')
+    {
+        &rel_path[crate_root.len() + 1..]
+    } else {
+        return None;
+    };
+    Some(stripped.strip_prefix("src/").unwrap_or(stripped))
+}
+
+fn is_mod_root_file(rel_path: &str) -> bool {
+    let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    matches!(name, "mod.rs" | "lib.rs" | "main.rs")
+}
+
+fn infer_crate_root_from_path(rel_path: &str) -> Option<&str> {
+    for marker in ["/src/", "/tests/", "/examples/", "/benches/"] {
+        if let Some((prefix, _)) = rel_path.split_once(marker) {
+            if !prefix.is_empty() {
+                return Some(prefix);
+            }
+        }
+    }
+    None
+}
+
+fn discover_workspace_crates(repo_root: &Path) -> BTreeMap<String, Vec<String>> {
+    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut walker = WalkBuilder::new(repo_root);
+    walker
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(false)
+        .git_exclude(true)
+        .ignore(false)
+        .parents(false)
+        .require_git(false)
+        .sort_by_file_name(|a, b| a.cmp(b))
+        .filter_entry(should_descend);
+    for entry in walker.build().flatten() {
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        if entry.file_name() != "Cargo.toml" {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let Some(parent) = entry.path().parent() else {
+            continue;
+        };
+        let rel_dir = parent
+            .strip_prefix(repo_root)
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        for crate_name in parse_cargo_crate_names(&content) {
+            let norm = crate_name.replace('-', "_");
+            if !norm.is_empty() {
+                let roots = map.entry(norm).or_default();
+                if !roots.iter().any(|r| r == &rel_dir) {
+                    roots.push(rel_dir.clone());
+                }
+            }
+        }
+    }
+    map
+}
+
+fn parse_cargo_crate_names(content: &str) -> Vec<String> {
+    let mut section = "";
+    let mut names = Vec::new();
+    for raw_line in content.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim();
+            continue;
+        }
+        if !matches!(section, "package" | "lib") {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=') {
+            if key.trim() == "name" {
+                let cleaned = val.trim().trim_matches('"').trim_matches('\'').trim();
+                if !cleaned.is_empty() && !names.iter().any(|n| n == cleaned) {
+                    names.push(cleaned.to_owned());
+                }
+            }
+        }
+    }
+    names
 }
 
 fn is_generic_method_name(name: &str) -> bool {
@@ -1398,10 +1777,35 @@ fn build_symbol_index(
     deleted_uris: &BTreeSet<&str>,
     replaced_uris: &BTreeSet<&str>,
     parsed_files: &[ExtractedFile],
+    mut workspace_crates: BTreeMap<String, Vec<String>>,
 ) -> SymbolIndex {
+    let mut known_dirs: BTreeSet<String> = workspace_crates
+        .values()
+        .flat_map(|roots| roots.iter().cloned())
+        .collect();
+    let mut infer_crate = |rel_path: &str, fam: &str| {
+        if fam != "rust" {
+            return;
+        }
+        if let Some(prefix) = infer_crate_root_from_path(rel_path) {
+            if known_dirs.insert(prefix.to_owned()) {
+                let dir_name = prefix.rsplit('/').next().unwrap_or(prefix);
+                let norm = dir_name.replace('-', "_");
+                if !norm.is_empty() {
+                    let roots = workspace_crates.entry(norm).or_default();
+                    if !roots.iter().any(|r| r == prefix) {
+                        roots.push(prefix.to_owned());
+                    }
+                }
+            }
+        }
+    };
+
     let mut index = SymbolIndex {
         by_short_name: BTreeMap::new(),
         by_qualified: BTreeMap::new(),
+        workspace_crates: BTreeMap::new(),
+        non_empty_crate_roots: Vec::new(),
     };
     for row in existing_rows {
         if deleted_uris.contains(row.source_uri.as_str())
@@ -1413,6 +1817,7 @@ fn build_symbol_index(
             .get(&row.source_uri)
             .map(|rec| language_family(&rec.language))
             .unwrap_or("other");
+        infer_crate(&row.source_uri, fam);
         if let Ok(id) = Id::new(row.cell_id.clone()) {
             index.insert(SymbolEntry {
                 id,
@@ -1426,6 +1831,7 @@ fn build_symbol_index(
     }
     for file in parsed_files {
         let fam = language_family(&file.language);
+        infer_crate(&file.rel_path, fam);
         for sym in &file.symbols {
             if sym.kind == SymbolKind::File {
                 continue;
@@ -1442,6 +1848,18 @@ fn build_symbol_index(
             }
         }
     }
+    for roots in workspace_crates.values_mut() {
+        roots.sort();
+        roots.dedup();
+    }
+    let mut non_empty_roots: Vec<String> = workspace_crates
+        .values()
+        .flat_map(|roots| roots.iter().filter(|r| !r.is_empty()).cloned())
+        .collect();
+    non_empty_roots.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    non_empty_roots.dedup();
+    index.workspace_crates = workspace_crates;
+    index.non_empty_crate_roots = non_empty_roots;
     index
 }
 

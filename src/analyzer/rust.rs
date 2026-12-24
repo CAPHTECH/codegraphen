@@ -506,11 +506,18 @@ fn is_rust_ignored_macro_ident(name: &str) -> bool {
 
 fn collect_use_aliases(node: Node<'_>, source: &str, prefix: &str, builder: &mut FileBuilder<'_>) {
     match node.kind() {
+        "self" => {
+            if let Some(last) = prefix.rsplit("::").next() {
+                if is_ident(last) && !matches!(last, "crate" | "self" | "super") {
+                    builder.add_import_alias(last.to_owned(), prefix.to_owned());
+                }
+            }
+        }
         "identifier" => {
             let name = normalize_inline(node_text(node, source));
             let full = join_use_path(prefix, &name);
             if !name.is_empty() && !full.is_empty() {
-                builder.add_import_alias(name, strip_rust_root_prefix(&full));
+                builder.add_import_alias(name, full);
             }
         }
         "scoped_identifier" => {
@@ -518,7 +525,7 @@ fn collect_use_aliases(node: Node<'_>, source: &str, prefix: &str, builder: &mut
             let full = join_use_path(prefix, &raw);
             if let Some(last) = full.rsplit("::").next() {
                 if is_ident(last) {
-                    builder.add_import_alias(last.to_owned(), strip_rust_root_prefix(&full));
+                    builder.add_import_alias(last.to_owned(), full);
                 }
             }
         }
@@ -531,7 +538,7 @@ fn collect_use_aliases(node: Node<'_>, source: &str, prefix: &str, builder: &mut
                 let alias = normalize_inline(node_text(alias_node, source));
                 let full = join_use_path(prefix, &raw_path);
                 if is_ident(&alias) && !full.is_empty() {
-                    builder.add_import_alias(alias, strip_rust_root_prefix(&full));
+                    builder.add_import_alias(alias, full);
                 }
             }
         }
@@ -563,14 +570,6 @@ fn join_use_path(prefix: &str, seg: &str) -> String {
     } else {
         format!("{prefix}::{seg}")
     }
-}
-
-fn strip_rust_root_prefix(path: &str) -> String {
-    path.strip_prefix("crate::")
-        .or_else(|| path.strip_prefix("self::"))
-        .or_else(|| path.strip_prefix("super::"))
-        .unwrap_or(path)
-        .to_owned()
 }
 
 fn has_test_attr(node: Node<'_>, source: &str) -> bool {

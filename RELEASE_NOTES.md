@@ -1,5 +1,35 @@
 # Release Notes
 
+## v0.4.2
+
+Fixes the v0.4.0/v0.4.1 cross-crate Rust call-resolution regression where fresh
+indexes dropped cross-crate workspace calls, `pub use` re-exports, and
+`super::Type::method()` calls:
+
+- **Workspace crate discovery (`discover_workspace_crates`)**:
+  - Scans `Cargo.toml` manifests (handling `[package] name`, optional
+    `[lib] name`, and hyphen-to-underscore normalization) plus a fallback
+    inference from `.../src/` and `.../tests/` paths so cross-crate paths like
+    `core_lib::foo` and `custom_api::deep_fn` map accurately to their crate
+    directory.
+- **Unified crate-aware qualified path resolution (`resolve_qualified_path`)**:
+  - Preserves `crate::`, `self::`, and `super::` prefixes during Rust `use`
+    alias extraction and handles braced `self` (`use foo::bar::{self, baz};`).
+  - Handles `self::`, `super::` (including inline `#[cfg(test)] mod tests` and
+    `super::Type::method()`), `crate::` (strictly scoped to the caller's crate),
+    workspace crate paths (including `pub use` re-exports at crate root and
+    module subtree levels without leaking across crates), and external/stdlib
+    paths (still strictly `Unresolved` with zero false positives on `fs::write`
+    or `serde_json::from_str`).
+- **Automatic reindex (`EXTRACTOR_VERSION = "5"`)**:
+  - Existing v0.4.0/v0.4.1 `.codegraphen/index.db` indexes rebuild
+    automatically on the next `sync`, `mcp --auto-sync`, or `hook` call.
+- **Regression tests**:
+  - Added `resolves_cross_crate_workspace_calls_reexports_and_qualified_paths`
+    covering multi-crate workspaces, hyphenated dirs, custom `[lib] name`,
+    `pub use` re-exports, braced `self`, `as` aliases, integration tests,
+    external-crate isolation, and fresh-vs-incremental parity.
+
 ## v0.4.1
 
 Hardens multi-agent / multi-process concurrency when multiple MCP servers,

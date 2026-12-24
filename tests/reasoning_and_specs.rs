@@ -832,3 +832,170 @@ pub fn ambiguous_bare_write() {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn resolves_cross_crate_workspace_calls_reexports_and_qualified_paths() {
+    let dir = temp_dir("cross_crate_workspace");
+    let repo = dir.join("repo");
+    let db_fresh = dir.join("fresh.db");
+    let db_inc = dir.join("inc.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/core-lib\", \"crates/custom-dir\", \"crates/other-lib\", \"crates/app-cli\"]\n",
+    );
+    write(
+        &repo,
+        "crates/core-lib/Cargo.toml",
+        "[package]\nname = \"core-lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &repo,
+        "crates/core-lib/src/lib.rs",
+        "pub mod parser;\npub use parser::parse_expr;\npub fn top_fn() {}\npub fn write(_s: &str) {}\n",
+    );
+    write(
+        &repo,
+        "crates/core-lib/src/parser.rs",
+        "pub fn parse_expr() {}\npub fn helper_a() {}\npub fn helper_b() {}\npub fn helper_c() {}\npub fn helper_d() {}\n",
+    );
+    write(
+        &repo,
+        "crates/core-lib/tests/integration.rs",
+        "use core_lib::parse_expr;\n#[test]\nfn test_parse_expr_cross_crate() { parse_expr(); }\n",
+    );
+    write(
+        &repo,
+        "crates/custom-dir/Cargo.toml",
+        "[package]\nname = \"custom-pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nname = \"custom_api\"\npath = \"src/lib.rs\"\n",
+    );
+    write(
+        &repo,
+        "crates/custom-dir/src/lib.rs",
+        "mod inner;\npub use inner::deep_fn;\n",
+    );
+    write(
+        &repo,
+        "crates/custom-dir/src/inner.rs",
+        "pub fn deep_fn() {}\n",
+    );
+    write(
+        &repo,
+        "crates/other-lib/Cargo.toml",
+        "[package]\nname = \"other-lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &repo,
+        "crates/other-lib/src/lib.rs",
+        "pub fn write(_p: &str) {}\n",
+    );
+    write(
+        &repo,
+        "crates/app-cli/Cargo.toml",
+        "[package]\nname = \"app-cli\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncore-lib = { path = \"../core-lib\" }\ncustom-pkg = { path = \"../custom-dir\" }\n",
+    );
+    write(
+        &repo,
+        "crates/app-cli/src/main.rs",
+        r#"
+use core_lib::parse_expr;
+use core_lib::parser::{self, helper_a, helper_b};
+use core_lib::parser::helper_c;
+use core_lib::parser::helper_c as aliased_c;
+use core_lib::top_fn;
+use core_lib::write;
+use custom_api::deep_fn;
+use serde_json::from_str;
+use std::fs;
+
+fn run_all() {
+    parse_expr();
+    helper_a();
+    helper_b();
+    helper_c();
+    aliased_c();
+    top_fn();
+    parser::helper_d();
+    core_lib::parse_expr();
+    core_lib::parser::helper_d();
+    core_lib::top_fn();
+    deep_fn();
+    write("ok");
+    let _ = fs::write("/tmp/x", "y");
+    let _ = from_str("z");
+}
+"#,
+    );
+
+    // Fresh index.
+    sync_repository(&repo, &db_fresh, &registry).expect("fresh index");
+    // Incremental sync after touching main.rs.
+    sync_repository(&repo, &db_inc, &registry).expect("initial inc index");
+    write(
+        &repo,
+        "crates/app-cli/src/main.rs",
+        &format!(
+            "// touched\n{}",
+            fs::read_to_string(repo.join("crates/app-cli/src/main.rs")).expect("read main.rs")
+        ),
+    );
+    sync_repository(&repo, &db_inc, &registry).expect("incremental sync");
+
+    for (label, db) in [("fresh", &db_fresh), ("incremental", &db_inc)] {
+        let q = CodeGraphQuery::open(db).expect("open query");
+
+        for sym in [
+            "parse_expr",
+            "helper_a",
+            "helper_b",
+            "helper_c",
+            "helper_d",
+            "top_fn",
+            "deep_fn",
+        ] {
+            let impact = q.impact(sym, 1).expect("impact");
+            assert!(
+                impact
+                    .definite_prod_callers
+                    .iter()
+                    .any(|n| n.label == "run_all"),
+                "[{label}] expected run_all in prod callers of {sym}, got {:?}",
+                impact.definite_prod_callers
+            );
+        }
+
+        let pe_impact = q.impact("parse_expr", 1).expect("impact parse_expr");
+        assert!(
+            pe_impact
+                .definite_test_callers
+                .iter()
+                .any(|n| n.label == "test_parse_expr_cross_crate"),
+            "[{label}] expected integration test caller for parse_expr, got {:?}",
+            pe_impact.definite_test_callers
+        );
+
+        let core_write_id = "sym:crates/core-lib/src/lib.rs:function:write";
+        let other_write_id = "sym:crates/other-lib/src/lib.rs:function:write";
+        let core_write = q.impact(core_write_id, 1).expect("impact core_lib::write");
+        assert!(
+            core_write
+                .definite_prod_callers
+                .iter()
+                .any(|n| n.label == "run_all"),
+            "[{label}] expected run_all to call core_lib::write, got {:?}",
+            core_write.definite_prod_callers
+        );
+        let other_write = q
+            .impact(other_write_id, 1)
+            .expect("impact other_lib::write");
+        assert!(
+            other_write.definite_prod_callers.is_empty(),
+            "[{label}] other_lib::write must have zero callers, got {:?}",
+            other_write.definite_prod_callers
+        );
+    }
+
+    let _ = fs::remove_dir_all(dir);
+}
