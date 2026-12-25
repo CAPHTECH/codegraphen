@@ -1066,9 +1066,6 @@ fn build_suggested_test_commands(selected: &[SelectedTest]) -> Vec<String> {
     }
     let mut cmds = Vec::new();
     for (scope, names) in by_scope {
-        if cmds.len() >= 4 {
-            break;
-        }
         let cmd = if names.len() == 1 {
             if scope.is_empty() {
                 format!("cargo test {}", names[0])
@@ -1076,9 +1073,9 @@ fn build_suggested_test_commands(selected: &[SelectedTest]) -> Vec<String> {
                 format!("cargo test {scope} {}", names[0])
             }
         } else if scope.is_empty() {
-            format!("cargo test {}", names[..names.len().min(3)].join(" "))
+            format!("cargo test -- {}", names.join(" "))
         } else {
-            format!("cargo test {scope}")
+            format!("cargo test {scope} -- {}", names.join(" "))
         };
         cmds.push(cmd);
     }

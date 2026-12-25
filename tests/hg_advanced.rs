@@ -1011,3 +1011,99 @@ fn diff_impact_formats_large_target_sets_compactly() {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn suggested_test_commands_uses_double_dash_and_keeps_all_selected_tests() {
+    let dir = temp_dir("suggested_cmds");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &repo,
+        "src/lib.rs",
+        "pub fn f1() {}\n\
+         pub fn f2() {}\n\
+         pub fn f3() {}\n\
+         pub fn f4() {}\n\
+         pub fn f5() {}\n\
+         pub fn g1() {}\n\
+         pub fn g2() {}\n\
+         #[cfg(test)]\n\
+         mod tests {\n\
+             use super::*;\n\
+             #[test] fn test_f1() { f1(); }\n\
+             #[test] fn test_f2() { f2(); }\n\
+             #[test] fn test_f3() { f3(); }\n\
+             #[test] fn test_f4() { f4(); }\n\
+             #[test] fn test_f5() { f5(); }\n\
+         }\n",
+    );
+    write(
+        &repo,
+        "tests/extra.rs",
+        "#[test] fn extra_one() { demo::g1(); }\n\
+         #[test] fn extra_two() { demo::g2(); }\n",
+    );
+
+    sync_repository(&repo, &db, &registry).expect("sync");
+    let q = CodeGraphQuery::open(&db).expect("query");
+    let targets: Vec<String> = ["f1", "f2", "f3", "f4", "f5", "g1", "g2"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let rep = q
+        .diff_impact(Some(&repo), &targets, None, 4, None)
+        .expect("diff_impact");
+    let plan = &rep.minimal_test_plan;
+    assert!(
+        plan.selected_tests.len() >= 7,
+        "expected all 7 tests selected, got {:?}",
+        plan.selected_tests
+    );
+
+    let root_cmd = plan
+        .suggested_test_commands
+        .iter()
+        .find(|c| c.starts_with("cargo test -- "))
+        .unwrap_or_else(|| {
+            panic!(
+                "expected `cargo test -- ...`, got {:?}",
+                plan.suggested_test_commands
+            )
+        });
+    for name in ["test_f1", "test_f2", "test_f3", "test_f4", "test_f5"] {
+        assert!(
+            root_cmd.contains(name),
+            "missing `{name}` in suggested command: {root_cmd}"
+        );
+    }
+
+    let extra_cmd = plan
+        .suggested_test_commands
+        .iter()
+        .find(|c| c.starts_with("cargo test --test extra -- "))
+        .unwrap_or_else(|| {
+            panic!(
+                "expected `cargo test --test extra -- ...`, got {:?}",
+                plan.suggested_test_commands
+            )
+        });
+    for name in ["extra_one", "extra_two"] {
+        assert!(
+            extra_cmd.contains(name),
+            "missing `{name}` in extra command: {extra_cmd}"
+        );
+    }
+
+    let formatted = codegraphen::format::format_diff_impact(&rep);
+    assert!(formatted.contains(root_cmd));
+    assert!(formatted.contains(extra_cmd));
+
+    let _ = fs::remove_dir_all(dir);
+}

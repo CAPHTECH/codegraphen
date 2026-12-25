@@ -391,7 +391,7 @@ pub fn format_impact(report: &ImpactReport) -> String {
                     t.covers_labels.join(", ")
                 );
             }
-            for cmd in plan.suggested_test_commands.iter().take(4) {
+            for cmd in &plan.suggested_test_commands {
                 let _ = write!(out, "\n  run: {cmd}");
             }
             if !plan.uncovered_targets.is_empty() {
@@ -609,7 +609,7 @@ pub fn format_diff_impact(report: &DiffImpactReport) -> String {
             t.label, t.min_depth
         );
     }
-    for cmd in plan.suggested_test_commands.iter().take(4) {
+    for cmd in &plan.suggested_test_commands {
         let _ = write!(out, "\n  run: {cmd}");
     }
     if !plan.uncovered_targets.is_empty() {
@@ -804,7 +804,7 @@ pub fn format_diff_impact_compact(report: &DiffImpactReport) -> String {
     if plan.selected_tests.len() > 8 {
         let _ = write!(out, "\n  (+{} more tests)", plan.selected_tests.len() - 8);
     }
-    for cmd in plan.suggested_test_commands.iter().take(4) {
+    for cmd in &plan.suggested_test_commands {
         let _ = write!(out, "\n  run: {cmd}");
     }
     if !report.propagated_possible_callers.is_empty() {

@@ -612,3 +612,83 @@ while True:
     drop(stdin);
     let _ = child.wait();
 }
+
+#[cfg(unix)]
+#[test]
+fn lsp_resolve_surfaces_stderr_install_hint_and_cli_exits_nonzero() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = make_temp_dir("lsp_missing_ra");
+    let db_path = dir.join("index.db");
+    write_file(
+        &dir,
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &dir,
+        "src/lib.rs",
+        "pub trait Worker { fn run(&self); }\n\
+         pub struct A;\n\
+         impl Worker for A { fn run(&self) {} }\n\
+         pub struct B;\n\
+         impl Worker for B { fn run(&self) {} }\n\
+         pub fn caller(w: &dyn Worker) { w.run(); }\n",
+    );
+    sync_repository(&dir, &db_path, &AnalyzerRegistry::with_defaults()).expect("sync");
+
+    let script = dir.join("rust-analyzer");
+    fs::write(
+        &script,
+        "#!/bin/sh\necho \"error: 'rust-analyzer' is not installed for the toolchain '1.99.0'\" >&2\nexit 1\n",
+    )
+    .expect("write script");
+    let mut perms = fs::metadata(&script).expect("meta").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script, perms).expect("chmod");
+
+    let lsp_cmd = script.to_string_lossy().to_string();
+    let mut query = CodeGraphQuery::open(&db_path).expect("open query");
+    let report = query
+        .lsp_disambiguate(&dir, None, Some(&lsp_cmd), 10)
+        .expect("graceful library result");
+    assert_eq!(report.record_count, 0);
+    let joined = report.hotspots.join("\n");
+    assert!(
+        joined.contains("lsp_init_failed:rust-analyzer"),
+        "expected lsp_init_failed in hotspots: {joined}"
+    );
+    assert!(
+        joined.contains("not installed for the toolchain"),
+        "expected stderr details in hotspots: {joined}"
+    );
+    assert!(
+        joined.contains("rustup component add rust-analyzer"),
+        "expected install hint in hotspots: {joined}"
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_codegraphen"))
+        .args([
+            "--repo",
+            dir.to_str().expect("dir"),
+            "--db",
+            db_path.to_str().expect("db"),
+            "evidence",
+            "--action",
+            "lsp-resolve",
+            "--lsp-cmd",
+            &lsp_cmd,
+        ])
+        .output()
+        .expect("run cli");
+    assert!(
+        !out.status.success(),
+        "expected non-zero exit when LSP init fails, got {:?}",
+        out.status
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("rustup component add rust-analyzer"),
+        "expected install hint on stdout:\n{stdout}"
+    );
+}
