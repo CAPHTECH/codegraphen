@@ -9,10 +9,11 @@ use crate::error::{CodeGraphenError, Result};
 use crate::hg_math_cmd::{infer_effect_bits, EFFECT_DB, EFFECT_IO};
 use crate::model::EvidenceRecord;
 use crate::storage::{CodeGraphDb, IndexedFileRecord};
+pub use crate::xiryu_contract::build_xiryu_completion_candidates;
 pub(crate) use crate::xiryu_contract::{
-    current_code_sha256, match_indexed_path, normalize_path, target_code_rel_path,
+    compute_target_hashes, has_xiryu_presence, match_indexed_path, normalize_path,
+    sanitize_id_part, xiryu_confidence, TargetHashCache,
 };
-pub use crate::xiryu_diff::build_xiryu_completion_candidates;
 use higher_graphen_core::{Id, Provenance, Severity};
 use higher_graphen_reasoning::obstruction::{
     Obstruction, ObstructionExplanation, ObstructionType, RequiredResolution,
@@ -103,6 +104,9 @@ pub struct XiryuWitness {
     /// SHA-256 of the anchored target code file at ingest time (for code-only drift detection).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_code_sha256: Option<String>,
+    /// Normalized SHA-256 of the anchored symbol body (comment- and whitespace-insensitive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_symbol_sha256: Option<String>,
     /// Always `"unreviewed"` — ingesting `xiryu` evidence never forges `ReviewStatus::Accepted`.
     pub review_status: String,
 }
@@ -154,6 +158,7 @@ pub fn parse_xiryu_evidence(
     };
 
     let mut out = Vec::new();
+    let mut hash_cache = TargetHashCache::default();
     for (res_idx, mut witness) in entries.into_iter().enumerate() {
         witness.review_status = "unreviewed".to_owned();
         let spec_rel = witness
@@ -200,14 +205,16 @@ pub fn parse_xiryu_evidence(
                 resolve_code_ref_cell(db, &indexed_files, repo_root.as_deref(), cr);
             let mut row_witness = witness.clone();
             row_witness.matched_ref = Some(cr.clone());
-            row_witness.target_code_sha256 = target_code_rel_path(
+            let (file_sha, sym_sha) = compute_target_hashes(
                 db,
                 &indexed_files,
                 repo_root.as_deref(),
                 &subject_cell_id,
                 Some(cr),
-            )
-            .and_then(|rel| current_code_sha256(&indexed_files, repo_root.as_deref(), &rel));
+                &mut hash_cache,
+            );
+            row_witness.target_code_sha256 = file_sha;
+            row_witness.target_symbol_sha256 = sym_sha;
             row_witness.review_status = "unreviewed".to_owned();
             let witness_json =
                 serde_json::to_string(&row_witness).unwrap_or_else(|_| "{}".to_owned());
@@ -578,6 +585,7 @@ pub(crate) fn extract_witness(
         judgment_status: None,
         trace_check_status: None,
         target_code_sha256: None,
+        target_symbol_sha256: None,
         review_status: "unreviewed".to_owned(),
     }
 }
@@ -648,49 +656,4 @@ pub(crate) fn check_stale(
         .or_else(|| match_indexed_path(indexed_files, repo_root, &rec.source_uri))?;
     let file_rec = indexed_files.get(&rel_path)?;
     (file_rec.sha256 != expected).then(|| (rel_path, expected.to_owned(), file_rec.sha256.clone()))
-}
-
-fn xiryu_confidence(status: &str, scope_kind: &str, kernel_certified: bool) -> f64 {
-    match (status, scope_kind, kernel_certified) {
-        ("VERIFIED", "unbounded_proof", true) => 0.95,
-        ("VERIFIED", "unbounded_proof", false) => 0.85,
-        ("VERIFIED", "bounded_check", _) => 0.75,
-        (_, "single_trace", _) => 0.20,
-        _ => 0.10,
-    }
-}
-
-fn is_xiryu_spec_path(rel_path: &str) -> bool {
-    let Some((_, ext)) = rel_path.rsplit_once('.') else {
-        return false;
-    };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "xry" | "dsl" | "aflow" | "sqlm" | "xrytt"
-    )
-}
-
-fn has_xiryu_presence(
-    indexed_files: &BTreeMap<String, IndexedFileRecord>,
-    records: &[EvidenceRecord],
-) -> bool {
-    !records.is_empty() || indexed_files.keys().any(|p| is_xiryu_spec_path(p))
-}
-
-pub(crate) fn sanitize_id_part(raw: &str) -> String {
-    let out: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if out.is_empty() {
-        "unknown".to_owned()
-    } else {
-        out
-    }
 }
