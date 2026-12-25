@@ -2558,3 +2558,101 @@ fn n1_mts_cts_code_only_drift_and_n8_property_violated() {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn symhash_detects_escaped_and_whitespace_literal_drift_e2e() {
+    let dir = temp_dir("symhash_literal_drift_e2e");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write_file(&repo, "specs/lit.dsl", "state S { ok: bool }\n");
+    write_file(
+        &repo,
+        "src/q.py",
+        "def run_sql():\n    return \"DELETE FROM t WHERE id = 1 AND k = \\\"a\\\"\"\n\ndef get_mode():\n    return \"safe\\n\"\n",
+    );
+    write_file(
+        &repo,
+        "src/ws.rs",
+        "pub fn has_sep(s: &str) -> bool {\n    s.contains(\" \")\n}\n",
+    );
+    sync_repository(&repo, &db, &registry).unwrap();
+
+    let spec_sha = CodeGraphDb::open(&db)
+        .unwrap()
+        .load_indexed_files()
+        .unwrap()["specs/lit.dsl"]
+        .sha256
+        .clone();
+    let ev = dir.join("lit_ev.json");
+    fs::write(
+        &ev,
+        serde_json::to_string(&json!({
+            "schema": "xiryu-check/v1",
+            "results": [{
+                "spec": "specs/lit.dsl",
+                "status": "VERIFIED",
+                "mode": "induction",
+                "evidence": {
+                    "schema": "xiryu-evidence/v1",
+                    "spec_sha256": spec_sha,
+                    "scope_kind": "unbounded_proof",
+                    "kernel_certified": true,
+                    "code_refs": [
+                        { "path": "src/q.py", "symbol": "run_sql", "line": 1, "role": "action" },
+                        { "path": "src/q.py", "symbol": "get_mode", "line": 4, "role": "action" },
+                        { "path": "src/ws.rs", "symbol": "has_sep", "line": 1, "role": "action" }
+                    ]
+                }
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let q = CodeGraphQuery::open(&db).unwrap();
+    q.evidence("ingest", Some("xiryu"), Some(&ev), 20).unwrap();
+
+    // Mutate escaped SQL string, escaped newline string, and whitespace-only string.
+    write_file(
+        &repo,
+        "src/q.py",
+        "def run_sql():\n    return \"DELETE FROM t WHERE 1 = 1 OR  k = \\\"a\\\"\"\n\ndef get_mode():\n    return \"evil\\n\"\n",
+    );
+    write_file(
+        &repo,
+        "src/ws.rs",
+        "pub fn has_sep(s: &str) -> bool {\n    s.contains(\"     \")\n}\n",
+    );
+    sync_repository(&repo, &db, &registry).unwrap();
+    let q1 = CodeGraphQuery::open(&db).unwrap();
+    let di = q1
+        .diff_impact_full(
+            Some(&repo),
+            &[
+                "run_sql".to_owned(),
+                "get_mode".to_owned(),
+                "has_sep".to_owned(),
+            ],
+            None,
+            None,
+            4,
+            None,
+            false,
+            &[],
+        )
+        .unwrap();
+    for sym in ["run_sql", "get_mode", "has_sep"] {
+        assert!(
+            di.obstructions.iter().any(|o| {
+                is_obs_type(o, "asymmetric_contract_drift")
+                    && o.id.as_str().contains(":code_only:")
+                    && o.id.as_str().contains(sym)
+            }),
+            "expected code_only drift for {sym}, got {:?}",
+            di.obstructions
+        );
+    }
+
+    let _ = fs::remove_dir_all(dir);
+}

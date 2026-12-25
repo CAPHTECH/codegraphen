@@ -223,28 +223,47 @@ fn is_external_registry_or_vendor_path(norm: &str) -> bool {
         .any(|seg| padded.contains(&format!("/{seg}")))
 }
 
+fn is_abs_norm_path(norm: &str) -> bool {
+    norm.starts_with('/')
+        || (norm.len() >= 3
+            && norm.as_bytes()[0].is_ascii_alphabetic()
+            && norm.as_bytes()[1] == b':'
+            && norm.as_bytes()[2] == b'/')
+}
+
 pub(crate) fn match_indexed_file<'a>(
     sf: &str,
+    repo_root: Option<&str>,
     index: &'a BTreeMap<String, Vec<&SymbolPayload>>,
 ) -> Option<&'a str> {
     let norm = norm_path(sf);
     if is_external_registry_or_vendor_path(&norm) {
         return None;
     }
-    if let Some((k, _)) = index.get_key_value(&norm) {
-        return Some(k.as_str());
+    if is_abs_norm_path(&norm) {
+        if let Some(root) = repo_root {
+            let mut prefixes = vec![norm_path(root).trim_end_matches('/').to_owned()];
+            if let Ok(canon) = std::fs::canonicalize(root) {
+                let c = norm_path(&canon.to_string_lossy())
+                    .trim_end_matches('/')
+                    .to_owned();
+                if c != prefixes[0] {
+                    prefixes.push(c);
+                }
+            }
+            for prefix in prefixes {
+                if !prefix.is_empty() {
+                    if let Some(rest) = norm.strip_prefix(&prefix) {
+                        if let Some(rel) = rest.strip_prefix('/') {
+                            return index.get_key_value(rel).map(|(k, _)| k.as_str());
+                        }
+                    }
+                }
+            }
+            return None;
+        }
     }
-    index
-        .keys()
-        .filter(|rel| {
-            norm.ends_with(rel.as_str())
-                && norm
-                    .as_bytes()
-                    .get(norm.len().saturating_sub(rel.len() + 1))
-                    == Some(&b'/')
-        })
-        .max_by_key(|rel| rel.len())
-        .map(String::as_str)
+    index.get_key_value(&norm).map(|(k, _)| k.as_str())
 }
 
 /// Resolves an LCOV `FNDA:` symbol strictly within the matched `SF:` file.

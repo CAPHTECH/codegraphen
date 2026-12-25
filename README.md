@@ -57,11 +57,12 @@ are exercised via mock stdio LSP tests and command/family discovery checks.
 
 - **Symbol-scoped drift hashing (`target_symbol_sha256`)**: `xiryu` evidence
   records a normalized symbol-body hash alongside the file-level
-  `target_code_sha256` — stripping `tree-sitter` comments across code languages
-  while keeping non-comment leaf tokens verbatim, and failing closed to
-  whole-file `target_code_sha256` on parse errors or extensions without a
-  `tree-sitter` grammar — reducing false drift alerts from unrelated edits
-  while still detecting real changes to anchored symbols.
+  `target_code_sha256` — subtracting `tree-sitter` comment spans while
+  preserving every non-comment byte (including all string/literal contents)
+  verbatim, and failing closed to whole-file `target_code_sha256` on parse
+  errors or extensions without a `tree-sitter` grammar — reducing false drift
+  alerts from unrelated edits while still detecting real changes to anchored
+  symbols.
 - **SQL & Config boundary extraction**: Static extraction indexes database table
   and configuration/environment boundary contracts (`boundary:db:*`,
   `boundary:config:*`) to surface cross-boundary dependencies in impact and
@@ -269,7 +270,7 @@ cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.12.3
    index and version until the broken file is fixed. (Git worktrees skip
    seeding from a stale main-worktree DB and rebuild cleanly.)
 
-   > **Upgrading from extractor `v14` → `v15`:** The automatic rebuild
+   > **Upgrading from extractor `v14` → `v16`:** The automatic rebuild
    > resets LSP-promoted `calls` edges back to `possible_calls`. Re-run
    > `codegraphen evidence --action lsp-resolve` after upgrading if you rely on
    > LSP-disambiguated call edges.
