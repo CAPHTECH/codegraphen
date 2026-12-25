@@ -1136,3 +1136,44 @@ fn m3_producer_coverage_witness_records_target_code_sha256() {
 
     let _ = fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn m3_integration_lcov_producer_to_assurance_freshness() {
+    use codegraphen::assurance::{compute_assurance_heatmap, AssuranceTier};
+
+    let repo = build_multilang_repo("m3_e2e_assurance");
+    let db_path = repo.join(".codegraphen/index.db");
+    let lcov_path = repo.join("cov.info");
+    fs::write(
+        &lcov_path,
+        "SF:src/lib.rs\nFN:13,dyn_target\nFNDA:3,dyn_target\nend_of_record\n",
+    )
+    .expect("write lcov");
+
+    let q = CodeGraphQuery::open(&db_path).expect("open query");
+    q.evidence("ingest", Some("lcov"), Some(&lcov_path), 20)
+        .expect("ingest lcov");
+
+    let db = CodeGraphDb::open(&db_path).expect("open db");
+    let cell_id = db
+        .resolve_target_cell("dyn_target")
+        .expect("resolve dyn_target");
+    let (_, entries_fresh) = compute_assurance_heatmap(&db).expect("heatmap fresh");
+    let fresh_entry = entries_fresh
+        .iter()
+        .find(|e| e.cell_id == cell_id)
+        .expect("entry fresh");
+    assert_eq!(fresh_entry.tier, AssuranceTier::Executed);
+
+    // Modify file on disk without re-ingesting LCOV: target_code_sha256 mismatches -> Unverified.
+    let edited = fs::read_to_string(repo.join("src/lib.rs")).expect("read") + "// changed\n";
+    fs::write(repo.join("src/lib.rs"), edited).expect("write edited");
+    let (_, entries_stale) = compute_assurance_heatmap(&db).expect("heatmap stale");
+    let stale_entry = entries_stale
+        .iter()
+        .find(|e| e.cell_id == cell_id)
+        .expect("entry stale");
+    assert_eq!(stale_entry.tier, AssuranceTier::Unverified);
+
+    let _ = fs::remove_dir_all(&repo);
+}
