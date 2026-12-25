@@ -484,7 +484,7 @@ pub struct ImpactReport {
     pub candidate_callers: Vec<CandidateCaller>,
     /// Linked specification and documentation items (`context:spec`).
     pub spec_references: Vec<SpecLink>,
-    /// System boundary contracts (`boundary:db:*`, `boundary:api:*`, `boundary:config:*`).
+    /// System boundary contracts (`boundary:db:*`, `boundary:config:*`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub boundary_contracts: Vec<String>,
     /// Structured HigherGraphen obstructions explaining every remaining gap.

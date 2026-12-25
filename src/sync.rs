@@ -627,13 +627,20 @@ pub fn sync_repository_with_options(
                 .map(|s| (f.rel_path.as_str(), s))
         })
         .collect();
-    let boundary_cells = crate::boundary::reconcile_boundaries(
-        &db,
-        &space_id,
-        &parsed_files,
-        &sources_by_path,
+    let boundary_ctx = crate::boundary::BoundarySyncCtx {
+        db: &db,
+        space_id: &space_id,
+        repo_root,
+        existing_files: &existing_files,
+        deleted_set: &deleted_set,
+        replaced_uris: &replaced_uris,
+        parsed_files: &parsed_files,
+        sources_by_path: &sources_by_path,
         needs_full_reindex,
-        &drop_inc_ids,
+    };
+    let boundary_cells = crate::boundary::reconcile_boundaries(
+        &boundary_ctx,
+        &mut drop_inc_ids,
         &mut doomed_cell_ids,
         &mut new_incidences,
     )?;

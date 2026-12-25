@@ -5,8 +5,10 @@ use crate::error::Result;
 use crate::model::{EvidenceRecord, EvidenceSummaryReport};
 use crate::storage::{CodeGraphDb, IndexedFileRecord};
 use crate::sync::CODE_SPACE_ID;
-use crate::xiryu::{check_stale, match_indexed_path, XiryuWitness};
-use crate::xiryu_contract::{is_target_code_fresh, TargetHashCache};
+use crate::xiryu::{check_stale, resolve_spec_rel_path, XiryuWitness};
+use crate::xiryu_contract::{
+    target_code_freshness, target_code_rel_path, CodeFreshness, TargetHashCache,
+};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -22,8 +24,8 @@ pub enum AssuranceTier {
     Unverified,
     /// Reached by at least one test in materialized `dbsp_test_reach`.
     UnitTested,
-    /// Observed by dynamic coverage (`lcov`/`coverage` with `hits > 0`) or execution `trace`.
-    DynamicVerified,
+    /// Observed by fresh dynamic coverage (`lcov`/`coverage` with `hits > 0`) or execution `trace`.
+    Executed,
     /// Backed by fresh non-violated `xiryu` `bounded_check` evidence.
     BoundedCheck,
     /// Backed by fresh non-violated `xiryu` `unbounded_proof` evidence.
@@ -37,7 +39,7 @@ impl AssuranceTier {
         match self {
             Self::Unverified => "unverified",
             Self::UnitTested => "unit_tested",
-            Self::DynamicVerified => "dynamic_verified",
+            Self::Executed => "executed",
             Self::BoundedCheck => "bounded_check",
             Self::UnboundedProof => "unbounded_proof",
         }
@@ -53,8 +55,8 @@ pub struct AssuranceCounts {
     pub unbounded_proof: usize,
     /// Symbols with fresh non-violated `bounded_check` evidence.
     pub bounded_check: usize,
-    /// Symbols with dynamic verification hits (`lcov`, `coverage`, `trace`).
-    pub dynamic_verified: usize,
+    /// Symbols observed by fresh dynamic execution (`lcov`, `coverage`, `trace`).
+    pub executed: usize,
     /// Symbols reached by at least one test via `dbsp_test_reach`.
     pub unit_tested: usize,
     /// Symbols with no valid proof, dynamic hit, or reaching unit test.
@@ -72,10 +74,10 @@ impl AssuranceCounts {
     #[must_use]
     pub fn compact_line(&self) -> String {
         let mut line = format!(
-            "assurance: unbounded_proof={} bounded_check={} dynamic_verified={} unit_tested={} unverified={} (total={})",
+            "assurance: unbounded_proof={} bounded_check={} executed={} unit_tested={} unverified={} (total={})",
             self.unbounded_proof,
             self.bounded_check,
-            self.dynamic_verified,
+            self.executed,
             self.unit_tested,
             self.unverified,
             self.total_symbols
@@ -94,7 +96,7 @@ impl AssuranceCounts {
         match tier {
             AssuranceTier::UnboundedProof => self.unbounded_proof += 1,
             AssuranceTier::BoundedCheck => self.bounded_check += 1,
-            AssuranceTier::DynamicVerified => self.dynamic_verified += 1,
+            AssuranceTier::Executed => self.executed += 1,
             AssuranceTier::UnitTested => self.unit_tested += 1,
             AssuranceTier::Unverified => self.unverified += 1,
         }
@@ -143,6 +145,13 @@ struct CellSignals {
     stale_proof: bool,
     violated_proof: bool,
     kinds: BTreeSet<String>,
+    specs: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct ViolationSets {
+    files: BTreeSet<String>,
+    specs: BTreeSet<String>,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -169,19 +178,24 @@ pub fn compute_assurance_heatmap(
     let tested_pks = load_tested_pks(conn)?;
     let records = load_all_evidence_records(conn)?;
 
-    let has_xiryu = records.iter().any(|r| r.kind == "xiryu");
-    let indexed_files = if has_xiryu {
+    let needs_files = records.iter().any(|r| {
+        r.kind == "xiryu"
+            || (matches!(r.kind.as_str(), "coverage" | "lcov")
+                && r.witness_json.contains("target_code_sha256"))
+    });
+    let indexed_files = if needs_files {
         db.load_indexed_files()?
     } else {
         BTreeMap::new()
     };
-    let repo_root = if has_xiryu {
+    let repo_root = if needs_files {
         db.load_repo_root()?
     } else {
         None
     };
 
     let mut signals: BTreeMap<String, CellSignals> = BTreeMap::new();
+    let mut violations = ViolationSets::default();
     let mut hash_cache = TargetHashCache::default();
     for rec in &records {
         apply_evidence_record(
@@ -191,6 +205,7 @@ pub fn compute_assurance_heatmap(
             rec,
             &mut hash_cache,
             &mut signals,
+            &mut violations,
         );
     }
 
@@ -204,13 +219,15 @@ pub fn compute_assurance_heatmap(
             AssuranceTier::Unverified
         };
         let mut stale_proof = false;
-        let mut violated_proof = false;
+        let propagated_violation = violations.files.contains(&rel_path)
+            || sig.is_some_and(|s| s.specs.iter().any(|sp| violations.specs.contains(sp)));
+        let violated_proof = sig.is_some_and(|s| s.violated_proof) || propagated_violation;
         let mut kinds = Vec::new();
         if let Some(s) = sig {
-            if s.dynamic && tier < AssuranceTier::DynamicVerified {
-                tier = AssuranceTier::DynamicVerified;
+            if s.dynamic && tier < AssuranceTier::Executed {
+                tier = AssuranceTier::Executed;
             }
-            if !s.violated_proof {
+            if !violated_proof {
                 if let Some(pt) = s.best_proof {
                     if pt > tier {
                         tier = pt;
@@ -218,7 +235,6 @@ pub fn compute_assurance_heatmap(
                 }
             }
             stale_proof = s.stale_proof && tier < AssuranceTier::BoundedCheck;
-            violated_proof = s.violated_proof;
             kinds = s.kinds.iter().cloned().collect();
         }
         if stale_proof {
@@ -270,7 +286,7 @@ pub fn compute_assurance_summary(db: &CodeGraphDb, limit: usize) -> Result<Assur
 
     let mut verified: Vec<SymbolAssurance> = entries
         .into_iter()
-        .filter(|e| e.tier >= AssuranceTier::DynamicVerified)
+        .filter(|e| !e.violated_proof && !e.stale_proof && e.tier >= AssuranceTier::Executed)
         .collect();
     verified.sort_by(|a, b| b.tier.cmp(&a.tier).then_with(|| a.cell_id.cmp(&b.cell_id)));
     verified.truncate(cap);
@@ -399,16 +415,75 @@ fn apply_evidence_record(
     rec: &EvidenceRecord,
     hash_cache: &mut TargetHashCache,
     signals: &mut BTreeMap<String, CellSignals>,
+    violations: &mut ViolationSets,
 ) {
     if rec.kind == "xiryu" {
-        apply_xiryu_record(db, indexed_files, repo_root, rec, hash_cache, signals);
+        apply_xiryu_record(
+            db,
+            indexed_files,
+            repo_root,
+            rec,
+            hash_cache,
+            signals,
+            violations,
+        );
         return;
     }
-    if is_positive_dynamic_evidence(rec) {
+    if rec.kind == "trace" {
+        apply_trace_record(rec, signals);
+        return;
+    }
+    if is_positive_dynamic_evidence(rec)
+        && is_dynamic_code_fresh(db, indexed_files, repo_root, rec, hash_cache)
+    {
         let entry = signals.entry(rec.subject_cell_id.clone()).or_default();
         entry.dynamic = true;
         entry.kinds.insert(rec.kind.clone());
     }
+}
+
+fn apply_trace_record(rec: &EvidenceRecord, signals: &mut BTreeMap<String, CellSignals>) {
+    let trace_kind = serde_json::from_str::<Value>(&rec.witness_json)
+        .ok()
+        .and_then(|v| v.get("kind").and_then(Value::as_str).map(str::to_owned));
+    let mut mark = |cid: &str| {
+        let entry = signals.entry(cid.to_owned()).or_default();
+        entry.dynamic = true;
+        entry.kinds.insert(rec.kind.clone());
+    };
+    if trace_kind.as_deref() == Some("call") {
+        mark(&rec.subject_cell_id);
+        if let Some(ref target) = rec.target_cell_id {
+            mark(target);
+        }
+    } else if let Some(ref target) = rec.target_cell_id {
+        mark(target);
+    } else {
+        mark(&rec.subject_cell_id);
+    }
+}
+
+fn is_dynamic_code_fresh(
+    db: &CodeGraphDb,
+    indexed_files: &BTreeMap<String, IndexedFileRecord>,
+    repo_root: Option<&str>,
+    rec: &EvidenceRecord,
+    hash_cache: &mut TargetHashCache,
+) -> bool {
+    let Ok(val) = serde_json::from_str::<Value>(&rec.witness_json) else {
+        return true;
+    };
+    let Some(expected) = val.get("target_code_sha256").and_then(Value::as_str) else {
+        return true;
+    };
+    let Some(rel) = target_code_rel_path(db, indexed_files, repo_root, &rec.subject_cell_id, None)
+    else {
+        return false;
+    };
+    hash_cache
+        .file_sha256(indexed_files, repo_root, &rel)
+        .as_deref()
+        == Some(expected)
 }
 
 fn apply_xiryu_record(
@@ -418,6 +493,7 @@ fn apply_xiryu_record(
     rec: &EvidenceRecord,
     hash_cache: &mut TargetHashCache,
     signals: &mut BTreeMap<String, CellSignals>,
+    violations: &mut ViolationSets,
 ) {
     let Ok(witness) = serde_json::from_str::<XiryuWitness>(&rec.witness_json) else {
         return;
@@ -426,13 +502,23 @@ fn apply_xiryu_record(
         return;
     }
     let stale = is_xiryu_record_stale(db, indexed_files, repo_root, rec, &witness, hash_cache);
+    let spec_rel = resolve_spec_rel_path(indexed_files, repo_root, rec, &witness);
     let entry = signals.entry(rec.subject_cell_id.clone()).or_default();
     entry.kinds.insert(rec.kind.clone());
+    if let Some(ref sr) = spec_rel {
+        entry.specs.insert(sr.clone());
+    }
     if witness.status == "VIOLATION" {
         if stale {
             entry.stale_proof = true;
         } else {
             entry.violated_proof = true;
+            if let Some(rel) = rec.subject_cell_id.strip_prefix("file:") {
+                violations.files.insert(rel.to_owned());
+            }
+            if let Some(sr) = spec_rel {
+                violations.specs.insert(sr);
+            }
         }
         return;
     }
@@ -465,27 +551,19 @@ fn is_xiryu_record_stale(
         return true;
     }
     if let Some(expected_spec_sha) = witness.spec_sha256.as_deref() {
-        let spec_rel = witness
-            .spec
-            .as_deref()
-            .and_then(|s| match_indexed_path(indexed_files, repo_root, s))
-            .or_else(|| {
-                rec.target_cell_id
-                    .as_deref()
-                    .and_then(|t| t.strip_prefix("file:"))
-                    .and_then(|s| match_indexed_path(indexed_files, repo_root, s))
-            })
-            .or_else(|| match_indexed_path(indexed_files, repo_root, &rec.source_uri));
-        if let Some(rel) = spec_rel {
-            if let Some(actual_sha) = hash_cache.file_sha256(indexed_files, repo_root, &rel) {
-                if actual_sha != expected_spec_sha {
-                    return true;
-                }
-            }
+        let Some(rel) = resolve_spec_rel_path(indexed_files, repo_root, rec, witness) else {
+            return true;
+        };
+        let actual_sha = hash_cache.file_sha256(indexed_files, repo_root, &rel);
+        if actual_sha.as_deref() != Some(expected_spec_sha) {
+            return true;
         }
     }
-    if witness.target_code_sha256.is_some() || witness.target_symbol_sha256.is_some() {
-        return !is_target_code_fresh(
+    if witness.matched_ref.is_some()
+        || witness.target_code_sha256.is_some()
+        || witness.target_symbol_sha256.is_some()
+    {
+        return target_code_freshness(
             db,
             indexed_files,
             repo_root,
@@ -493,8 +571,9 @@ fn is_xiryu_record_stale(
             witness.matched_ref.as_ref(),
             witness.target_code_sha256.as_deref(),
             witness.target_symbol_sha256.as_deref(),
+            witness.target_file_norm_sha256.as_deref(),
             hash_cache,
-        );
+        ) != CodeFreshness::Fresh;
     }
     false
 }
@@ -514,6 +593,68 @@ fn is_positive_dynamic_evidence(rec: &EvidenceRecord) -> bool {
     }
 }
 
+/// Builds `ReviewStatus::Unreviewed` completion candidates for custom `xiryu` obstructions.
+pub fn build_xiryu_completion_candidates(
+    space_id: &higher_graphen_core::Id,
+    obstructions: &[higher_graphen_reasoning::obstruction::Obstruction],
+) -> Result<Vec<higher_graphen_reasoning::completion::CompletionCandidate>> {
+    use higher_graphen_core::Id;
+    use higher_graphen_reasoning::completion::{
+        CompletionCandidate, MissingType, SuggestedStructure,
+    };
+    use higher_graphen_reasoning::obstruction::ObstructionType;
+
+    let mut out = Vec::new();
+    for obs in obstructions {
+        let ObstructionType::Custom(ref kind) = obs.obstruction_type else {
+            continue;
+        };
+        let (missing_type, structure_type, action) = match kind.as_str() {
+            "unmodeled_code_boundary" => (
+                MissingType::Morphism,
+                "corresponds_to_or_evidence",
+                "Link a spec/DSFL or ingest fresh xiryu evidence",
+            ),
+            "stale_verification_evidence" => (
+                MissingType::Context,
+                "fresh_xiryu_evidence",
+                "Re-run xiryu check --json --evidence and re-ingest",
+            ),
+            "verification_violation" => (
+                MissingType::Cell,
+                "violation_fix_and_reverify",
+                "Inspect counterexample and fix spec or code",
+            ),
+            "asymmetric_contract_drift" => (
+                MissingType::Morphism,
+                "contract_alignment_and_reverify",
+                "Align code and spec changes and re-run xiryu diff/check",
+            ),
+            "unmodeled_caller_entry" => (
+                MissingType::Morphism,
+                "caller_entry_verification",
+                "Model this caller entry in xiryu spec or consolidate into the canonical path",
+            ),
+            _ => continue,
+        };
+        let suggested = SuggestedStructure::new(
+            structure_type,
+            format!("{action}: {}", obs.explanation.summary),
+        )?
+        .with_structure_id(Id::new(format!("suggested:{}", obs.id))?);
+        out.push(CompletionCandidate::new(
+            Id::new(format!("candidate:{}", obs.id))?,
+            space_id.clone(),
+            missing_type,
+            suggested,
+            vec![obs.id.clone()],
+            obs.explanation.summary.clone(),
+            obs.provenance.confidence,
+        )?);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -521,8 +662,8 @@ mod tests {
     #[test]
     fn assurance_tier_ordering_matches_contract() {
         assert!(AssuranceTier::UnboundedProof > AssuranceTier::BoundedCheck);
-        assert!(AssuranceTier::BoundedCheck > AssuranceTier::DynamicVerified);
-        assert!(AssuranceTier::DynamicVerified > AssuranceTier::UnitTested);
+        assert!(AssuranceTier::BoundedCheck > AssuranceTier::Executed);
+        assert!(AssuranceTier::Executed > AssuranceTier::UnitTested);
         assert!(AssuranceTier::UnitTested > AssuranceTier::Unverified);
     }
 

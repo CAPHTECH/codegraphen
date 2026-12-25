@@ -83,6 +83,7 @@ fn d1_assurance_heatmap_orders_tiers_and_blocks_stale_or_violated_proofs() {
     let dir = make_temp_dir("d1_tiers");
     let db_path = dir.join("index.db");
     let spec_text = "state S { x: 0..10 }\naction inc() { x' = x }\n";
+    let vio_spec_text = "state V { y: 0..2 }\naction bad() { y' = y }\n";
     let code_text = "\
 pub fn f_unbounded() {}
 pub fn f_bounded() {}
@@ -104,10 +105,12 @@ mod tests {
 }
 ";
     write_file(&dir, "specs/demo.xry", spec_text);
+    write_file(&dir, "specs/vio.xry", vio_spec_text);
     write_file(&dir, "src/lib.rs", code_text);
     sync_repository(&dir, &db_path, &AnalyzerRegistry::with_defaults()).expect("sync");
 
     let spec_sha = sha256_hex(spec_text.as_bytes());
+    let vio_spec_sha = sha256_hex(vio_spec_text.as_bytes());
     let code_sha = sha256_hex(code_text.as_bytes());
     let db = CodeGraphDb::open(&db_path).expect("open db");
 
@@ -154,7 +157,7 @@ mod tests {
         "unbounded_proof",
     ))
     .expect("upsert");
-    // 4. Stale target_code_sha256 + lcov hits=2 -> MUST NOT count as unbounded_proof; falls back to dynamic_verified
+    // 4. Stale target_code_sha256 + lcov hits=2 -> MUST NOT count as unbounded_proof; falls back to executed
     db.upsert_evidence_record(&make_xiryu_rec(
         "ev:4",
         &id_sc,
@@ -176,12 +179,12 @@ mod tests {
         recorded_at: 100,
     })
     .expect("upsert");
-    // 5. Fresh unbounded_proof PLUS non-stale VIOLATION -> blocked from proof tier!
+    // 5. Fresh unbounded_proof PLUS non-stale VIOLATION (on specs/vio.xry) -> blocked from proof tier!
     db.upsert_evidence_record(&make_xiryu_rec(
         "ev:5:ok",
         &id_vio,
-        "specs/demo.xry",
-        &spec_sha,
+        "specs/vio.xry",
+        &vio_spec_sha,
         Some(&code_sha),
         "VERIFIED",
         "unbounded_proof",
@@ -190,14 +193,14 @@ mod tests {
     db.upsert_evidence_record(&make_xiryu_rec(
         "ev:5:vio",
         &id_vio,
-        "specs/demo.xry",
-        &spec_sha,
+        "specs/vio.xry",
+        &vio_spec_sha,
         Some(&code_sha),
         "VIOLATION",
         "single_trace",
     ))
     .expect("upsert");
-    // 6. Dynamic coverage hit -> dynamic_verified
+    // 6. Dynamic coverage hit -> executed
     db.upsert_evidence_record(&EvidenceRecord {
         evidence_id: "ev:6".to_owned(),
         kind: "lcov".to_owned(),
@@ -247,9 +250,9 @@ mod tests {
     assert_eq!(tier_of(&id_unb), AssuranceTier::UnboundedProof);
     assert_eq!(tier_of(&id_bnd), AssuranceTier::BoundedCheck);
     assert_eq!(tier_of(&id_ss), AssuranceTier::UnitTested);
-    assert_eq!(tier_of(&id_sc), AssuranceTier::DynamicVerified);
+    assert_eq!(tier_of(&id_sc), AssuranceTier::Executed);
     assert_eq!(tier_of(&id_vio), AssuranceTier::Unverified);
-    assert_eq!(tier_of(&id_dyn), AssuranceTier::DynamicVerified);
+    assert_eq!(tier_of(&id_dyn), AssuranceTier::Executed);
     assert_eq!(tier_of(&id_zero), AssuranceTier::Unverified);
     assert_eq!(tier_of(&id_tst), AssuranceTier::UnitTested);
     assert_eq!(tier_of(&id_unv), AssuranceTier::Unverified);
@@ -257,7 +260,7 @@ mod tests {
     assert_eq!(counts.total_symbols, 9);
     assert_eq!(counts.unbounded_proof, 1);
     assert_eq!(counts.bounded_check, 1);
-    assert_eq!(counts.dynamic_verified, 2);
+    assert_eq!(counts.executed, 2);
     assert_eq!(counts.unit_tested, 2);
     assert_eq!(counts.unverified, 3);
     assert_eq!(counts.stale_proofs, 2);
@@ -265,7 +268,7 @@ mod tests {
     assert_eq!(
         counts.unbounded_proof
             + counts.bounded_check
-            + counts.dynamic_verified
+            + counts.executed
             + counts.unit_tested
             + counts.unverified,
         counts.total_symbols
@@ -478,7 +481,7 @@ fn d2_multi_lang_explicit_server_filtering_and_dep_path_refutation() {
     assert_eq!(server_family_for_name("pyright-langserver"), Some("python"));
 
     // Verify mock LSP sees workspaceFolders + language-specific initializationOptions
-    // and refutes unindexed `.venv/...` dependency path inside repo_root.
+    // and does NOT refute unindexed `.venv/...` paths located under repo_root (H7).
     let init_log = dir.join("init_log.json");
     let venv_uri = format!(
         "file://{}",
@@ -549,9 +552,9 @@ while True:
             .any(|p| p["initializationOptions"] == json!({})),
         "expected empty init options for non-rust server: {lines:?}"
     );
-    assert!(
-        report.cleared_possible_edges >= 1,
-        "expected .venv dependency call to be refuted: {report:?}"
+    assert_eq!(
+        report.cleared_possible_edges, 0,
+        "H7: .venv path under repo_root must not auto-refute in-repo possible_calls: {report:?}"
     );
 
     let _ = fs::remove_dir_all(dir);
@@ -665,7 +668,28 @@ pub fn sibling_fn() -> i32 {
 
     assert_eq!(tier_of(&db), (AssuranceTier::UnboundedProof, 0));
 
-    // Comment-only + sibling edit (shifting target_fn lines) MUST keep UnboundedProof.
+    // Pure comment-only / whitespace edit MUST keep UnboundedProof (CodeFreshness::Fresh).
+    let code_comment_only = "\
+// header comment added
+pub fn target_fn(x: i32) -> i32 {
+    // inline comment inside target_fn
+    x + 1
+}
+
+pub fn sibling_fn() -> i32 {
+    10
+}
+";
+    write_file(&dir, "src/lib.rs", code_comment_only);
+    assert_eq!(tier_of(&db), (AssuranceTier::UnboundedProof, 0));
+
+    // Re-syncing after pure comment-only edit must also keep UnboundedProof.
+    drop(db);
+    sync_repository(&dir, &db_path, &AnalyzerRegistry::with_defaults()).expect("resync");
+    let db = CodeGraphDb::open(&db_path).expect("reopen db");
+    assert_eq!(tier_of(&db), (AssuranceTier::UnboundedProof, 0));
+
+    // Sibling code edit in same file -> SymbolFreshFileChanged -> fail-closed demotion!
     let code_comment_sibling = "\
 // header comment added
 pub fn extra_above() -> i32 { 0 }
@@ -678,15 +702,9 @@ pub fn sibling_fn() -> i32 {
 }
 ";
     write_file(&dir, "src/lib.rs", code_comment_sibling);
-    assert_eq!(tier_of(&db), (AssuranceTier::UnboundedProof, 0));
+    assert_eq!(tier_of(&db), (AssuranceTier::Unverified, 1));
 
-    // Re-syncing after comment/sibling edit must also keep UnboundedProof.
-    drop(db);
-    sync_repository(&dir, &db_path, &AnalyzerRegistry::with_defaults()).expect("resync");
-    let db = CodeGraphDb::open(&db_path).expect("reopen db");
-    assert_eq!(tier_of(&db), (AssuranceTier::UnboundedProof, 0));
-
-    // Real logic edit inside target_fn MUST demote assurance and mark stale.
+    // Real logic edit inside target_fn MUST also demote assurance and mark stale.
     let code_logic_edit = "\
 // header comment added
 pub fn extra_above() -> i32 { 0 }
@@ -700,5 +718,191 @@ pub fn sibling_fn() -> i32 {
     write_file(&dir, "src/lib.rs", code_logic_edit);
     assert_eq!(tier_of(&db), (AssuranceTier::Unverified, 1));
 
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn d1_h1_h2_h4_m1_m2_m3_assurance_regressions() {
+    let dir = make_temp_dir("d1_regressions");
+    let db_path = dir.join("index.db");
+    let spec_ok = "state S { x: 0..2 }\n";
+    let spec_shared = "state V { x: 0..2 }\n";
+    let code_a = "const MAX: u64 = 10;\npub fn sym_const_ctx() -> u64 { MAX }\npub fn sym_hashless() {}\npub fn sym_missing_spec() {}\npub fn sym_spec_victim() {}\npub fn sym_spec_vio() {}\npub fn sym_caller() {}\npub fn sym_callee() {}\npub fn sym_hit() {}\npub fn sym_stale_cov() {}\n";
+    let code_b = "pub fn file_vio_a() {}\npub fn file_vio_b() {}\n";
+    write_file(&dir, "specs/ok.xry", spec_ok);
+    write_file(&dir, "specs/shared.xry", spec_shared);
+    write_file(&dir, "src/a.rs", code_a);
+    write_file(&dir, "src/b.rs", code_b);
+    sync_repository(&dir, &db_path, &AnalyzerRegistry::with_defaults()).expect("sync");
+
+    let spec_ok_sha = sha256_hex(spec_ok.as_bytes());
+    let spec_shared_sha = sha256_hex(spec_shared.as_bytes());
+    let code_b_sha = sha256_hex(code_b.as_bytes());
+    let db = CodeGraphDb::open(&db_path).expect("open");
+
+    let id_const = find_cell_id(&db_path, "sym_const_ctx");
+    let id_hashless = find_cell_id(&db_path, "sym_hashless");
+    let id_mspec = find_cell_id(&db_path, "sym_missing_spec");
+    let id_svictim = find_cell_id(&db_path, "sym_spec_victim");
+    let id_svio = find_cell_id(&db_path, "sym_spec_vio");
+    let id_caller = find_cell_id(&db_path, "sym_caller");
+    let id_callee = find_cell_id(&db_path, "sym_callee");
+    let id_hit = find_cell_id(&db_path, "sym_hit");
+    let id_scov = find_cell_id(&db_path, "sym_stale_cov");
+    let id_fv_a = find_cell_id(&db_path, "file_vio_a");
+    let id_fv_b = find_cell_id(&db_path, "file_vio_b");
+
+    // C2: Ingest real witness for sym_const_ctx then edit `const MAX` -> demoted.
+    let raw_const = json!({
+        "schema": "xiryu-evidence/v1", "spec": "specs/ok.xry", "status": "VERIFIED",
+        "scope_kind": "unbounded_proof", "spec_sha256": spec_ok_sha, "kernel_certified": true,
+        "code_refs": [{ "path": "src/a.rs", "symbol": "sym_const_ctx", "role": "action" }]
+    })
+    .to_string();
+    for r in codegraphen::xiryu::parse_xiryu_evidence(&db, &raw_const, "specs/ok.xry", 1).unwrap() {
+        db.upsert_evidence_record(&r).unwrap();
+    }
+    // H1: Legacy hashless witness with matched_ref = Some(...) -> stale!
+    db.upsert_evidence_record(&EvidenceRecord {
+        evidence_id: "ev:h1".to_owned(),
+        kind: "xiryu".to_owned(),
+        subject_cell_id: id_hashless.clone(),
+        target_cell_id: Some("file:specs/ok.xry".to_owned()),
+        confidence: 0.9,
+        source_uri: "specs/ok.xry".to_owned(),
+        witness_json: json!({
+            "schema": "xiryu-evidence/v1", "spec": "specs/ok.xry", "status": "VERIFIED",
+            "scope_kind": "unbounded_proof", "spec_sha256": spec_ok_sha, "kernel_certified": true,
+            "matched_ref": { "path": "src/a.rs", "symbol": "sym_hashless", "role": "action" },
+            "code_refs": [], "review_status": "unreviewed"
+        })
+        .to_string(),
+        recorded_at: 1,
+    })
+    .unwrap();
+    // H2: Unresolvable spec path with spec_sha256 -> stale!
+    db.upsert_evidence_record(&make_xiryu_rec(
+        "ev:h2",
+        &id_mspec,
+        "specs/nonexistent.xry",
+        "deadbeef",
+        None,
+        "VERIFIED",
+        "unbounded_proof",
+    ))
+    .unwrap();
+    // H4 (spec propagation): sym_spec_victim VERIFIED on shared.xry, sym_spec_vio VIOLATION on shared.xry.
+    db.upsert_evidence_record(&make_xiryu_rec(
+        "ev:h4:svictim",
+        &id_svictim,
+        "specs/shared.xry",
+        &spec_shared_sha,
+        None,
+        "VERIFIED",
+        "unbounded_proof",
+    ))
+    .unwrap();
+    db.upsert_evidence_record(&make_xiryu_rec(
+        "ev:h4:svio",
+        &id_svio,
+        "specs/shared.xry",
+        &spec_shared_sha,
+        None,
+        "VIOLATION",
+        "single_trace",
+    ))
+    .unwrap();
+    // H4 (file:<rel> propagation): VIOLATION on file:src/b.rs propagates to file_vio_a and file_vio_b.
+    db.upsert_evidence_record(&make_xiryu_rec(
+        "ev:h4:fva",
+        &id_fv_a,
+        "specs/ok.xry",
+        &spec_ok_sha,
+        Some(&code_b_sha),
+        "VERIFIED",
+        "unbounded_proof",
+    ))
+    .unwrap();
+    db.upsert_evidence_record(&make_xiryu_rec(
+        "ev:h4:file_vio",
+        "file:src/b.rs",
+        "specs/ok.xry",
+        &spec_ok_sha,
+        Some(&code_b_sha),
+        "VIOLATION",
+        "single_trace",
+    ))
+    .unwrap();
+    // M2: trace `call` credits both caller and callee; `test_hit` credits target only.
+    db.upsert_evidence_record(&EvidenceRecord {
+        evidence_id: "ev:m2:call".to_owned(),
+        kind: "trace".to_owned(),
+        subject_cell_id: id_caller.clone(),
+        target_cell_id: Some(id_callee.clone()),
+        confidence: 0.9,
+        source_uri: "trace.jsonl".to_owned(),
+        witness_json: r#"{"kind":"call","count":1}"#.to_owned(),
+        recorded_at: 1,
+    })
+    .unwrap();
+    db.upsert_evidence_record(&EvidenceRecord {
+        evidence_id: "ev:m2:hit".to_owned(),
+        kind: "trace".to_owned(),
+        subject_cell_id: id_svio.clone(),
+        target_cell_id: Some(id_hit.clone()),
+        confidence: 0.9,
+        source_uri: "trace.jsonl".to_owned(),
+        witness_json: r#"{"kind":"test_hit","count":1}"#.to_owned(),
+        recorded_at: 1,
+    })
+    .unwrap();
+    // M3: Stale target_code_sha256 on coverage record MUST NOT grant Executed.
+    db.upsert_evidence_record(&EvidenceRecord {
+        evidence_id: "ev:m3:stale_cov".to_owned(),
+        kind: "coverage".to_owned(),
+        subject_cell_id: id_scov.clone(),
+        target_cell_id: None,
+        confidence: 0.9,
+        source_uri: "lcov.info".to_owned(),
+        witness_json: r#"{"hits":5,"target_code_sha256":"00000000"}"#.to_owned(),
+        recorded_at: 1,
+    })
+    .unwrap();
+    // Edit const MAX in src/a.rs to trigger SymbolFreshFileChanged for sym_const_ctx.
+    write_file(
+        &dir,
+        "src/a.rs",
+        &code_a.replace("MAX: u64 = 10", "MAX: u64 = 999999"),
+    );
+
+    let (_, entries) = compute_assurance_heatmap(&db).expect("heatmap");
+    let find = |cid: &str| entries.iter().find(|e| e.cell_id == cid).unwrap();
+    assert_eq!(find(&id_const).tier, AssuranceTier::Unverified);
+    assert!(find(&id_const).stale_proof);
+    assert_eq!(find(&id_hashless).tier, AssuranceTier::Unverified);
+    assert!(find(&id_hashless).stale_proof);
+    assert_eq!(find(&id_mspec).tier, AssuranceTier::Unverified);
+    assert!(find(&id_mspec).stale_proof);
+    assert!(find(&id_svictim).violated_proof);
+    assert_eq!(find(&id_svictim).tier, AssuranceTier::Unverified);
+    assert!(find(&id_fv_a).violated_proof);
+    assert_eq!(find(&id_fv_a).tier, AssuranceTier::Unverified);
+    assert!(find(&id_fv_b).violated_proof);
+    assert_eq!(find(&id_caller).tier, AssuranceTier::Executed);
+    assert_eq!(find(&id_callee).tier, AssuranceTier::Executed);
+    assert_eq!(find(&id_hit).tier, AssuranceTier::Executed);
+    assert_eq!(find(&id_svio).tier, AssuranceTier::Unverified);
+    assert_eq!(find(&id_scov).tier, AssuranceTier::Unverified);
+    assert_eq!(
+        serde_json::to_value(AssuranceTier::Executed).unwrap(),
+        "executed"
+    );
+
+    // M1: verified list MUST exclude violated and stale symbols.
+    let summary = codegraphen::assurance::compute_assurance_summary(&db, 10).unwrap();
+    assert!(summary
+        .verified
+        .iter()
+        .all(|e| !e.violated_proof && !e.stale_proof));
     let _ = fs::remove_dir_all(dir);
 }

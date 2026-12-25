@@ -7,9 +7,9 @@ pub use crate::lsp_util::{
     default_lsp_command, detect_installed_lsp_servers, server_family_for_name,
 };
 use crate::lsp_util::{
-    extract_definition_locations, file_uri_to_rel_path, find_call_positions,
-    is_external_dep_rel_path, lsp_init_options, lsp_install_hint, lsp_language_id,
-    path_to_file_uri, read_lsp_message, resolve_lsp_override, short_callee_name, write_lsp_message,
+    extract_definition_locations, file_uri_to_rel_path, find_call_positions, lsp_init_options,
+    lsp_install_hint, lsp_language_id, path_to_file_uri, read_lsp_message, resolve_lsp_override,
+    short_callee_name, write_lsp_message,
 };
 use crate::model::{EvidenceRecord, EvidenceSummaryReport};
 use crate::storage::CodeGraphDb;
@@ -482,14 +482,14 @@ fn query_family_with_lsp(
                     let Some(def_rel) = file_uri_to_rel_path(&uri, repo_root) else {
                         continue;
                     };
+                    // Any definition resolving under repo_root (including .venv/node_modules,
+                    // which may hold a copy of the repo's own package) must NOT refute in-repo
+                    // `possible_calls` candidates as external.
+                    all_external = false;
                     let def_line1 = def_line0 + 1;
                     let targets = db
                         .load_symbols_in_line_ranges(&def_rel, &[(def_line1, def_line1)])
                         .unwrap_or_default();
-                    if is_external_dep_rel_path(&def_rel) && targets.is_empty() {
-                        continue;
-                    }
-                    all_external = false;
                     let target_id = targets.iter().find(|cid| {
                         matches!(db.load_payload(cid), Ok(Some(p)) if p.start_line <= def_line1 && def_line1 <= p.end_line)
                     });

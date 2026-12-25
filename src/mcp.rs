@@ -1127,7 +1127,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "repo": repo_prop(),
                     "action": { "type": "string", "enum": ["ingest", "summary", "lsp-resolve"] },
-                    "format": { "type": "string", "enum": ["lcov", "scip", "scip-json", "lsp-calls", "witness", "xiryu"] },
+                    "format": { "type": "string", "enum": ["lcov", "trace", "scip", "scip-json", "lsp-calls", "witness", "xiryu"] },
                     "target": { "type": "string" },
                     "lsp_cmd": { "type": "string" },
                     "path": { "type": "string" },

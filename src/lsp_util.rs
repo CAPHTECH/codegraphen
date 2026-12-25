@@ -189,17 +189,6 @@ pub(crate) fn lsp_init_options(server_name: &str, family: &str) -> Value {
     }
 }
 
-/// Returns `true` for repository-relative dependency/cache paths where definitions
-/// should be treated as external when not indexed in `symbol_payloads`.
-pub(crate) fn is_external_dep_rel_path(rel: &str) -> bool {
-    rel.split('/').any(|seg| {
-        matches!(
-            seg,
-            "node_modules" | ".venv" | "venv" | "site-packages" | "dist-packages" | "__pycache__"
-        )
-    })
-}
-
 /// Extracts the short identifier from a Rust (`::`) or Python/TS/Go (`.`) qualified label.
 pub(crate) fn short_callee_name(callee_label: &str) -> String {
     let after_colon = callee_label.rsplit("::").next().unwrap_or(callee_label);
@@ -465,16 +454,10 @@ mod tests {
     }
 
     #[test]
-    fn short_callee_dep_path_and_decl_skip_work_across_languages() {
+    fn short_callee_and_decl_skip_work_across_languages() {
         assert_eq!(short_callee_name("crate::mod::Worker::run"), "run");
         assert_eq!(short_callee_name("pkg.Service.handle"), "handle");
         assert_eq!(short_callee_name("helper"), "helper");
-
-        assert!(is_external_dep_rel_path("web/node_modules/pkg/index.js"));
-        assert!(is_external_dep_rel_path(
-            ".venv/lib/python3.12/site-packages/foo.py"
-        ));
-        assert!(!is_external_dep_rel_path("src/service.py"));
 
         assert_eq!(lsp_language_id("jsx"), "javascriptreact");
         assert_eq!(lsp_language_id("tsx"), "typescriptreact");
