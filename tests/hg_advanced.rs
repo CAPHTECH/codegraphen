@@ -1107,3 +1107,74 @@ fn suggested_test_commands_uses_double_dash_and_keeps_all_selected_tests() {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn suggested_test_commands_formats_python_unittest_without_cargo_test() {
+    let dir = temp_dir("py_unittest_cmds");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        "Cargo.toml",
+        "[package]\nname = \"poly\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(&repo, "src/lib.rs", "pub fn rs_fn() {}\n");
+    write(
+        &repo,
+        "tests/rs_check.rs",
+        "#[test] fn rs_ok() { poly::rs_fn(); }\n",
+    );
+    write(
+        &repo,
+        "guard.py",
+        "def check_pack():\n    return True\n\ndef check_other():\n    return True\n",
+    );
+    write(
+        &repo,
+        "tests/test_guard.py",
+        "import unittest\nfrom guard import check_pack, check_other\n\nclass GuardTest(unittest.TestCase):\n    def test_sql_pack_fields_are_closed(self):\n        self.assertTrue(check_pack())\n\ndef test_standalone():\n    assert check_other()\n",
+    );
+
+    sync_repository(&repo, &db, &registry).expect("sync");
+    let q = CodeGraphQuery::open(&db).expect("query");
+    let rep = q
+        .diff_impact(
+            Some(&repo),
+            &[
+                "rs_fn".to_owned(),
+                "check_pack".to_owned(),
+                "check_other".to_owned(),
+            ],
+            None,
+            4,
+            None,
+        )
+        .expect("diff_impact");
+    let cmds = &rep.minimal_test_plan.suggested_test_commands;
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| c.contains("cargo test --test test_guard.py")),
+        "Python test leaked into cargo test command: {cmds:?}"
+    );
+    assert!(
+        cmds.iter().any(|c| c.contains(
+            "python3 -m unittest tests.test_guard.GuardTest.test_sql_pack_fields_are_closed"
+        )),
+        "expected unittest class.method command, got: {cmds:?}"
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| c.contains("python3 -m unittest tests.test_guard -k test_standalone")),
+        "expected unittest standalone -k command, got: {cmds:?}"
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| c.contains("cargo test --test rs_check rs_ok")),
+        "expected Rust test command preserved, got: {cmds:?}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}

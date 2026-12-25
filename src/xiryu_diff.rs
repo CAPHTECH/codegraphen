@@ -12,8 +12,10 @@ use crate::hg_math_cmd::{infer_effect_bits, EFFECT_DB, EFFECT_IO};
 use crate::model::EvidenceRecord;
 use crate::storage::{CodeGraphDb, IndexedFileRecord};
 use crate::xiryu::{
-    resolve_code_ref_cell, sanitize_id_part, XiryuCodeRef, XiryuWitness, XIRYU_EVIDENCE_KIND,
+    check_stale, resolve_code_ref_cell, sanitize_id_part, XiryuCodeRef, XiryuWitness,
+    XIRYU_EVIDENCE_KIND,
 };
+use crate::xiryu_contract::{current_code_sha256, is_target_code_fresh, target_code_rel_path};
 use higher_graphen_core::{Id, Provenance, Severity};
 use higher_graphen_reasoning::completion::{CompletionCandidate, MissingType, SuggestedStructure};
 use higher_graphen_reasoning::obstruction::{
@@ -57,6 +59,9 @@ pub struct XiryuDiffWitness {
     /// Specific code reference anchored by this row (when `code_refs` is non-empty).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_ref: Option<XiryuCodeRef>,
+    /// SHA-256 of the anchored target code file at ingest time (for code-only drift detection).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_code_sha256: Option<String>,
     /// Always `"unreviewed"` — ingesting `xiryu-diff/v1` never forges `ReviewStatus::Accepted`.
     pub review_status: String,
 }
@@ -93,6 +98,7 @@ pub fn parse_xiryu_diff_evidence(
         affected_properties: get_str_vec(val, "affected_properties"),
         code_refs: code_refs.clone(),
         matched_ref: None,
+        target_code_sha256: None,
         review_status: "unreviewed".to_owned(),
     };
 
@@ -139,6 +145,14 @@ pub fn parse_xiryu_diff_evidence(
         let subject_cell_id = resolve_code_ref_cell(db, &indexed_files, repo_root.as_deref(), cr);
         let mut row_w = witness.clone();
         row_w.matched_ref = Some(cr.clone());
+        row_w.target_code_sha256 = target_code_rel_path(
+            db,
+            &indexed_files,
+            repo_root.as_deref(),
+            &subject_cell_id,
+            Some(cr),
+        )
+        .and_then(|rel| current_code_sha256(&indexed_files, repo_root.as_deref(), &rel));
         row_w.review_status = "unreviewed".to_owned();
         let witness_json = serde_json::to_string(&row_w).unwrap_or_else(|_| "{}".to_owned());
         out.push(EvidenceRecord {
@@ -163,7 +177,7 @@ pub fn collect_xiryu_contract_drift_obstructions(
     indexed_files: &BTreeMap<String, IndexedFileRecord>,
     repo_root: Option<&str>,
     records: &[EvidenceRecord],
-    covered_cells: &BTreeSet<String>,
+    _covered_cells: &BTreeSet<String>,
     spec_cells: &BTreeSet<String>,
     target_ids: &[String],
     prov: &Provenance,
@@ -184,25 +198,33 @@ pub fn collect_xiryu_contract_drift_obstructions(
     let mut seen_diff_keys = BTreeSet::new();
     let mut fresh_diff_cells = BTreeSet::new();
     let mut fresh_diff_spec_files = BTreeSet::new();
+    let mut code_fresh_verified_cells = BTreeSet::new();
+    let mut code_stale_cells = BTreeSet::new();
     let mut code_ref_linked_cells = BTreeSet::new();
 
     for rec in records {
         if let Ok(dw) = serde_json::from_str::<XiryuDiffWitness>(&rec.witness_json) {
             if dw.schema == "xiryu-diff/v1" {
-                let is_fresh = dw
+                let spec_fresh = dw
                     .new_spec_sha256
                     .as_deref()
                     .and_then(|sha| indexed_shas.get(sha).copied());
-                if let Some(rel) = is_fresh {
+                let code_fresh = dw.matched_ref.is_none()
+                    || is_target_code_fresh(
+                        db,
+                        indexed_files,
+                        repo_root,
+                        &rec.subject_cell_id,
+                        dw.matched_ref.as_ref(),
+                        dw.target_code_sha256.as_deref(),
+                    );
+                if dw.matched_ref.is_some() && !code_fresh {
+                    code_stale_cells.insert(rec.subject_cell_id.clone());
+                }
+                if let Some(rel) = spec_fresh {
                     fresh_diff_spec_files.insert(rel.to_owned());
-                    fresh_diff_cells.insert(rec.subject_cell_id.clone());
-                    for cr in &dw.code_refs {
-                        fresh_diff_cells.insert(resolve_code_ref_cell(
-                            db,
-                            indexed_files,
-                            repo_root,
-                            cr,
-                        ));
+                    if code_fresh {
+                        fresh_diff_cells.insert(rec.subject_cell_id.clone());
                     }
                 }
                 if dw.matched_ref.is_some() {
@@ -220,8 +242,27 @@ pub fn collect_xiryu_contract_drift_obstructions(
             }
         }
         if let Ok(ew) = serde_json::from_str::<XiryuWitness>(&rec.witness_json) {
+            let code_fresh = ew.matched_ref.is_none()
+                || is_target_code_fresh(
+                    db,
+                    indexed_files,
+                    repo_root,
+                    &rec.subject_cell_id,
+                    ew.matched_ref.as_ref(),
+                    ew.target_code_sha256.as_deref(),
+                );
             if ew.matched_ref.is_some() {
                 code_ref_linked_cells.insert(rec.subject_cell_id.clone());
+                if !code_fresh {
+                    code_stale_cells.insert(rec.subject_cell_id.clone());
+                }
+            }
+            if ew.status == "VERIFIED"
+                && matches!(ew.scope_kind.as_str(), "unbounded_proof" | "bounded_check")
+                && check_stale(indexed_files, repo_root, rec, &ew).is_none()
+                && code_fresh
+            {
+                code_fresh_verified_cells.insert(rec.subject_cell_id.clone());
             }
         }
     }
@@ -370,17 +411,22 @@ pub fn collect_xiryu_contract_drift_obstructions(
         if !is_linked {
             continue;
         }
-        let has_fresh_evidence = covered_cells.contains(tid)
+        let target_code_stale = code_stale_cells.contains(tid)
             || file_cell
                 .as_deref()
-                .is_some_and(|fc| covered_cells.contains(fc));
+                .is_some_and(|fc| code_stale_cells.contains(fc));
+        let has_fresh_evidence = code_fresh_verified_cells.contains(tid)
+            || file_cell
+                .as_deref()
+                .is_some_and(|fc| code_fresh_verified_cells.contains(fc));
         let has_fresh_diff = fresh_diff_cells.contains(tid)
             || file_cell
                 .as_deref()
                 .is_some_and(|fc| fresh_diff_cells.contains(fc))
-            || spec_links
-                .iter()
-                .any(|rel| fresh_diff_spec_files.contains(rel));
+            || (!target_code_stale
+                && spec_links
+                    .iter()
+                    .any(|rel| fresh_diff_spec_files.contains(rel)));
         if has_fresh_evidence || has_fresh_diff {
             continue;
         }
@@ -394,9 +440,15 @@ pub fn collect_xiryu_contract_drift_obstructions(
             .as_ref()
             .map(|p| p.qualified_name.as_str())
             .unwrap_or(tid.as_str());
-        let summary = format!(
-            "Asymmetric contract drift (code changed, no fresh contract proof): `{label}` has `code_refs`/`corresponds_to` link but no matching `new_spec_sha256` `xiryu-diff/v1` or non-stale VERIFIED evidence"
-        );
+        let summary = if target_code_stale {
+            format!(
+                "Asymmetric contract drift (code changed since last xiryu evidence ingest): `{label}` changed while recorded `target_code_sha256` no longer matches current source"
+            )
+        } else {
+            format!(
+                "Asymmetric contract drift (code changed, no fresh contract proof): `{label}` has `code_refs`/`corresponds_to` link but no matching `new_spec_sha256` `xiryu-diff/v1` or non-stale VERIFIED evidence"
+            )
+        };
         obstructions.push(build_drift_obstruction(
             space_id,
             "code_only",

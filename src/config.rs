@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 
 /// Default specification/documentation extensions indexed in `context:spec`.
-pub const DEFAULT_SPEC_EXTENSIONS: &[&str] = &["md", "xry"];
+pub const DEFAULT_SPEC_EXTENSIONS: &[&str] = &["md", "xry", "dsl", "sqlm", "aflow", "xrytt"];
 
 /// Architecture invariant rule declared under `[[invariants]]` in `.codegraphen.toml`.
 #[derive(Clone, Debug, Eq, PartialEq)]

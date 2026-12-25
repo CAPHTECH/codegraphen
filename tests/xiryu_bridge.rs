@@ -1137,3 +1137,453 @@ fn detects_unmodeled_caller_entry_bypassing_verified_core_symbol() {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn ingests_xiryu_contract_evidence_v1_preserving_unreviewed_status() {
+    let dir = temp_dir("contract_ev_ingest");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write_file(
+        &repo,
+        "src/pay.rs",
+        "pub fn approve() {}\npub fn charge() {}\npub fn refund() {}\npub fn fallback_ref() {}\n",
+    );
+    write_file(&repo, "specs/pay.dsl", "mode induction\nhorizon 2\n");
+    sync_repository(&repo, &db, &registry).unwrap();
+
+    let raw_db = CodeGraphDb::open(&db).unwrap();
+    let spec_sha = raw_db
+        .load_indexed_files()
+        .unwrap()
+        .get("specs/pay.dsl")
+        .unwrap()
+        .sha256
+        .clone();
+    drop(raw_db);
+
+    let env_path = dir.join("contract_ev.json");
+    fs::write(
+        &env_path,
+        serde_json::to_string_pretty(&json!({
+            "schema": "xiryu-contract-evidence/v1",
+            "manifest": repo.join("xiryu-contract.toml"),
+            "base_ref": null,
+            "records": [
+                {
+                    "contract": "payment_auth",
+                    "spec": "specs/pay.dsl",
+                    "domain": "workflow",
+                    "status": "PASS",
+                    "exit_code": 0,
+                    "code_refs": ["src/pay.rs#approve", "src/pay.rs:4#fallback_ref"],
+                    "diff_status": null,
+                    "judgment_status": "SATISFIED",
+                    "trace_check_status": "CONFORMS",
+                    "evidence": {
+                        "schema": "xiryu-evidence/v1",
+                        "spec_sha256": spec_sha,
+                        "scope_kind": "unbounded_proof",
+                        "bound_steps": 2,
+                        "kernel_certified": true,
+                        "code_refs": [
+                            { "path": "src/pay.rs", "symbol": "approve", "line": 1, "role": "action" }
+                        ]
+                    }
+                },
+                {
+                    "contract": "payment_refund",
+                    "spec": "specs/pay.dsl",
+                    "domain": "workflow",
+                    "status": "FAIL",
+                    "exit_code": 1,
+                    "code_refs": ["src/pay.rs#refund"],
+                    "diff_status": "REMOVED",
+                    "judgment_status": null,
+                    "trace_check_status": null,
+                    "evidence": {
+                        "schema": "xiryu-evidence/v1",
+                        "spec_sha256": spec_sha,
+                        "scope_kind": "single_trace",
+                        "bound_steps": 1,
+                        "kernel_certified": false,
+                        "code_refs": []
+                    }
+                },
+                {
+                    "contract": "payment_null_ev",
+                    "spec": "specs/pay.dsl",
+                    "domain": "workflow",
+                    "status": "PASS",
+                    "exit_code": 0,
+                    "code_refs": ["src/pay.rs#charge"],
+                    "diff_status": null,
+                    "judgment_status": null,
+                    "trace_check_status": null,
+                    "evidence": null
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let q = CodeGraphQuery::open(&db).unwrap();
+    q.evidence("ingest", Some("xiryu"), Some(&env_path), 20)
+        .unwrap();
+    assert!(q.list_resolutions(None, None).unwrap().is_empty());
+
+    let raw_db = CodeGraphDb::open(&db).unwrap();
+    let records = raw_db.list_evidence_records_by_kind("xiryu").unwrap();
+    assert_eq!(records.len(), 4);
+    for rec in &records {
+        let w: XiryuWitness = serde_json::from_str(&rec.witness_json).unwrap();
+        assert_eq!(w.review_status, "unreviewed");
+        assert!(w.target_code_sha256.is_some());
+        match w.contract.as_deref() {
+            Some("payment_auth") => {
+                assert_eq!(w.status, "VERIFIED");
+                assert_eq!(w.judgment_status.as_deref(), Some("SATISFIED"));
+                assert_eq!(w.trace_check_status.as_deref(), Some("CONFORMS"));
+            }
+            Some("payment_refund") => {
+                assert_eq!(w.status, "VIOLATION");
+                assert_eq!(w.diff_status.as_deref(), Some("REMOVED"));
+                assert!(rec.subject_cell_id.contains("refund"));
+            }
+            Some("payment_null_ev") => {
+                assert_eq!(w.status, "PASS");
+                assert_eq!(w.scope_kind, "no_verdict");
+                assert!(rec.subject_cell_id.contains("charge"));
+            }
+            other => panic!("unexpected contract: {other:?}"),
+        }
+    }
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn indexes_dsfl_extensions_by_default_and_detects_code_only_and_dsl_stale_drift() {
+    let dir = temp_dir("dsfl_default_drift");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    // NO `.codegraphen.toml`: all 4 DSFL extensions must index as context:spec by default.
+    write_file(
+        &repo,
+        "src/lib.rs",
+        "pub fn load_trace(s: &str) -> usize {\n    s.len()\n}\n",
+    );
+    write_file(
+        &repo,
+        "specs/trace.dsl",
+        "mode induction\nhorizon 2\nstates init_s, loaded\ninitial init_s\nroles loader\nflags ok\ntransition load: init_s -> loaded by loader set ok\nforbid_state loaded when not ok\n",
+    );
+    write_file(&repo, "specs/m.sqlm", "dialect postgres\n");
+    write_file(
+        &repo,
+        "specs/f.aflow",
+        "horizon 2\nstates a, b\ninitial a\n",
+    );
+    write_file(&repo, "specs/t.xrytt", "theorem trivial : Nat -> Nat\n");
+    sync_repository(&repo, &db, &registry).unwrap();
+
+    let raw_db = CodeGraphDb::open(&db).unwrap();
+    let indexed = raw_db.load_indexed_files().unwrap();
+    for p in [
+        "specs/trace.dsl",
+        "specs/m.sqlm",
+        "specs/f.aflow",
+        "specs/t.xrytt",
+    ] {
+        assert!(indexed.contains_key(p), "missing default-indexed DSFL: {p}");
+        assert_eq!(indexed[p].language, "spec");
+    }
+    let spec_sha = indexed["specs/trace.dsl"].sha256.clone();
+    drop(raw_db);
+
+    let q = CodeGraphQuery::open(&db).unwrap();
+    let audit_init = q.audit(false).unwrap();
+    for ext in ["dsl", "sqlm", "aflow", "xrytt"] {
+        assert!(
+            !audit_init.unindexed_extensions.contains_key(ext),
+            "DSFL ext `.{ext}` should not be unindexed: {:?}",
+            audit_init.unindexed_extensions
+        );
+    }
+
+    let ingest_fresh = |dir: &Path, name: &str, sha: &str, q: &CodeGraphQuery| {
+        let p = dir.join(name);
+        fs::write(
+            &p,
+            serde_json::to_string(&json!({
+                "schema": "xiryu-check/v1",
+                "results": [{
+                    "spec": "specs/trace.dsl",
+                    "status": "VERIFIED",
+                    "mode": "induction",
+                    "evidence": {
+                        "schema": "xiryu-evidence/v1",
+                        "spec_sha256": sha,
+                        "scope_kind": "unbounded_proof",
+                        "bound_steps": 2,
+                        "kernel_certified": true,
+                        "code_refs": [
+                            { "path": "src/lib.rs", "symbol": "load_trace", "line": 1, "role": "action" }
+                        ]
+                    }
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        q.evidence("ingest", Some("xiryu"), Some(&p), 20).unwrap();
+    };
+
+    ingest_fresh(&dir, "ev1.json", &spec_sha, &q);
+    let clean = q
+        .diff_impact_full(
+            Some(&repo),
+            &["load_trace".to_owned()],
+            None,
+            None,
+            4,
+            None,
+            false,
+            &[],
+        )
+        .unwrap();
+    assert!(
+        !clean
+            .obstructions
+            .iter()
+            .any(|o| is_obs_type(o, "asymmetric_contract_drift")),
+        "expected no drift immediately after fresh ingest, got {:?}",
+        clean.obstructions
+    );
+
+    // Edit Rust code ONLY (spec untouched) -> code_only drift MUST fire!
+    write_file(
+        &repo,
+        "src/lib.rs",
+        "pub fn load_trace(s: &str) -> usize {\n    let _probe = s.len() + 1;\n    _probe\n}\n",
+    );
+    sync_repository(&repo, &db, &registry).unwrap();
+    let q_code = CodeGraphQuery::open(&db).unwrap();
+    let code_drift = q_code
+        .diff_impact_full(
+            Some(&repo),
+            &["load_trace".to_owned()],
+            None,
+            None,
+            4,
+            None,
+            false,
+            &[],
+        )
+        .unwrap();
+    assert!(
+        code_drift.obstructions.iter().any(|o| {
+            is_obs_type(o, "asymmetric_contract_drift")
+                && o.id.as_str().contains(":code_only:")
+                && o.explanation.summary.contains("target_code_sha256")
+        }),
+        "expected code_only drift after code-only edit, got {:?}",
+        code_drift.obstructions
+    );
+    assert!(code_drift
+        .completion_candidates
+        .iter()
+        .any(|c| c.review_status == ReviewStatus::Unreviewed));
+
+    // Re-ingest fresh evidence -> code_only drift clears.
+    ingest_fresh(&dir, "ev2.json", &spec_sha, &q_code);
+    let re_clean = q_code
+        .diff_impact_full(
+            Some(&repo),
+            &["load_trace".to_owned()],
+            None,
+            None,
+            4,
+            None,
+            false,
+            &[],
+        )
+        .unwrap();
+    assert!(
+        !re_clean
+            .obstructions
+            .iter()
+            .any(|o| is_obs_type(o, "asymmetric_contract_drift")),
+        "expected code_only drift cleared after re-ingest, got {:?}",
+        re_clean.obstructions
+    );
+
+    // Edit `.dsl` spec ONLY -> stale_verification_evidence fires in audit AND diff-impact.
+    write_file(
+        &repo,
+        "specs/trace.dsl",
+        "mode induction\nhorizon 3\nstates init_s, loaded\ninitial init_s\nroles loader\nflags ok\ntransition load: init_s -> loaded by loader set ok\nforbid_state loaded when not ok\n",
+    );
+    sync_repository(&repo, &db, &registry).unwrap();
+    let q_stale = CodeGraphQuery::open(&db).unwrap();
+    let audit_stale = q_stale.audit(false).unwrap();
+    assert!(audit_stale
+        .obstructions
+        .iter()
+        .any(|o| is_obs_type(o, "stale_verification_evidence")));
+    let diff_stale = q_stale
+        .diff_impact_full(
+            Some(&repo),
+            &["load_trace".to_owned()],
+            None,
+            None,
+            4,
+            None,
+            false,
+            &[],
+        )
+        .unwrap();
+    assert!(diff_stale
+        .obstructions
+        .iter()
+        .any(|o| is_obs_type(o, "stale_verification_evidence")));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn live_xiryu_contract_check_end_to_end_ingest_and_code_only_drift() {
+    if !Path::new(LIVE_XIRYU_BIN).exists() {
+        return;
+    }
+    let dir = temp_dir("live_contract_e2e");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    // NO `.codegraphen.toml` — relies on default DSFL indexing.
+    write_file(&repo, "src/lib.rs", "pub mod trace_map;\n");
+    write_file(
+        &repo,
+        "src/trace_map.rs",
+        "pub struct TraceMap;\nimpl TraceMap {\n    pub fn load(text: &str) -> usize {\n        text.len()\n    }\n}\n",
+    );
+    write_file(
+        &repo,
+        "specs/trace_map.dsl",
+        "mode induction\nhorizon 4\nstates empty, loaded\ninitial empty\nroles loader\nflags valid\n#: src: src/trace_map.rs:3#TraceMap::load\ntransition load_map: empty -> loaded by loader set valid\n#: id: loaded_is_valid\nforbid_state loaded when not valid\n",
+    );
+    write_file(
+        &repo,
+        "xiryu-contract.toml",
+        "schema = \"xiryu-contract/v1\"\nname = \"trace-map-demo\"\n\n[[contract]]\nname = \"trace_map\"\nspec = \"specs/trace_map.dsl\"\ndomain = \"workflow\"\ncode_refs = [\"src/trace_map.rs:3#TraceMap::load\"]\n",
+    );
+
+    for args in [
+        vec!["init"],
+        vec!["config", "user.email", "test@example.com"],
+        vec!["config", "user.name", "Test"],
+        vec!["add", "."],
+        vec!["commit", "-m", "baseline"],
+    ] {
+        let st = Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .status()
+            .expect("git cmd");
+        assert!(st.success());
+    }
+
+    sync_repository(&repo, &db, &registry).unwrap();
+
+    let ev_out = dir.join("contract_evidence.json");
+    let xc = Command::new(LIVE_XIRYU_BIN)
+        .current_dir(&repo)
+        .args(["contract", "check"])
+        .arg(repo.join("xiryu-contract.toml"))
+        .args(["--evidence-out"])
+        .arg(&ev_out)
+        .output()
+        .expect("run live xiryu contract check");
+    assert!(
+        xc.status.success(),
+        "xiryu contract check failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&xc.stdout),
+        String::from_utf8_lossy(&xc.stderr)
+    );
+    let ev_val: serde_json::Value =
+        serde_json::from_slice(&fs::read(&ev_out).unwrap()).expect("parse evidence envelope");
+    assert_eq!(ev_val["schema"], "xiryu-contract-evidence/v1");
+
+    let bin = env!("CARGO_BIN_EXE_codegraphen");
+    let ingest = Command::new(bin)
+        .args(["--repo"])
+        .arg(&repo)
+        .args(["--db"])
+        .arg(&db)
+        .args([
+            "evidence", "--action", "ingest", "--format", "xiryu", "--path",
+        ])
+        .arg(&ev_out)
+        .output()
+        .expect("ingest contract evidence");
+    assert!(
+        ingest.status.success(),
+        "ingest failed: {}",
+        String::from_utf8_lossy(&ingest.stderr)
+    );
+
+    let q = CodeGraphQuery::open(&db).unwrap();
+    assert!(q.list_resolutions(None, None).unwrap().is_empty());
+    let raw_db = CodeGraphDb::open(&db).unwrap();
+    let recs = raw_db.list_evidence_records_by_kind("xiryu").unwrap();
+    assert!(!recs.is_empty());
+    for rec in &recs {
+        let w: XiryuWitness = serde_json::from_str(&rec.witness_json).unwrap();
+        assert_eq!(w.review_status, "unreviewed");
+        assert_eq!(w.contract.as_deref(), Some("trace_map"));
+        assert!(w.target_code_sha256.is_some());
+    }
+    drop(raw_db);
+
+    // Modify ONLY `src/trace_map.rs` body (spec untouched) -> sync -> diff-impact --git-diff --json
+    write_file(
+        &repo,
+        "src/trace_map.rs",
+        "pub struct TraceMap;\nimpl TraceMap {\n    pub fn load(text: &str) -> usize {\n        let _drift_probe = text.len() + 1;\n        _drift_probe\n    }\n}\n",
+    );
+    sync_repository(&repo, &db, &registry).unwrap();
+
+    let di = Command::new(bin)
+        .args(["--repo"])
+        .arg(&repo)
+        .args(["--db"])
+        .arg(&db)
+        .args(["--json", "diff-impact", "--git-diff"])
+        .output()
+        .expect("diff-impact --git-diff");
+    assert!(
+        di.status.success(),
+        "diff-impact failed: {}",
+        String::from_utf8_lossy(&di.stderr)
+    );
+    let di_val: serde_json::Value = serde_json::from_slice(&di.stdout).unwrap();
+    let obs_arr = di_val["obstructions"].as_array().expect("obstructions");
+    assert!(
+        obs_arr.iter().any(|o| {
+            o["id"]
+                .as_str()
+                .is_some_and(|id| id.contains(":code_only:") && id.contains("load"))
+        }),
+        "expected code_only drift for TraceMap::load, got {obs_arr:?}"
+    );
+    assert!(di_val["completion_candidates"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|c| c["review_status"] == "unreviewed")));
+
+    let _ = fs::remove_dir_all(dir);
+}

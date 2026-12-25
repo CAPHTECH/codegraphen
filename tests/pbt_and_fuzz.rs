@@ -255,6 +255,10 @@ proptest! {
         let cfg = RepoConfig::load(&dir, &[]);
         prop_assert!(cfg.spec_extensions.iter().any(|e| e == "md"));
         prop_assert!(cfg.spec_extensions.iter().any(|e| e == "xry"));
+        prop_assert!(cfg.spec_extensions.iter().any(|e| e == "dsl"));
+        prop_assert!(cfg.spec_extensions.iter().any(|e| e == "sqlm"));
+        prop_assert!(cfg.spec_extensions.iter().any(|e| e == "aflow"));
+        prop_assert!(cfg.spec_extensions.iter().any(|e| e == "xrytt"));
     }
 }
 
