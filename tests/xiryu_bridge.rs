@@ -1587,3 +1587,486 @@ fn live_xiryu_contract_check_end_to_end_ingest_and_code_only_drift() {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn symhash_eliminates_false_code_only_drift_and_catches_real_edits_and_removals() {
+    let dir = temp_dir("symhash_rust");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write_file(
+        &repo,
+        "src/lib.rs",
+        "pub fn sibling_top(x: i32) -> i32 { x }\n\n\
+         pub fn anchored(s: &str) -> String {\n\
+             let _q = '\\'';\n\
+             let _url = \"https://example.com//v1\";\n\
+             let _raw = r#\"keep // literal  spaces\"#;\n\
+             format!(\"{}:{}\", s, _url)\n\
+         }\n",
+    );
+    write_file(
+        &repo,
+        "specs/a.dsl",
+        "mode induction\nhorizon 2\nstates a, b\ninitial a\nroles r\nflags ok\ntransition t: a -> b by r set ok\nforbid_state b when not ok\n",
+    );
+    sync_repository(&repo, &db, &registry).unwrap();
+
+    let raw_db = CodeGraphDb::open(&db).unwrap();
+    let spec_sha = raw_db.load_indexed_files().unwrap()["specs/a.dsl"]
+        .sha256
+        .clone();
+    drop(raw_db);
+
+    let ingest_ev = |name: &str, q: &CodeGraphQuery| {
+        let p = dir.join(name);
+        fs::write(
+            &p,
+            serde_json::to_string(&json!({
+                "schema": "xiryu-check/v1",
+                "results": [{
+                    "spec": "specs/a.dsl",
+                    "status": "VERIFIED",
+                    "mode": "induction",
+                    "evidence": {
+                        "schema": "xiryu-evidence/v1",
+                        "spec_sha256": spec_sha,
+                        "scope_kind": "unbounded_proof",
+                        "bound_steps": 2,
+                        "kernel_certified": true,
+                        "code_refs": [
+                            { "path": "src/lib.rs", "symbol": "anchored", "line": 3, "role": "action" }
+                        ]
+                    }
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        q.evidence("ingest", Some("xiryu"), Some(&p), 20).unwrap();
+    };
+
+    let has_code_only_drift = |q: &CodeGraphQuery, targets: &[&str]| {
+        let ts: Vec<String> = targets.iter().map(|s| (*s).to_owned()).collect();
+        q.diff_impact_full(Some(&repo), &ts, None, None, 4, None, false, &[])
+            .unwrap()
+            .obstructions
+            .iter()
+            .any(|o| {
+                is_obs_type(o, "asymmetric_contract_drift") && o.id.as_str().contains(":code_only:")
+            })
+    };
+
+    let q0 = CodeGraphQuery::open(&db).unwrap();
+    ingest_ev("ev1.json", &q0);
+
+    let raw_db = CodeGraphDb::open(&db).unwrap();
+    let rec = raw_db.list_evidence_records_by_kind("xiryu").unwrap();
+    let w: XiryuWitness = serde_json::from_str(&rec[0].witness_json).unwrap();
+    assert!(w.target_code_sha256.is_some());
+    assert!(w.target_symbol_sha256.is_some());
+    assert_eq!(w.review_status, "unreviewed");
+    drop(raw_db);
+
+    // (1) Comment-only & whitespace/blank-line edit inside anchored fn -> NO false code_only drift (unsynced AND synced).
+    write_file(
+        &repo,
+        "src/lib.rs",
+        "pub fn sibling_top(x: i32) -> i32 { x }\n\n\
+         /// Doc comment added above\n\
+         pub fn anchored(s: &str) -> String {\n\
+             // Inline comment added\n\
+             let _q = '\\'';\n\
+             /* outer /* nested */ block */\n\
+             let _url = \"https://example.com//v1\";\n\n\
+             let _raw = r#\"keep // literal  spaces\"#;  // trailing\n\
+             format!(\"{}:{}\", s, _url)\n\
+         }\n",
+    );
+    assert!(
+        !has_code_only_drift(&q0, &["anchored"]),
+        "unsynced comment-only edit must not trigger code_only drift"
+    );
+    sync_repository(&repo, &db, &registry).unwrap();
+    let q1 = CodeGraphQuery::open(&db).unwrap();
+    assert!(
+        !has_code_only_drift(&q1, &["anchored"]),
+        "synced comment-only edit must not trigger code_only drift"
+    );
+
+    // (2) Sibling function edit + line shift above anchored fn -> NO false code_only drift (unsynced AND synced).
+    write_file(
+        &repo,
+        "src/lib.rs",
+        "pub fn new_helper_a(x: i32) -> i32 { x + 1 }\n\
+         pub fn new_helper_b(x: i32) -> i32 { x * 2 }\n\
+         pub fn sibling_top(x: i32) -> i32 {\n\
+             let y = new_helper_a(x);\n\
+             new_helper_b(y)\n\
+         }\n\n\
+         pub fn anchored(s: &str) -> String {\n\
+             let _q = '\\'';\n\
+             let _url = \"https://example.com//v1\";\n\
+             let _raw = r#\"keep // literal  spaces\"#;\n\
+             format!(\"{}:{}\", s, _url)\n\
+         }\n",
+    );
+    assert!(
+        !has_code_only_drift(&q1, &["anchored"]),
+        "unsynced sibling edit + line shift must not trigger code_only drift"
+    );
+    sync_repository(&repo, &db, &registry).unwrap();
+    let q2 = CodeGraphQuery::open(&db).unwrap();
+    assert!(
+        !has_code_only_drift(&q2, &["anchored"]),
+        "synced sibling edit + line shift must not trigger code_only drift"
+    );
+
+    // (3) Real string-literal edit inside anchored fn (even whitespace inside raw string) -> code_only drift FIRES!
+    write_file(
+        &repo,
+        "src/lib.rs",
+        "pub fn new_helper_a(x: i32) -> i32 { x + 1 }\n\
+         pub fn new_helper_b(x: i32) -> i32 { x * 2 }\n\
+         pub fn sibling_top(x: i32) -> i32 {\n\
+             let y = new_helper_a(x);\n\
+             new_helper_b(y)\n\
+         }\n\n\
+         pub fn anchored(s: &str) -> String {\n\
+             let _q = '\\'';\n\
+             let _url = \"https://example.com//v1\";\n\
+             let _raw = r#\"keep // literal spaces\"#;\n\
+             format!(\"{}:{}\", s, _url)\n\
+         }\n",
+    );
+    sync_repository(&repo, &db, &registry).unwrap();
+    let q3 = CodeGraphQuery::open(&db).unwrap();
+    assert!(
+        has_code_only_drift(&q3, &["anchored"]),
+        "real string-literal edit must trigger code_only drift"
+    );
+
+    // (4) Re-ingest clears code_only drift.
+    ingest_ev("ev2.json", &q3);
+    assert!(
+        !has_code_only_drift(&q3, &["anchored"]),
+        "re-ingest must clear code_only drift"
+    );
+
+    // (5) Renaming/removing anchored symbol -> code_only drift FIRES!
+    write_file(
+        &repo,
+        "src/lib.rs",
+        "pub fn new_helper_a(x: i32) -> i32 { x + 1 }\n\
+         pub fn new_helper_b(x: i32) -> i32 { x * 2 }\n\
+         pub fn sibling_top(x: i32) -> i32 {\n\
+             let y = new_helper_a(x);\n\
+             new_helper_b(y)\n\
+         }\n\n\
+         pub fn anchored_renamed(s: &str) -> String {\n\
+             let _url = \"https://example.com//v1\";\n\
+             let _raw = r#\"keep // literal spaces\"#;\n\
+             format!(\"{}:{}\", s, _url)\n\
+         }\n",
+    );
+    sync_repository(&repo, &db, &registry).unwrap();
+    let q4 = CodeGraphQuery::open(&db).unwrap();
+    assert!(
+        has_code_only_drift(&q4, &["anchored_renamed"]),
+        "renaming anchored symbol must trigger code_only drift"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn symhash_handles_python_comments_indentation_and_legacy_fallback() {
+    let dir = temp_dir("symhash_python_compat");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write_file(
+        &repo,
+        "app.py",
+        "def helper():\n    return 0\n\ndef check(x):\n    if x > 0:\n        return 1\n    return 2\n",
+    );
+    write_file(
+        &repo,
+        "specs/p.dsl",
+        "mode induction\nhorizon 2\nstates s0, s1\ninitial s0\nroles u\nflags ok\ntransition go: s0 -> s1 by u set ok\nforbid_state s1 when not ok\n",
+    );
+    sync_repository(&repo, &db, &registry).unwrap();
+
+    let raw_db = CodeGraphDb::open(&db).unwrap();
+    let spec_sha = raw_db.load_indexed_files().unwrap()["specs/p.dsl"]
+        .sha256
+        .clone();
+    drop(raw_db);
+
+    let q = CodeGraphQuery::open(&db).unwrap();
+    let ev_path = dir.join("py_ev.json");
+    fs::write(
+        &ev_path,
+        serde_json::to_string(&json!({
+            "schema": "xiryu-check/v1",
+            "results": [{
+                "spec": "specs/p.dsl",
+                "status": "VERIFIED",
+                "mode": "induction",
+                "evidence": {
+                    "schema": "xiryu-evidence/v1",
+                    "spec_sha256": spec_sha,
+                    "scope_kind": "unbounded_proof",
+                    "bound_steps": 2,
+                    "kernel_certified": true,
+                    "code_refs": [
+                        { "path": "app.py", "symbol": "check", "line": 4, "role": "action" },
+                        { "path": "app.py", "symbol": null, "line": 999, "role": "file" }
+                    ]
+                }
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    q.evidence("ingest", Some("xiryu"), Some(&ev_path), 20)
+        .unwrap();
+
+    // `file:*` anchor leaves `target_symbol_sha256` as None; symbol anchor populates it.
+    let raw_db = CodeGraphDb::open(&db).unwrap();
+    let recs = raw_db.list_evidence_records_by_kind("xiryu").unwrap();
+    let sym_rec = recs
+        .iter()
+        .find(|r| r.subject_cell_id.contains("check"))
+        .unwrap();
+    let file_rec = recs
+        .iter()
+        .find(|r| r.subject_cell_id == "file:app.py")
+        .unwrap();
+    let sym_w: XiryuWitness = serde_json::from_str(&sym_rec.witness_json).unwrap();
+    let file_w: XiryuWitness = serde_json::from_str(&file_rec.witness_json).unwrap();
+    assert!(sym_w.target_symbol_sha256.is_some());
+    assert!(file_w.target_symbol_sha256.is_none());
+    assert!(file_w.target_code_sha256.is_some());
+    drop(raw_db);
+
+    // Comment-only + blank-line + sibling shift in Python -> NO false drift for `check`.
+    write_file(
+        &repo,
+        "app.py",
+        "def added_above():\n    return 42\n\ndef helper():\n    return 0\n\ndef check(x):\n    # comment line\n    if x > 0:  # inline\n        return 1\n\n    return 2\n",
+    );
+    sync_repository(&repo, &db, &registry).unwrap();
+    let q1 = CodeGraphQuery::open(&db).unwrap();
+    let d_clean = q1
+        .diff_impact_full(
+            Some(&repo),
+            &["check".to_owned()],
+            None,
+            None,
+            4,
+            None,
+            false,
+            &[],
+        )
+        .unwrap();
+    assert!(!d_clean
+        .obstructions
+        .iter()
+        .any(|o| is_obs_type(o, "asymmetric_contract_drift")
+            && o.id.as_str().contains(":code_only:")));
+
+    // Python indentation change (semantically changes control flow!) -> drift MUST fire!
+    write_file(
+        &repo,
+        "app.py",
+        "def added_above():\n    return 42\n\ndef helper():\n    return 0\n\ndef check(x):\n    if x > 0:\n        return 1\n        return 2\n",
+    );
+    sync_repository(&repo, &db, &registry).unwrap();
+    let q2 = CodeGraphQuery::open(&db).unwrap();
+    let d_indent = q2
+        .diff_impact_full(
+            Some(&repo),
+            &["check".to_owned()],
+            None,
+            None,
+            4,
+            None,
+            false,
+            &[],
+        )
+        .unwrap();
+    assert!(d_indent
+        .obstructions
+        .iter()
+        .any(|o| is_obs_type(o, "asymmetric_contract_drift")
+            && o.id.as_str().contains(":code_only:")));
+
+    // Backward compatibility: JSON without `target_symbol_sha256` deserializes with None.
+    let legacy: XiryuWitness = serde_json::from_value(json!({
+        "schema": "xiryu-evidence/v1",
+        "status": "VERIFIED",
+        "scope_kind": "unbounded_proof",
+        "kernel_certified": true,
+        "target_code_sha256": "deadbeef",
+        "review_status": "unreviewed"
+    }))
+    .unwrap();
+    assert_eq!(legacy.target_symbol_sha256, None);
+    let legacy_diff: XiryuDiffWitness = serde_json::from_value(json!({
+        "schema": "xiryu-diff/v1",
+        "status": "MATCH",
+        "target_code_sha256": "deadbeef",
+        "review_status": "unreviewed"
+    }))
+    .unwrap();
+    assert_eq!(legacy_diff.target_symbol_sha256, None);
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn live_xiryu_symhash_e2e_comment_sibling_logic_reingest_remove() {
+    if !Path::new(LIVE_XIRYU_BIN).exists() {
+        return;
+    }
+    let dir = temp_dir("live_symhash_e2e");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write_file(&repo, "src/lib.rs", "pub mod escrow;\n");
+    write_file(
+        &repo,
+        "src/escrow.rs",
+        "pub struct Escrow;\nimpl Escrow {\n    pub fn release(amount: u64) -> u64 {\n        amount\n    }\n}\n",
+    );
+    write_file(
+        &repo,
+        "specs/escrow.dsl",
+        "mode induction\nhorizon 4\nstates held, released\ninitial held\nroles owner\nflags done\n#: src: src/escrow.rs:3#Escrow::release\ntransition rel: held -> released by owner set done\n#: id: released_done\nforbid_state released when not done\n",
+    );
+    write_file(
+        &repo,
+        "xiryu-contract.toml",
+        "schema = \"xiryu-contract/v1\"\nname = \"symhash-e2e\"\n\n[[contract]]\nname = \"escrow\"\nspec = \"specs/escrow.dsl\"\ndomain = \"workflow\"\ncode_refs = [\"src/escrow.rs:3#Escrow::release\"]\n",
+    );
+    for args in [
+        vec!["init"],
+        vec!["config", "user.email", "test@example.com"],
+        vec!["config", "user.name", "Test"],
+        vec!["add", "."],
+        vec!["commit", "-m", "baseline"],
+    ] {
+        assert!(Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .status()
+            .expect("git cmd")
+            .success());
+    }
+    sync_repository(&repo, &db, &registry).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_codegraphen");
+    let run_contract_and_ingest = |out_name: &str| {
+        let ev_out = dir.join(out_name);
+        let xc = Command::new(LIVE_XIRYU_BIN)
+            .current_dir(&repo)
+            .args(["contract", "check"])
+            .arg(repo.join("xiryu-contract.toml"))
+            .args(["--evidence-out"])
+            .arg(&ev_out)
+            .output()
+            .expect("live xiryu contract check");
+        assert!(
+            xc.status.success(),
+            "xiryu failed: {}",
+            String::from_utf8_lossy(&xc.stderr)
+        );
+        let ing = Command::new(bin)
+            .args(["--repo"])
+            .arg(&repo)
+            .args(["--db"])
+            .arg(&db)
+            .args([
+                "evidence", "--action", "ingest", "--format", "xiryu", "--path",
+            ])
+            .arg(&ev_out)
+            .output()
+            .expect("ingest");
+        assert!(
+            ing.status.success(),
+            "ingest failed: {}",
+            String::from_utf8_lossy(&ing.stderr)
+        );
+    };
+
+    let has_code_only_git = || -> bool {
+        let di = Command::new(bin)
+            .args(["--repo"])
+            .arg(&repo)
+            .args(["--db"])
+            .arg(&db)
+            .args(["--json", "diff-impact", "--git-diff"])
+            .output()
+            .expect("diff-impact");
+        assert!(di.status.success());
+        let val: serde_json::Value = serde_json::from_slice(&di.stdout).unwrap();
+        val["obstructions"].as_array().is_some_and(|arr| {
+            arr.iter().any(|o| {
+                o["id"]
+                    .as_str()
+                    .is_some_and(|id| id.contains(":code_only:"))
+            })
+        })
+    };
+
+    run_contract_and_ingest("ev1.json");
+
+    // 1. Comment-only edit -> NO false code_only drift.
+    write_file(
+        &repo,
+        "src/escrow.rs",
+        "pub struct Escrow;\nimpl Escrow {\n    /// Released amount\n    pub fn release(amount: u64) -> u64 {\n        // safe pass-through\n        amount\n    }\n}\n",
+    );
+    sync_repository(&repo, &db, &registry).unwrap();
+    assert!(!has_code_only_git(), "comment-only edit must not drift");
+
+    // 2. Sibling edit + line shift -> NO false code_only drift.
+    write_file(
+        &repo,
+        "src/escrow.rs",
+        "pub struct Escrow;\nimpl Escrow {\n    pub fn audit_log() -> usize { 1 }\n\n    pub fn release(amount: u64) -> u64 {\n        amount\n    }\n}\n",
+    );
+    sync_repository(&repo, &db, &registry).unwrap();
+    assert!(
+        !has_code_only_git(),
+        "sibling edit + line shift must not drift"
+    );
+
+    // 3. Real logic edit -> code_only drift fires!
+    write_file(
+        &repo,
+        "src/escrow.rs",
+        "pub struct Escrow;\nimpl Escrow {\n    pub fn audit_log() -> usize { 1 }\n\n    pub fn release(amount: u64) -> u64 {\n        amount.saturating_sub(1)\n    }\n}\n",
+    );
+    sync_repository(&repo, &db, &registry).unwrap();
+    assert!(has_code_only_git(), "logic edit must drift");
+
+    // 4. Re-ingest clears drift.
+    run_contract_and_ingest("ev2.json");
+    assert!(!has_code_only_git(), "re-ingest must clear drift");
+
+    // 5. Remove Escrow::release (even if an unrelated free fn `release` exists) -> code_only drift fires!
+    write_file(
+        &repo,
+        "src/escrow.rs",
+        "pub struct Escrow;\nimpl Escrow {\n    pub fn audit_log() -> usize { 1 }\n}\npub fn release(amount: u64) -> u64 { amount }\n",
+    );
+    sync_repository(&repo, &db, &registry).unwrap();
+    assert!(has_code_only_git(), "removing anchored method must drift");
+
+    let _ = fs::remove_dir_all(dir);
+}

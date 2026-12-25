@@ -23,6 +23,7 @@ pub mod worktree;
 pub mod xiryu;
 pub(crate) mod xiryu_contract;
 pub mod xiryu_diff;
+pub(crate) mod xiryu_symhash;
 
 pub use analyzer::{AnalyzerRegistry, LanguageAnalyzer};
 pub use config::{InvariantRuleConfig, RepoConfig};
