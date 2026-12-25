@@ -7,6 +7,11 @@ use crate::storage::{CodeGraphDb, IndexedFileRecord};
 use crate::sync::CODE_SPACE_ID;
 use crate::xiryu::{check_stale, resolve_spec_rel_path, XiryuWitness};
 use crate::xiryu_contract::{target_code_freshness, CodeFreshness, TargetHashCache};
+use higher_graphen_core::{Confidence, Id};
+use higher_graphen_evidence::ledger::{
+    evaluate_assurance, AssuranceEvalConfig, AssuranceSubject, AssuranceTier as HgAssuranceTier,
+    EvidenceVerdict, LedgerEvidenceRecord, VerificationScope, Watermark,
+};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -40,6 +45,16 @@ impl AssuranceTier {
             Self::Executed => "executed",
             Self::BoundedCheck => "bounded_check",
             Self::UnboundedProof => "unbounded_proof",
+        }
+    }
+
+    fn from_hg(tier: HgAssuranceTier) -> Self {
+        match tier {
+            HgAssuranceTier::Unverified => Self::Unverified,
+            HgAssuranceTier::StaticTested => Self::UnitTested,
+            HgAssuranceTier::Executed => Self::Executed,
+            HgAssuranceTier::BoundedCheck => Self::BoundedCheck,
+            HgAssuranceTier::UnboundedProof => Self::UnboundedProof,
         }
     }
 }
@@ -88,17 +103,6 @@ impl AssuranceCounts {
         }
         line
     }
-
-    fn record_tier(&mut self, tier: AssuranceTier) {
-        self.total_symbols += 1;
-        match tier {
-            AssuranceTier::UnboundedProof => self.unbounded_proof += 1,
-            AssuranceTier::BoundedCheck => self.bounded_check += 1,
-            AssuranceTier::Executed => self.executed += 1,
-            AssuranceTier::UnitTested => self.unit_tested += 1,
-            AssuranceTier::Unverified => self.unverified += 1,
-        }
-    }
 }
 
 /// Per-symbol assurance entry returned by the heatmap computation.
@@ -136,22 +140,6 @@ pub struct AssuranceSummary {
     pub verified: Vec<SymbolAssurance>,
 }
 
-#[derive(Default)]
-struct CellSignals {
-    best_proof: Option<AssuranceTier>,
-    dynamic: bool,
-    stale_proof: bool,
-    violated_proof: bool,
-    kinds: BTreeSet<String>,
-    specs: BTreeSet<String>,
-}
-
-#[derive(Default)]
-struct ViolationSets {
-    files: BTreeSet<String>,
-    specs: BTreeSet<String>,
-}
-
 fn is_zero(n: &usize) -> bool {
     *n == 0
 }
@@ -184,69 +172,86 @@ pub fn compute_assurance_heatmap(
     } else {
         (BTreeMap::new(), None)
     };
-    let latest_cov = crate::dynamic_evidence::select_latest_coverage_records(&records);
-
-    let mut signals: BTreeMap<String, CellSignals> = BTreeMap::new();
-    let mut violations = ViolationSets::default();
+    let space_id = Id::new(CODE_SPACE_ID)?;
     let mut hash_cache = TargetHashCache::default();
+    let mut subject_specs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut ledger_records = Vec::with_capacity(records.len());
     for rec in &records {
-        apply_evidence_record(
+        append_ledger_records(
             db,
+            &space_id,
             &indexed_files,
             repo_root.as_deref(),
             rec,
-            &latest_cov,
             &mut hash_cache,
-            &mut signals,
-            &mut violations,
+            &mut subject_specs,
+            &mut ledger_records,
         );
     }
 
-    let mut counts = AssuranceCounts::default();
-    let mut entries = Vec::with_capacity(callables.len());
-    for (cell_pk, cell_id, label, rel_path) in callables {
-        let sig = signals.get(&cell_id);
-        let mut tier = if tested_pks.contains(&cell_pk) {
-            AssuranceTier::UnitTested
-        } else {
-            AssuranceTier::Unverified
-        };
-        let mut stale_proof = false;
-        let propagated_violation = violations.files.contains(&rel_path)
-            || sig.is_some_and(|s| s.specs.iter().any(|sp| violations.specs.contains(sp)));
-        let violated_proof = sig.is_some_and(|s| s.violated_proof) || propagated_violation;
-        let mut kinds = Vec::new();
-        if let Some(s) = sig {
-            if s.dynamic && tier < AssuranceTier::Executed {
-                tier = AssuranceTier::Executed;
+    let subjects: Vec<AssuranceSubject> = callables
+        .iter()
+        .filter_map(|(cell_pk, cell_id, label, rel_path)| {
+            let mut scope_ids = Vec::new();
+            if !rel_path.is_empty() {
+                if let Ok(fid) = Id::new(format!("file:{rel_path}")) {
+                    scope_ids.push(fid);
+                }
             }
-            if !violated_proof {
-                if let Some(pt) = s.best_proof {
-                    if pt > tier {
-                        tier = pt;
+            if let Some(specs) = subject_specs.get(cell_id) {
+                for sr in specs {
+                    if let Ok(sid) = Id::new(format!("spec:{sr}")) {
+                        scope_ids.push(sid);
                     }
                 }
             }
-            stale_proof = s.stale_proof && tier < AssuranceTier::BoundedCheck;
-            kinds = s.kinds.iter().cloned().collect();
-        }
-        if stale_proof {
-            counts.stale_proofs += 1;
-        }
-        if violated_proof {
-            counts.violated_proofs += 1;
-        }
-        counts.record_tier(tier);
-        entries.push(SymbolAssurance {
-            cell_id,
-            label,
-            rel_path,
-            tier,
-            evidence_kinds: kinds,
-            stale_proof,
-            violated_proof,
-        });
-    }
+            Some(AssuranceSubject {
+                cell_id: Id::new(cell_id).ok()?,
+                label: label.clone(),
+                static_tested: tested_pks.contains(cell_pk),
+                scope_ids,
+            })
+        })
+        .collect();
+    let rel_paths: BTreeMap<String, String> = callables
+        .into_iter()
+        .map(|(_, cid, _, rp)| (cid, rp))
+        .collect();
+    let current_digests = BTreeMap::from([("fresh".to_owned(), "ok".to_owned())]);
+    let report = evaluate_assurance(
+        &subjects,
+        &ledger_records,
+        &current_digests,
+        &AssuranceEvalConfig::default(),
+    );
+
+    let counts = AssuranceCounts {
+        total_symbols: report.counts.total_subjects,
+        unbounded_proof: report.counts.unbounded_proof,
+        bounded_check: report.counts.bounded_check,
+        executed: report.counts.executed,
+        unit_tested: report.counts.static_tested,
+        unverified: report.counts.unverified,
+        stale_proofs: report.counts.stale_proofs,
+        violated_proofs: report.counts.violated_proofs,
+    };
+    let entries = report
+        .entries
+        .into_iter()
+        .map(|e| {
+            let cid = e.cell_id.as_str().to_owned();
+            let rel_path = rel_paths.get(&cid).cloned().unwrap_or_default();
+            SymbolAssurance {
+                cell_id: cid,
+                label: e.label,
+                rel_path,
+                tier: AssuranceTier::from_hg(e.tier),
+                evidence_kinds: e.evidence_kinds,
+                stale_proof: e.stale_proof,
+                violated_proof: e.violated_proof,
+            }
+        })
+        .collect();
     Ok((counts, entries))
 }
 
@@ -402,105 +407,161 @@ fn load_all_evidence_records(conn: &rusqlite::Connection) -> Result<Vec<Evidence
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_evidence_record(
-    db: &CodeGraphDb,
-    indexed_files: &BTreeMap<String, IndexedFileRecord>,
-    repo_root: Option<&str>,
+fn push_ledger(
+    out: &mut Vec<LedgerEvidenceRecord>,
+    space_id: &Id,
     rec: &EvidenceRecord,
-    latest_cov: &BTreeMap<String, (&EvidenceRecord, u64)>,
-    hash_cache: &mut TargetHashCache,
-    signals: &mut BTreeMap<String, CellSignals>,
-    violations: &mut ViolationSets,
+    evidence_id: &str,
+    subject_id: &str,
+    verdict: EvidenceVerdict,
+    scope: VerificationScope,
+    conf: Confidence,
+    fresh: bool,
+    obs_count: Option<u64>,
+    prop_scopes: Vec<Id>,
 ) {
-    if rec.kind == "xiryu" {
-        apply_xiryu_record(
-            db,
-            indexed_files,
-            repo_root,
-            rec,
-            hash_cache,
-            signals,
-            violations,
-        );
-    } else if rec.kind == "trace" {
-        for cid in crate::dynamic_evidence::fresh_trace_cells(
-            db,
-            indexed_files,
-            repo_root,
-            rec,
-            hash_cache,
-        ) {
-            let entry = signals.entry(cid).or_default();
-            entry.dynamic = true;
-            entry.kinds.insert(rec.kind.clone());
+    let source_uri = if rec.source_uri.trim().is_empty() {
+        "codegraphen://evidence"
+    } else {
+        rec.source_uri.as_str()
+    };
+    let (Ok(subj), Ok(wm)) = (
+        Id::new(subject_id),
+        Watermark::new("fresh", if fresh { "ok" } else { "stale" }),
+    ) else {
+        return;
+    };
+    if let Ok(mut lr) = LedgerEvidenceRecord::unreviewed(
+        evidence_id,
+        space_id.clone(),
+        &rec.kind,
+        subj,
+        verdict,
+        scope,
+        conf,
+        source_uri,
+        rec.recorded_at,
+    ) {
+        lr = lr
+            .with_watermarks(vec![wm])
+            .with_propagation_scopes(prop_scopes);
+        if let Some(n) = obs_count {
+            lr = lr.with_observation_count(n);
         }
-    } else if matches!(rec.kind.as_str(), "coverage" | "lcov")
-        && is_positive_dynamic_evidence(rec)
-        && crate::dynamic_evidence::is_fresh_winning_coverage(
-            db,
-            indexed_files,
-            repo_root,
-            rec,
-            latest_cov,
-            hash_cache,
-        )
-    {
-        let entry = signals.entry(rec.subject_cell_id.clone()).or_default();
-        entry.dynamic = true;
-        entry.kinds.insert(rec.kind.clone());
+        out.push(lr);
     }
 }
 
-fn apply_xiryu_record(
+#[allow(clippy::too_many_arguments)]
+fn append_ledger_records(
     db: &CodeGraphDb,
+    space_id: &Id,
     indexed_files: &BTreeMap<String, IndexedFileRecord>,
     repo_root: Option<&str>,
     rec: &EvidenceRecord,
     hash_cache: &mut TargetHashCache,
-    signals: &mut BTreeMap<String, CellSignals>,
-    violations: &mut ViolationSets,
+    subject_specs: &mut BTreeMap<String, BTreeSet<String>>,
+    out: &mut Vec<LedgerEvidenceRecord>,
 ) {
-    let Ok(witness) = serde_json::from_str::<XiryuWitness>(&rec.witness_json) else {
+    let Ok(conf) = Confidence::new(rec.confidence.clamp(0.0, 1.0)) else {
         return;
     };
-    if witness.schema == "xiryu-diff/v1" {
-        return;
-    }
-    let stale = is_xiryu_record_stale(db, indexed_files, repo_root, rec, &witness, hash_cache);
-    let spec_rel = resolve_spec_rel_path(indexed_files, repo_root, rec, &witness);
-    let entry = signals.entry(rec.subject_cell_id.clone()).or_default();
-    entry.kinds.insert(rec.kind.clone());
-    if let Some(ref sr) = spec_rel {
-        entry.specs.insert(sr.clone());
-    }
-    if witness.status == "VIOLATION" {
-        if stale {
-            entry.stale_proof = true;
-        } else {
-            entry.violated_proof = true;
-            if let Some(rel) = rec.subject_cell_id.strip_prefix("file:") {
-                violations.files.insert(rel.to_owned());
-            }
-            if let Some(sr) = spec_rel {
-                violations.specs.insert(sr);
+    if rec.kind == "xiryu" {
+        let Ok(w) = serde_json::from_str::<XiryuWitness>(&rec.witness_json) else {
+            return;
+        };
+        if w.schema == "xiryu-diff/v1" {
+            return;
+        }
+        let fresh = !is_xiryu_record_stale(db, indexed_files, repo_root, rec, &w, hash_cache);
+        let mut prop_scopes = Vec::new();
+        if let Some(sr) = resolve_spec_rel_path(indexed_files, repo_root, rec, &w) {
+            subject_specs
+                .entry(rec.subject_cell_id.clone())
+                .or_default()
+                .insert(sr.clone());
+            if let Ok(sid) = Id::new(format!("spec:{sr}")) {
+                prop_scopes.push(sid);
             }
         }
-        return;
-    }
-    if witness.status != "VERIFIED" {
-        return;
-    }
-    let tier = match witness.scope_kind.as_str() {
-        "unbounded_proof" => AssuranceTier::UnboundedProof,
-        "bounded_check" => AssuranceTier::BoundedCheck,
-        _ => return,
-    };
-    if stale {
-        entry.stale_proof = true;
-        return;
-    }
-    if entry.best_proof.is_none_or(|prev| tier > prev) {
-        entry.best_proof = Some(tier);
+        let (verdict, scope) = match (w.status.as_str(), w.scope_kind.as_str()) {
+            ("VIOLATION", _) => (EvidenceVerdict::Violated, VerificationScope::Unspecified),
+            ("VERIFIED", "unbounded_proof") => {
+                (EvidenceVerdict::Verified, VerificationScope::UnboundedProof)
+            }
+            ("VERIFIED", "bounded_check") => {
+                (EvidenceVerdict::Verified, VerificationScope::BoundedCheck)
+            }
+            _ => return,
+        };
+        push_ledger(
+            out,
+            space_id,
+            rec,
+            &rec.evidence_id,
+            &rec.subject_cell_id,
+            verdict,
+            scope,
+            conf,
+            fresh,
+            None,
+            prop_scopes,
+        );
+    } else if rec.kind == "trace" {
+        for (i, cid) in crate::dynamic_evidence::fresh_trace_cells(
+            db,
+            indexed_files,
+            repo_root,
+            rec,
+            hash_cache,
+        )
+        .into_iter()
+        .enumerate()
+        {
+            push_ledger(
+                out,
+                space_id,
+                rec,
+                &format!("{}#{i}", rec.evidence_id),
+                &cid,
+                EvidenceVerdict::Observed,
+                VerificationScope::ExecutionTrace,
+                conf,
+                true,
+                Some(1),
+                Vec::new(),
+            );
+        }
+    } else if matches!(rec.kind.as_str(), "coverage" | "lcov") {
+        let parsed = serde_json::from_str::<Value>(&rec.witness_json).ok();
+        let hits = parsed
+            .as_ref()
+            .and_then(|v| v.get("hits").and_then(Value::as_u64))
+            .unwrap_or(u64::from(rec.confidence > 0.0));
+        let exp = parsed
+            .as_ref()
+            .and_then(|v| v.get("target_code_sha256").and_then(Value::as_str));
+        let fresh = crate::dynamic_evidence::cell_sha_matches(
+            db,
+            indexed_files,
+            repo_root,
+            &rec.subject_cell_id,
+            exp,
+            hash_cache,
+        );
+        push_ledger(
+            out,
+            space_id,
+            rec,
+            &rec.evidence_id,
+            &rec.subject_cell_id,
+            EvidenceVerdict::Observed,
+            VerificationScope::CoverageSnapshot,
+            conf,
+            fresh,
+            Some(hits),
+            Vec::new(),
+        );
     }
 }
 
@@ -541,21 +602,6 @@ fn is_xiryu_record_stale(
         ) != CodeFreshness::Fresh;
     }
     false
-}
-
-fn is_positive_dynamic_evidence(rec: &EvidenceRecord) -> bool {
-    match rec.kind.as_str() {
-        "lcov" | "coverage" => {
-            let Ok(val) = serde_json::from_str::<Value>(&rec.witness_json) else {
-                return true;
-            };
-            val.get("hits")
-                .and_then(Value::as_u64)
-                .is_none_or(|hits| hits > 0)
-        }
-        "trace" => true,
-        _ => false,
-    }
 }
 
 /// Builds `ReviewStatus::Unreviewed` completion candidates for custom `xiryu` obstructions.
@@ -630,33 +676,5 @@ mod tests {
         assert!(AssuranceTier::BoundedCheck > AssuranceTier::Executed);
         assert!(AssuranceTier::Executed > AssuranceTier::UnitTested);
         assert!(AssuranceTier::UnitTested > AssuranceTier::Unverified);
-    }
-
-    #[test]
-    fn dynamic_evidence_rejects_zero_hits_and_static_kinds() {
-        let mk = |kind: &str, witness_json: &str| EvidenceRecord {
-            evidence_id: "ev:test".to_owned(),
-            kind: kind.to_owned(),
-            subject_cell_id: "fn:a".to_owned(),
-            target_cell_id: None,
-            confidence: 0.9,
-            source_uri: "test".to_owned(),
-            witness_json: witness_json.to_owned(),
-            recorded_at: 0,
-        };
-        assert!(is_positive_dynamic_evidence(&mk("lcov", r#"{"hits":3}"#)));
-        assert!(!is_positive_dynamic_evidence(&mk("lcov", r#"{"hits":0}"#)));
-        assert!(is_positive_dynamic_evidence(&mk(
-            "coverage",
-            r#"{"hits":1}"#
-        )));
-        assert!(!is_positive_dynamic_evidence(&mk(
-            "coverage",
-            r#"{"hits":0}"#
-        )));
-        assert!(is_positive_dynamic_evidence(&mk("trace", r#"{}"#)));
-        assert!(!is_positive_dynamic_evidence(&mk("scip", r#"{}"#)));
-        assert!(!is_positive_dynamic_evidence(&mk("lsp", r#"{}"#)));
-        assert!(!is_positive_dynamic_evidence(&mk("witness", r#"{}"#)));
     }
 }

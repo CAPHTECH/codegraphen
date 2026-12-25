@@ -1016,3 +1016,104 @@ fn n3_dynamic_coverage_and_trace_fail_closed() {
     }
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn hg_v015_schema_v4_evidence_ledger_and_mat_view_integration() {
+    use higher_graphen_core::{Confidence, Id};
+    use higher_graphen_evidence::ledger::{
+        EvidenceQuery, EvidenceVerdict, LedgerEvidenceRecord, VerificationScope,
+    };
+    use higher_graphen_store_sqlite::{MaterializedReachSpec, SQLITE_SCHEMA_VERSION};
+    use higher_graphen_structure::space::{
+        Cell, Incidence, IncidenceOrientation, SpacePatch, SpaceWriter,
+    };
+
+    assert_eq!(SQLITE_SCHEMA_VERSION, "4");
+    let dir = make_temp_dir("hg_v015_schema_v4");
+    let db_path = dir.join("index.db");
+    write_file(
+        &dir,
+        "src/lib.rs",
+        "pub fn alpha() {}\npub fn beta() { alpha(); }\n",
+    );
+    sync_repository(&dir, &db_path, &AnalyzerRegistry::with_defaults()).expect("sync");
+
+    let mut db = CodeGraphDb::open(&db_path).expect("open");
+    assert_eq!(
+        db.space_store()
+            .get_meta("hg_sqlite_schema_version")
+            .expect("meta")
+            .as_deref(),
+        Some("4")
+    );
+    let sp = Id::new(codegraphen::sync::CODE_SPACE_ID).expect("space id");
+    let ev = LedgerEvidenceRecord::unreviewed(
+        "ev:hg:v15",
+        sp.clone(),
+        "xiryu",
+        Id::new("fn:alpha").expect("id"),
+        EvidenceVerdict::Observed,
+        VerificationScope::StaticReach,
+        Confidence::new(0.9).expect("conf"),
+        "specs/demo.xry",
+        1,
+    )
+    .expect("ev");
+    db.space_store_mut().upsert_evidence(&ev).expect("upsert");
+    assert_eq!(
+        db.space_store()
+            .list_evidence(&sp, &EvidenceQuery::default())
+            .expect("list")
+            .len(),
+        1
+    );
+
+    let spec = MaterializedReachSpec::new("hg_v15_reach", sp.clone(), 2)
+        .with_relation_types(vec!["calls".to_owned()]);
+    db.space_store_mut()
+        .register_materialized_reach_view(&spec)
+        .expect("register view");
+    let patch = SpacePatch::new(sp.clone())
+        .upsert_cell(Cell {
+            id: Id::new("cg:v15:a").expect("id"),
+            space_id: sp.clone(),
+            dimension: 0,
+            cell_type: "code.function".to_owned(),
+            label: Some("a".to_owned()),
+            provenance: None,
+            boundary: vec![],
+            coboundary: vec![],
+            context_ids: vec![],
+        })
+        .upsert_cell(Cell {
+            id: Id::new("cg:v15:b").expect("id"),
+            space_id: sp.clone(),
+            dimension: 0,
+            cell_type: "code.function".to_owned(),
+            label: Some("b".to_owned()),
+            provenance: None,
+            boundary: vec![],
+            coboundary: vec![],
+            context_ids: vec![],
+        })
+        .upsert_incidence(Incidence {
+            id: Id::new("cg:v15:e").expect("id"),
+            space_id: sp.clone(),
+            from_cell_id: Id::new("cg:v15:a").expect("id"),
+            to_cell_id: Id::new("cg:v15:b").expect("id"),
+            relation_type: "calls".to_owned(),
+            orientation: IncidenceOrientation::Directed,
+            weight: None,
+            provenance: None,
+        });
+    db.space_store_mut()
+        .apply_space_patch(patch)
+        .expect("apply patch");
+    assert_eq!(
+        db.space_store()
+            .query_materialized_reach_from(&sp, "hg_v15_reach", &Id::new("cg:v15:a").expect("id"))
+            .expect("query"),
+        vec![(Id::new("cg:v15:b").expect("id"), 1)]
+    );
+    let _ = fs::remove_dir_all(dir);
+}

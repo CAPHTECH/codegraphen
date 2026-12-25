@@ -866,7 +866,10 @@ fn upgrades_extractor_v3_database_to_v4_with_sqlite_v2_compression() {
                 |r| r.get(0),
             )
             .expect("schema version");
-        assert_eq!(schema_ver, "3");
+        assert_eq!(
+            schema_ver,
+            higher_graphen_store_sqlite::SQLITE_SCHEMA_VERSION
+        );
 
         let non_null_prov: i64 = conn
             .query_row(

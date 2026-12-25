@@ -588,35 +588,3 @@ pub(crate) fn fresh_trace_cells(
         Vec::new()
     }
 }
-
-/// Evaluates whether a winning `coverage`/`lcov` record is fresh (fail-closed).
-pub(crate) fn is_fresh_winning_coverage(
-    db: &CodeGraphDb,
-    indexed_files: &BTreeMap<String, crate::storage::IndexedFileRecord>,
-    repo_root: Option<&str>,
-    rec: &EvidenceRecord,
-    latest_cov: &BTreeMap<String, (&EvidenceRecord, u64)>,
-    hash_cache: &mut crate::xiryu_contract::TargetHashCache,
-) -> bool {
-    let is_winner = latest_cov
-        .get(&rec.subject_cell_id)
-        .is_some_and(|(w, hits)| w.evidence_id == rec.evidence_id && *hits > 0);
-    if !is_winner {
-        return false;
-    }
-    let exp = serde_json::from_str::<Value>(&rec.witness_json)
-        .ok()
-        .and_then(|v| {
-            v.get("target_code_sha256")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        });
-    cell_sha_matches(
-        db,
-        indexed_files,
-        repo_root,
-        &rec.subject_cell_id,
-        exp.as_deref(),
-        hash_cache,
-    )
-}
