@@ -484,6 +484,9 @@ pub struct ImpactReport {
     pub candidate_callers: Vec<CandidateCaller>,
     /// Linked specification and documentation items (`context:spec`).
     pub spec_references: Vec<SpecLink>,
+    /// System boundary contracts (`boundary:db:*`, `boundary:api:*`, `boundary:config:*`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boundary_contracts: Vec<String>,
     /// Structured HigherGraphen obstructions explaining every remaining gap.
     pub obstructions: Vec<Obstruction>,
     /// Reviewable HigherGraphen completion candidates derived from obstructions.
@@ -903,6 +906,9 @@ pub struct DiffImpactReport {
     /// Compact inline contract delta lines (signatures, structs, DDL) extracted from git diff.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contract_deltas: Vec<String>,
+    /// System boundary contracts touched by changed targets (`boundary:db:*`, `api:*`, `config:*`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boundary_contracts: Vec<String>,
     /// Per-file structural symbol delta summaries (`+added ~sig ~body -removed`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_summaries: Vec<String>,
@@ -1070,47 +1076,4 @@ pub struct TopologyReport {
     pub truncated: bool,
 }
 
-/// One persisted evidence record ingested from LCOV, SCIP/LSP JSON, or witness JSON.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct EvidenceRecord {
-    /// Stable evidence identifier.
-    pub evidence_id: String,
-    /// Kind (`"lcov"`, `"scip"`, `"lsp_call"`, `"witness"`).
-    pub kind: String,
-    /// Primary subject cell ID.
-    pub subject_cell_id: String,
-    /// Optional target cell ID for edge evidence.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target_cell_id: Option<String>,
-    /// Evidence confidence (`0.0..=1.0`).
-    pub confidence: f64,
-    /// Origin URI / file path.
-    pub source_uri: String,
-    /// Compact witness payload JSON.
-    pub witness_json: String,
-    /// Unix epoch seconds when recorded.
-    pub recorded_at: i64,
-}
-
-/// Summary returned by `codegraphen evidence`.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct EvidenceSummaryReport {
-    /// Action (`"ingest"` or `"summary"`).
-    pub action: String,
-    /// Count of records ingested or currently stored.
-    pub record_count: usize,
-    /// Count of distinct covered symbols.
-    pub distinct_symbols: usize,
-    /// Breakdown by evidence kind.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub by_kind: BTreeMap<String, usize>,
-    /// Top causal/evidence hotspot lines.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub hotspots: Vec<String>,
-    /// Count of verified SCIP edges promoted into primary `hg_incidences`.
-    #[serde(default)]
-    pub promoted_edges: usize,
-    /// Count of ambiguous `possible_calls` edges cleared by SCIP promotion.
-    #[serde(default)]
-    pub cleared_possible_edges: usize,
-}
+pub use crate::model_evidence::{EvidenceRecord, EvidenceSummaryReport};
