@@ -13,10 +13,15 @@ use crate::model::{
     SoundnessCertificate,
 };
 use crate::storage::CodeGraphDb;
-use higher_graphen_core::{Confidence, Id, ParticipantRef};
+use higher_graphen_core::{
+    Confidence, Id, ParticipantRef, Provenance, ReviewStatus, SourceKind, SourceRef,
+};
 use higher_graphen_reasoning::abstract_interpretation::{
     run_fixpoint, AbstractDomain, AbstractEdge, AbstractGraph, AbstractGraphNode, FixpointOptions,
     NodeSeed, SoundnessStatus,
+};
+use higher_graphen_reasoning::completion::{
+    detect_obstruction_completion_candidates, ObstructionCompletionInput,
 };
 use higher_graphen_reasoning::correspondence::{
     derive_correspondence_candidates, CorrespondenceDetectionInput, CorrespondenceScope,
@@ -1734,6 +1739,7 @@ pub fn compute_diff_impact_full(
     };
 
     if target_ids.is_empty() {
+        let (obstructions, completion_candidates) = collect_diff_xiryu_findings(db, space_id, &[])?;
         return Ok(DiffImpactReport {
             targets: Vec::new(),
             source,
@@ -1770,6 +1776,8 @@ pub fn compute_diff_impact_full(
             commit_summary: repo_root
                 .zip(normalized_range.as_deref())
                 .and_then(|(r, rng)| extract_commit_summary(r, rng)),
+            obstructions,
+            completion_candidates,
         });
     }
 
@@ -1961,6 +1969,9 @@ pub fn compute_diff_impact_full(
         &impacted_crates,
     );
 
+    let (obstructions, completion_candidates) =
+        collect_diff_xiryu_findings(db, space_id, &target_ids)?;
+
     Ok(DiffImpactReport {
         targets,
         source,
@@ -1987,7 +1998,41 @@ pub fn compute_diff_impact_full(
         commit_summary: repo_root
             .zip(normalized_range.as_deref())
             .and_then(|(r, rng)| extract_commit_summary(r, rng)),
+        obstructions,
+        completion_candidates,
     })
+}
+
+fn collect_diff_xiryu_findings(
+    db: &CodeGraphDb,
+    space_id: &Id,
+    target_ids: &[String],
+) -> Result<(
+    Vec<higher_graphen_reasoning::obstruction::Obstruction>,
+    Vec<higher_graphen_reasoning::completion::CompletionCandidate>,
+)> {
+    let xiryu_prov = Provenance::new(
+        SourceRef::new(SourceKind::Code).with_uri("codegraphen://diff-impact")?,
+        Confidence::new(1.0)?,
+    )
+    .with_review_status(ReviewStatus::Unreviewed);
+    let obstructions =
+        crate::xiryu::collect_xiryu_diff_obstructions(db, space_id, target_ids, &xiryu_prov)?;
+    let mut candidates = if obstructions.is_empty() {
+        Vec::new()
+    } else {
+        detect_obstruction_completion_candidates(
+            ObstructionCompletionInput::new(space_id.clone(), obstructions.clone())
+                .with_context_ids(vec![Id::new("context:code")?, Id::new("context:spec")?]),
+        )?
+        .candidates()
+        .to_vec()
+    };
+    candidates.extend(crate::xiryu::build_xiryu_completion_candidates(
+        space_id,
+        &obstructions,
+    )?);
+    Ok((obstructions, candidates))
 }
 
 fn extract_commit_summary(repo_root: &Path, range: &str) -> Option<String> {

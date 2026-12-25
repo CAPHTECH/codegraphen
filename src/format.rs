@@ -687,6 +687,21 @@ pub fn format_diff_impact(report: &DiffImpactReport) -> String {
             let _ = write!(out, "\n  [{}] {}", c.polarity, c.summary);
         }
     }
+    if !report.obstructions.is_empty() {
+        let _ = write!(
+            out,
+            "\nobstructions ({}, {} unreviewed candidates):",
+            report.obstructions.len(),
+            report.completion_candidates.len()
+        );
+        for obs in report.obstructions.iter().take(12) {
+            let _ = write!(
+                out,
+                "\n  [{:?}] {}: {}",
+                obs.severity, obs.id, obs.explanation.summary
+            );
+        }
+    }
     if let Some(ref note) = report.pareto_note {
         let _ = write!(out, "\ntest optimization: {note}");
     }
@@ -830,6 +845,21 @@ pub fn format_diff_impact_compact(report: &DiffImpactReport) -> String {
         for fc in report.federated_callers.iter().take(6) {
             let loc = fmt_loc(fc.rel_path.as_deref(), fc.start_line);
             let _ = write!(out, "\n  [{}] {} ({loc})", fc.repo_name, fc.label);
+        }
+    }
+    if !report.obstructions.is_empty() {
+        let _ = write!(
+            out,
+            "\nobstructions ({}, {} unreviewed candidates):",
+            report.obstructions.len(),
+            report.completion_candidates.len()
+        );
+        for obs in report.obstructions.iter().take(8) {
+            let _ = write!(
+                out,
+                "\n  [{:?}] {}: {}",
+                obs.severity, obs.id, obs.explanation.summary
+            );
         }
     }
     out

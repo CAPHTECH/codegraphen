@@ -2749,6 +2749,49 @@ impl CodeGraphDb {
         Ok(n.max(0) as usize)
     }
 
+    /// Lists all stored evidence records of a given `kind` ordered by `evidence_id`.
+    pub fn list_evidence_records_by_kind(
+        &self,
+        kind: &str,
+    ) -> Result<Vec<crate::model::EvidenceRecord>> {
+        let mut stmt = self.store.connection().prepare(
+            "SELECT evidence_id, kind, subject_cell_id, target_cell_id, confidence, source_uri, witness_json, recorded_at
+             FROM evidence_records
+             WHERE kind = ?1
+             ORDER BY evidence_id",
+        )?;
+        let rows = stmt.query_map(params![kind], |r| {
+            Ok(crate::model::EvidenceRecord {
+                evidence_id: r.get(0)?,
+                kind: r.get(1)?,
+                subject_cell_id: r.get(2)?,
+                target_cell_id: r.get(3)?,
+                confidence: r.get(4)?,
+                source_uri: r.get(5)?,
+                witness_json: r.get(6)?,
+                recorded_at: r.get(7)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// Loads all cell IDs assigned to `context:spec`.
+    pub fn load_spec_cell_ids(&self) -> Result<BTreeSet<String>> {
+        let mut stmt = self.store.connection().prepare(
+            "SELECT DISTINCT c.cell_id
+             FROM hg_cells c
+             JOIN hg_cell_contexts cc ON cc.cell_pk = c.cell_pk
+             WHERE cc.context_id = 'context:spec'",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = BTreeSet::new();
+        for row in rows {
+            out.insert(row?);
+        }
+        Ok(out)
+    }
+
     /// Loads materialized DBSP reverse test reachability for `target_ids` (depth <= 6).
     /// Returns `None` when the cache is empty or `max_depth > 6`.
     #[allow(clippy::type_complexity)]
