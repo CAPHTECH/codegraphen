@@ -56,6 +56,15 @@ pub(crate) fn extract_create_tables(raw_sql: &str) -> Vec<(String, &'static str)
     out
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StmtKind {
+    Select,
+    Insert,
+    Update,
+    Delete,
+    Ddl,
+}
+
 /// Extracts validated `(table_name, relation_type)` pairs from a SQL string literal.
 pub(crate) fn extract_sql_tables(
     lit: &str,
@@ -66,43 +75,116 @@ pub(crate) fn extract_sql_tables(
     if tokens.len() < 3 {
         return Vec::new();
     }
-    let has_select = tokens.iter().any(|t| is_kw(t, "SELECT"));
-    let has_insert = tokens
-        .iter()
-        .any(|t| is_kw(t, "INSERT") || is_kw(t, "REPLACE"));
-    let has_update = tokens.iter().any(|t| is_kw(t, "UPDATE"));
-    let has_delete = tokens.iter().any(|t| is_kw(t, "DELETE"));
-    let has_ddl = tokens
-        .iter()
-        .any(|t| is_kw(t, "CREATE") || is_kw(t, "ALTER") || is_kw(t, "DROP"));
-    if !has_select && !has_insert && !has_update && !has_delete && !has_ddl {
-        return Vec::new();
-    }
-    let ctes = collect_cte_names(&tokens);
-    let read_signal = has_sql_read_signal(&tokens);
+    let (ctes, cte_end_indices) = parse_ctes(&tokens);
     let mut out = extract_create_tables(&sql);
-    let flags = SqlFlags {
-        has_select,
-        has_insert,
-        has_update,
-        has_delete,
-        read_signal,
-    };
-    for i in 0..tokens.len() {
-        if let Some(hit) = match_sql_clause(&tokens, i, flags, known_tables, &ctes) {
+    let mut stmt: Option<StmtKind> = None;
+    let mut stmt_stack: Vec<Option<StmtKind>> = Vec::new();
+    let mut stmt_has_read_signal = false;
+    let mut stmt_end = next_stmt_end(&tokens, 0);
+    let mut read_signal = has_sql_read_signal(&tokens[0..stmt_end]);
+
+    for (i, &tok) in tokens.iter().enumerate() {
+        if tok == ";" {
+            stmt = None;
+            stmt_stack.clear();
+            stmt_end = next_stmt_end(&tokens, i + 1);
+            stmt_has_read_signal = false;
+            read_signal = has_sql_read_signal(&tokens[i + 1..stmt_end]);
+            continue;
+        }
+        if tok == "(" {
+            stmt_stack.push(stmt);
+            stmt = None;
+            continue;
+        }
+        if tok == ")" {
+            stmt = stmt_stack.pop().flatten();
+            continue;
+        }
+        if !stmt_has_read_signal && read_signal {
+            stmt_has_read_signal = true;
+        }
+        if let Some(new_stmt) = detect_stmt_start(&tokens, i, stmt, &cte_end_indices) {
+            stmt = Some(new_stmt);
+        }
+        let Some(active) = stmt else {
+            continue;
+        };
+        if let Some(hit) = match_sql_clause(
+            &tokens,
+            i,
+            active,
+            stmt_has_read_signal,
+            known_tables,
+            &ctes,
+        ) {
             out.push(hit);
         }
     }
     out
 }
 
-#[derive(Clone, Copy)]
-struct SqlFlags {
-    has_select: bool,
-    has_insert: bool,
-    has_update: bool,
-    has_delete: bool,
-    read_signal: bool,
+fn next_stmt_end(tokens: &[&str], from: usize) -> usize {
+    let mut depth = 0usize;
+    for (idx, &tok) in tokens.iter().enumerate().skip(from) {
+        match tok {
+            "(" => depth += 1,
+            ")" => depth = depth.saturating_sub(1),
+            ";" if depth == 0 => return idx,
+            _ => {}
+        }
+    }
+    tokens.len()
+}
+
+fn is_dml_start_prev(tokens: &[&str], i: usize, cte_end_indices: &BTreeSet<usize>) -> bool {
+    if i == 0 {
+        return true;
+    }
+    let prev = tokens[i - 1];
+    prev == ";"
+        || prev == "("
+        || is_kw(prev, "EXPLAIN")
+        || is_kw(prev, "PLAN")
+        || cte_end_indices.contains(&(i - 1))
+}
+
+fn detect_stmt_start(
+    tokens: &[&str],
+    i: usize,
+    current: Option<StmtKind>,
+    cte_end_indices: &BTreeSet<usize>,
+) -> Option<StmtKind> {
+    let tok = tokens[i];
+    let dml_start = is_dml_start_prev(tokens, i, cte_end_indices);
+    if is_kw(tok, "SELECT") {
+        let prev = i.checked_sub(1).map(|idx| tokens[idx]);
+        let after_union = prev.is_some_and(|p| {
+            is_kw(p, "UNION")
+                || is_kw(p, "INTERSECT")
+                || is_kw(p, "EXCEPT")
+                || (is_kw(p, "ALL") && i >= 2 && is_kw(tokens[i - 2], "UNION"))
+        });
+        let after_ddl_as = current == Some(StmtKind::Ddl) && prev.is_some_and(|p| is_kw(p, "AS"));
+        let after_insert = current == Some(StmtKind::Insert);
+        return (dml_start || after_union || after_ddl_as || after_insert)
+            .then_some(StmtKind::Select);
+    }
+    if (is_kw(tok, "INSERT") || is_kw(tok, "REPLACE")) && dml_start {
+        return Some(StmtKind::Insert);
+    }
+    if is_kw(tok, "UPDATE") && dml_start {
+        return Some(StmtKind::Update);
+    }
+    if is_kw(tok, "DELETE") && dml_start {
+        return Some(StmtKind::Delete);
+    }
+    if (is_kw(tok, "CREATE") || is_kw(tok, "ALTER") || is_kw(tok, "DROP"))
+        && is_stmt_start(tokens, i)
+    {
+        return Some(StmtKind::Ddl);
+    }
+    None
 }
 
 fn is_strong(
@@ -118,12 +200,14 @@ fn is_strong(
 fn match_sql_clause(
     tokens: &[&str],
     i: usize,
-    flags: SqlFlags,
+    stmt: StmtKind,
+    read_signal: bool,
     known: &BTreeSet<String>,
     ctes: &BTreeSet<String>,
 ) -> Option<(String, &'static str)> {
     let tok = tokens[i];
-    if (is_kw(tok, "ALTER") || is_kw(tok, "DROP"))
+    if stmt == StmtKind::Ddl
+        && (is_kw(tok, "ALTER") || is_kw(tok, "DROP"))
         && is_stmt_start(tokens, i)
         && tokens.get(i + 1).is_some_and(|t| is_kw(t, "TABLE"))
     {
@@ -149,7 +233,7 @@ fn match_sql_clause(
         };
         return syntax_ok.then_some((name, "writes_table"));
     }
-    if is_kw(tok, "INTO") && flags.has_insert && i > 0 {
+    if stmt == StmtKind::Insert && is_kw(tok, "INTO") && i > 0 {
         let prev = tokens[i - 1];
         if [
             "INSERT", "REPLACE", "IGNORE", "OR", "FAIL", "ABORT", "ROLLBACK",
@@ -165,27 +249,31 @@ fn match_sql_clause(
             return is_strong(&name, q, extra, known, ctes).then_some((name, "writes_table"));
         }
     }
-    if is_kw(tok, "UPDATE") && flags.has_update {
+    if stmt == StmtKind::Update && is_kw(tok, "UPDATE") {
         let j = i + 1 + usize::from(tokens.get(i + 1).is_some_and(|t| is_kw(t, "OR"))) * 2;
         let (name, _) = tokens.get(j).and_then(|t| normalize_table_name(t))?;
         let has_set = tokens[j + 1..].iter().take(4).any(|t| is_kw(t, "SET"));
         return (has_set && !ctes.contains(&name)).then_some((name, "writes_table"));
     }
-    if is_kw(tok, "DELETE") && tokens.get(i + 1).is_some_and(|t| is_kw(t, "FROM")) {
+    if stmt == StmtKind::Delete
+        && is_kw(tok, "DELETE")
+        && tokens.get(i + 1).is_some_and(|t| is_kw(t, "FROM"))
+    {
         let (name, q) = tokens.get(i + 2).and_then(|t| normalize_table_name(t))?;
         let extra = (tok == "DELETE" && tokens[i + 1] == "FROM")
             || tokens.iter().any(|t| is_kw(t, "WHERE") || *t == ";");
         return is_strong(&name, q, extra, known, ctes).then_some((name, "writes_table"));
     }
-    if is_kw(tok, "FROM") && flags.has_select && !(i > 0 && is_kw(tokens[i - 1], "DELETE")) {
+    if stmt == StmtKind::Select && is_kw(tok, "FROM") && !(i > 0 && is_kw(tokens[i - 1], "DELETE"))
+    {
         let (name, q) = tokens.get(i + 1).and_then(|t| normalize_table_name(t))?;
-        let extra = name.contains('.') || flags.read_signal;
+        let extra = name.contains('.') || read_signal;
         return is_strong(&name, q, extra, known, ctes).then_some((name, "reads_table"));
     }
-    if is_kw(tok, "JOIN") && (flags.has_select || flags.has_update || flags.has_delete) {
+    if matches!(stmt, StmtKind::Select | StmtKind::Update | StmtKind::Delete) && is_kw(tok, "JOIN")
+    {
         let (name, q) = tokens.get(i + 1).and_then(|t| normalize_table_name(t))?;
-        return is_strong(&name, q, flags.read_signal, known, ctes)
-            .then_some((name, "reads_table"));
+        return is_strong(&name, q, read_signal, known, ctes).then_some((name, "reads_table"));
     }
     None
 }
@@ -281,30 +369,65 @@ fn is_kw(tok: &str, expected: &str) -> bool {
     tok.eq_ignore_ascii_case(expected)
 }
 
-fn collect_cte_names(tokens: &[&str]) -> BTreeSet<String> {
+fn skip_paren_group(tokens: &[&str], open_idx: usize) -> Option<usize> {
+    if tokens.get(open_idx) != Some(&"(") {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (idx, &tok) in tokens.iter().enumerate().skip(open_idx) {
+        if tok == "(" {
+            depth += 1;
+        } else if tok == ")" {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn parse_ctes(tokens: &[&str]) -> (BTreeSet<String>, BTreeSet<usize>) {
     let mut ctes = BTreeSet::new();
+    let mut end_indices = BTreeSet::new();
     for i in 0..tokens.len().saturating_sub(2) {
-        if !is_kw(tokens[i], "WITH") {
+        let at_start = is_stmt_start(tokens, i) || tokens.get(i.wrapping_sub(1)) == Some(&"(");
+        if !is_kw(tokens[i], "WITH") || !at_start {
             continue;
         }
         let mut j = i + 1 + usize::from(tokens.get(i + 1).is_some_and(|t| is_kw(t, "RECURSIVE")));
-        while j + 1 < tokens.len() {
-            if let Some((name, _)) = normalize_table_name(tokens[j]) {
-                if is_kw(tokens[j + 1], "AS") {
-                    ctes.insert(name);
-                }
+        while let Some((name, _)) = tokens.get(j).and_then(|t| normalize_table_name(t)) {
+            j += 1;
+            if tokens.get(j) == Some(&"(") {
+                let Some(cols_end) = skip_paren_group(tokens, j) else {
+                    break;
+                };
+                j = cols_end + 1;
             }
-            while j < tokens.len() && tokens[j] != "," {
+            if !tokens.get(j).is_some_and(|t| is_kw(t, "AS")) {
+                break;
+            }
+            j += 1;
+            if tokens.get(j).is_some_and(|t| is_kw(t, "NOT")) {
                 j += 1;
             }
+            if tokens.get(j).is_some_and(|t| is_kw(t, "MATERIALIZED")) {
+                j += 1;
+            }
+            let Some(body_end) = skip_paren_group(tokens, j) else {
+                break;
+            };
+            ctes.insert(name);
+            j = body_end + 1;
             if tokens.get(j) == Some(&",") {
                 j += 1;
             } else {
+                end_indices.insert(body_end);
                 break;
             }
         }
     }
-    ctes
+    (ctes, end_indices)
 }
 
 fn has_sql_read_signal(tokens: &[&str]) -> bool {
@@ -320,6 +443,43 @@ fn has_sql_read_signal(tokens: &[&str]) -> bool {
     })
 }
 
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Returns byte length of a Rust char literal starting at `bytes[i] == b'\''`.
+fn rust_char_literal_len(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes.get(i) != Some(&b'\'') {
+        return None;
+    }
+    let next = *bytes.get(i + 1)?;
+    if next == b'\n' || next == b'\'' {
+        return None;
+    }
+    if next == b'\\' {
+        if bytes.get(i + 3) == Some(&b'\'') {
+            return Some(4);
+        }
+        if bytes.get(i + 2) == Some(&b'x') && bytes.get(i + 5) == Some(&b'\'') {
+            return Some(6);
+        }
+        if bytes.get(i + 2) == Some(&b'u') && bytes.get(i + 3) == Some(&b'{') {
+            for k in (i + 5)..bytes.len().min(i + 12) {
+                if bytes[k] == b'}' && bytes.get(k + 1) == Some(&b'\'') {
+                    return Some(k + 2 - i);
+                }
+            }
+        }
+        return None;
+    }
+    if bytes.get(i + 2) == Some(&b'\'') {
+        return Some(3);
+    }
+    let tail = std::str::from_utf8(&bytes[i + 1..]).ok()?;
+    let ch_len = tail.chars().next()?.len_utf8();
+    (bytes.get(i + 1 + ch_len) == Some(&b'\'')).then_some(ch_len + 2)
+}
+
 /// Strips language comments while preserving string literals and line numbers.
 pub(crate) fn strip_comments(src: &str, language: &str) -> String {
     let bytes = src.as_bytes();
@@ -328,6 +488,7 @@ pub(crate) fn strip_comments(src: &str, language: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
+        let at_word_start = i == 0 || !is_ident_byte(bytes[i - 1]);
         if !is_py && b == b'/' && bytes.get(i + 1) == Some(&b'/') {
             while i < bytes.len() && bytes[i] != b'\n' {
                 out.push(b' ');
@@ -350,7 +511,11 @@ pub(crate) fn strip_comments(src: &str, language: &str) -> String {
                 out.push(b' ');
                 i += 1;
             }
-        } else if is_rust && b == b'r' && matches!(bytes.get(i + 1), Some(b'"' | b'#')) {
+        } else if is_rust
+            && at_word_start
+            && b == b'r'
+            && matches!(bytes.get(i + 1), Some(b'"' | b'#'))
+        {
             if let Some((end, _)) = read_rust_raw_string(bytes, i) {
                 out.extend_from_slice(&bytes[i..end]);
                 i = end;
@@ -358,14 +523,17 @@ pub(crate) fn strip_comments(src: &str, language: &str) -> String {
                 out.push(b);
                 i += 1;
             }
-        } else if is_rust && b == b'\'' {
-            let step = if bytes.get(i + 1) == Some(&b'\\') && bytes.get(i + 3) == Some(&b'\'') {
-                4
-            } else if bytes.get(i + 2) == Some(&b'\'') && bytes.get(i + 1) != Some(&b'\n') {
-                3
+        } else if is_rust && at_word_start && b == b'b' && bytes.get(i + 1) == Some(&b'\'') {
+            if let Some(len) = rust_char_literal_len(bytes, i + 1) {
+                let end = (i + 1 + len).min(bytes.len());
+                out.extend_from_slice(&bytes[i..end]);
+                i = end;
             } else {
-                1
-            };
+                out.push(b);
+                i += 1;
+            }
+        } else if is_rust && b == b'\'' {
+            let step = rust_char_literal_len(bytes, i).unwrap_or(1);
             out.extend_from_slice(&bytes[i..(i + step).min(bytes.len())]);
             i += step;
         } else if b == b'"' || (!is_rust && b == b'\'') || (!is_py && b == b'`') {
@@ -386,10 +554,15 @@ pub(crate) fn extract_string_literals(clean: &str, language: &str) -> Vec<(usize
     let (mut i, mut line) = (0usize, 1usize);
     while i < bytes.len() {
         let b = bytes[i];
+        let at_word_start = i == 0 || !is_ident_byte(bytes[i - 1]);
         if b == b'\n' {
             line += 1;
             i += 1;
-        } else if is_rust && b == b'r' && matches!(bytes.get(i + 1), Some(b'"' | b'#')) {
+        } else if is_rust
+            && at_word_start
+            && b == b'r'
+            && matches!(bytes.get(i + 1), Some(b'"' | b'#'))
+        {
             if let Some((end, text)) = read_rust_raw_string(bytes, i) {
                 let start_line = line;
                 line += text.bytes().filter(|&c| c == b'\n').count();
@@ -400,6 +573,14 @@ pub(crate) fn extract_string_literals(clean: &str, language: &str) -> Vec<(usize
             } else {
                 i += 1;
             }
+        } else if is_rust && at_word_start && b == b'b' && bytes.get(i + 1) == Some(&b'\'') {
+            if let Some(len) = rust_char_literal_len(bytes, i + 1) {
+                i += 1 + len;
+            } else {
+                i += 1;
+            }
+        } else if is_rust && b == b'\'' {
+            i += rust_char_literal_len(bytes, i).unwrap_or(1);
         } else if b == b'"' || (!is_rust && b == b'\'') || (!is_py && b == b'`') {
             let start_line = line;
             let (end, text) = read_quoted_literal(bytes, i, is_py);
