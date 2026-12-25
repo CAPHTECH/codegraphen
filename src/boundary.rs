@@ -1,87 +1,67 @@
-//! High-precision system boundary extraction (SQL tables, HTTP/API routes,
-//! and config/env keys) modeled as HigherGraphen cells in `context:db`,
-//! `context:api`, and `context:config`.
+//! Heuristic system boundary extraction (SQL tables and config/env keys)
+//! modeled as HigherGraphen cells in `context:db` and `context:config`.
 
 use crate::boundary_sql::{
     extract_create_tables, extract_sql_tables, extract_string_literals, strip_comments,
 };
 use crate::error::Result;
 use crate::model::{ExtractedFile, RelationEdge, SpecLink};
-use crate::storage::{is_test_rel_path, CodeGraphDb};
+use crate::storage::{is_test_rel_path, CodeGraphDb, IndexedFileRecord};
 use crate::sync::compact_inc_id;
 use higher_graphen_core::{Confidence, Id, Provenance, SourceKind, SourceRef};
 use higher_graphen_structure::space::{
-    Cell, CellQuery, Incidence, IncidenceOrientation, SpaceReader, TraversalDirection,
+    Cell, CellQuery, Incidence, IncidenceOrientation, IncidenceQuery, SpaceReader,
+    TraversalDirection,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use std::path::Path;
 
 /// Synthetic `SourceRef.uri` assigned to `boundary:*` cells.
 pub const BOUNDARY_SOURCE_URI: &str = "codegraphen://boundary";
 /// HigherGraphen context for database table boundaries.
 pub const CONTEXT_DB: &str = "context:db";
-/// HigherGraphen context for HTTP/API endpoint boundaries.
-pub const CONTEXT_API: &str = "context:api";
 /// HigherGraphen context for config/environment variable boundaries.
 pub const CONTEXT_CONFIG: &str = "context:config";
 
-const BOUNDARY_REL_TYPES: [&str; 5] = [
-    "reads_table",
-    "writes_table",
-    "reads_config",
-    "serves_endpoint",
-    "calls_endpoint",
-];
-const CARGO_ENV_EXCLUDES: &[&str] = &[
-    "OUT_DIR",
-    "TARGET",
-    "HOST",
-    "PROFILE",
-    "OPT_LEVEL",
-    "NUM_JOBS",
-    "DEBUG",
-    "DEP",
-];
+const BOUNDARY_REL_TYPES: [&str; 3] = ["reads_table", "writes_table", "reads_config"];
+const DDL_LOCAL_ID_PREFIX: &str = "ddl:";
 
-/// Category of an extracted system boundary.
+/// Category of an extracted system boundary (`Db` or `Config`).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum BoundaryKind {
     /// Relational database table (`boundary:db:<table>`).
     Db,
-    /// HTTP/API route or endpoint (`boundary:api:<route>`).
-    Api,
     /// Environment/configuration key (`boundary:config:<KEY>`).
     Config,
 }
 
 impl BoundaryKind {
-    /// HigherGraphen `cell_type` string.
+    /// HigherGraphen `cell_type`, context ID, and canonical prefix.
     #[must_use]
     pub fn cell_type(self) -> &'static str {
-        match self {
-            Self::Db => "boundary.db",
-            Self::Api => "boundary.api",
-            Self::Config => "boundary.config",
+        if self == Self::Db {
+            "boundary.db"
+        } else {
+            "boundary.config"
         }
     }
-
     /// HigherGraphen context ID string.
     #[must_use]
     pub fn context_id(self) -> &'static str {
-        match self {
-            Self::Db => CONTEXT_DB,
-            Self::Api => CONTEXT_API,
-            Self::Config => CONTEXT_CONFIG,
+        if self == Self::Db {
+            CONTEXT_DB
+        } else {
+            CONTEXT_CONFIG
         }
     }
-
     /// Canonical cell ID prefix.
     #[must_use]
     pub fn prefix(self) -> &'static str {
-        match self {
-            Self::Db => "boundary:db:",
-            Self::Api => "boundary:api:",
-            Self::Config => "boundary:config:",
+        if self == Self::Db {
+            "boundary:db:"
+        } else {
+            "boundary:config:"
         }
     }
 }
@@ -89,17 +69,19 @@ impl BoundaryKind {
 /// One extracted boundary edge referencing a source symbol.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct BoundaryHit {
-    /// Calling/owning cell ID in the code file.
+    /// Owning symbol cell ID.
     pub from_id: String,
     /// Boundary category.
     pub kind: BoundaryKind,
-    /// Normalized table name, route path, or env key.
+    /// Normalized table name or env key.
     pub key: String,
-    /// Relation type (`reads_table`, `writes_table`, `reads_config`, `serves_endpoint`, `calls_endpoint`).
+    /// Relation type (`reads_table`, `writes_table`, `reads_config`).
     pub relation_type: &'static str,
     /// 1-based line number of the occurrence.
     pub line: usize,
 }
+
+type Span = (String, usize, usize, bool);
 
 /// Extracts all system boundary hits from a single source file.
 #[must_use]
@@ -111,34 +93,85 @@ pub fn extract_file_boundaries(
     if is_ignored_language(&extracted.language) || is_test_rel_path(&extracted.rel_path) {
         return Vec::new();
     }
-    let clean = strip_comments(source, &extracted.language);
-    let mut hits = Vec::new();
+    extract_file_hits(extracted, source, known_tables)
+        .into_iter()
+        .map(|(h, _)| h)
+        .collect()
+}
+
+fn extract_file_hits(
+    ex: &ExtractedFile,
+    source: &str,
+    known: &BTreeSet<String>,
+) -> Vec<(BoundaryHit, bool)> {
+    let spans: Vec<Span> = ex
+        .symbols
+        .iter()
+        .filter(|s| s.kind.as_str() != "file")
+        .map(|s| (s.id.clone(), s.start_line, s.end_line, s.is_test))
+        .collect();
+    let fsym = ex
+        .symbols
+        .iter()
+        .find(|s| s.kind.as_str() == "file")
+        .map(|s| (s.id.as_str(), s.is_test));
+    let clean = strip_comments(source, &ex.language);
+    let mut hits = extract_sql_hits(&clean, &ex.language, &spans, fsym, known);
     let mut seen = BTreeSet::new();
-    let mut record = |kind: BoundaryKind, key: String, rel: &'static str, line: usize| {
-        let Some((from_id, is_test)) = enclosing_symbol(extracted, line) else {
-            return;
-        };
-        if is_test || !seen.insert((from_id.clone(), kind, key.clone(), rel)) {
-            return;
-        }
-        hits.push(BoundaryHit {
-            from_id,
-            kind,
-            key,
-            relation_type: rel,
-            line,
-        });
-    };
-    for (line, lit) in extract_string_literals(&clean, &extracted.language) {
-        for (table, rel) in extract_sql_tables(&lit, known_tables) {
-            record(BoundaryKind::Db, table, rel, line);
+    for (line, key) in extract_env_keys(&clean, &ex.language) {
+        if let Some((from_id, false)) = enclosing_symbol(&spans, fsym, line) {
+            if seen.insert((from_id.clone(), key.clone())) {
+                hits.push((
+                    BoundaryHit {
+                        from_id,
+                        kind: BoundaryKind::Config,
+                        key,
+                        relation_type: "reads_config",
+                        line,
+                    },
+                    false,
+                ));
+            }
         }
     }
-    for (line, key) in extract_env_keys(&clean, &extracted.language) {
-        record(BoundaryKind::Config, key, "reads_config", line);
-    }
-    for (line, route, rel) in extract_api_routes(&clean, &extracted.language) {
-        record(BoundaryKind::Api, route, rel, line);
+    hits
+}
+
+fn extract_sql_hits(
+    clean: &str,
+    lang: &str,
+    spans: &[Span],
+    fsym: Option<(&str, bool)>,
+    known: &BTreeSet<String>,
+) -> Vec<(BoundaryHit, bool)> {
+    let mut hits: Vec<(BoundaryHit, bool)> = Vec::new();
+    let mut seen: BTreeMap<(String, String, &'static str), usize> = BTreeMap::new();
+    for (line, lit) in extract_string_literals(clean, lang) {
+        let ddl: BTreeSet<String> = extract_create_tables(&lit)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        for (key, rel) in extract_sql_tables(&lit, known) {
+            let Some((from_id, false)) = enclosing_symbol(spans, fsym, line) else {
+                continue;
+            };
+            let is_ddl = rel == "writes_table" && ddl.contains(&key);
+            if let Some(&i) = seen.get(&(from_id.clone(), key.clone(), rel)) {
+                hits[i].1 |= is_ddl;
+                continue;
+            }
+            seen.insert((from_id.clone(), key.clone(), rel), hits.len());
+            hits.push((
+                BoundaryHit {
+                    from_id,
+                    kind: BoundaryKind::Db,
+                    key,
+                    relation_type: rel,
+                    line,
+                },
+                is_ddl,
+            ));
+        }
     }
     hits
 }
@@ -149,133 +182,313 @@ pub fn collect_declared_tables(source: &str, language: &str) -> BTreeSet<String>
     if is_ignored_language(language) {
         return BTreeSet::new();
     }
-    let clean = strip_comments(source, language);
-    let mut tables = BTreeSet::new();
-    for (_, lit) in extract_string_literals(&clean, language) {
-        for (table, _) in extract_create_tables(&lit) {
-            tables.insert(table);
-        }
-    }
-    tables
+    extract_string_literals(&strip_comments(source, language), language)
+        .into_iter()
+        .flat_map(|(_, lit)| extract_create_tables(&lit).into_iter().map(|(t, _)| t))
+        .collect()
 }
 
-/// Reconciles `boundary:*` cells and edges into the active sync patch, pruning orphaned cells.
-#[allow(clippy::too_many_arguments)]
+/// Inputs for reconciling `boundary:*` cells and edges during sync.
+pub(crate) struct BoundarySyncCtx<'a> {
+    pub db: &'a CodeGraphDb,
+    pub space_id: &'a Id,
+    pub repo_root: &'a Path,
+    pub existing_files: &'a BTreeMap<String, IndexedFileRecord>,
+    pub deleted_set: &'a BTreeSet<&'a str>,
+    pub replaced_uris: &'a BTreeSet<&'a str>,
+    pub parsed_files: &'a [ExtractedFile],
+    pub sources_by_path: &'a BTreeMap<&'a str, &'a str>,
+    pub needs_full_reindex: bool,
+}
+
+/// Reconciles `boundary:*` cells and edges into the active sync patch, pruning orphaned cells
+/// and re-extracting unchanged files when declared `CREATE TABLE` names change.
 pub(crate) fn reconcile_boundaries(
-    db: &CodeGraphDb,
-    space_id: &Id,
-    parsed_files: &[ExtractedFile],
-    sources_by_path: &BTreeMap<&str, &str>,
-    needs_full_reindex: bool,
-    drop_inc_ids: &BTreeSet<Id>,
+    ctx: &BoundarySyncCtx<'_>,
+    drop_inc_ids: &mut BTreeSet<Id>,
     doomed_cell_ids: &mut BTreeSet<Id>,
     new_incidences: &mut BTreeMap<Id, Incidence>,
 ) -> Result<Vec<Cell>> {
-    let mut known_tables = BTreeSet::new();
-    let existing = if needs_full_reindex {
+    let sp = ctx.space_id;
+    let store = ctx.db.space_store();
+    let existing = if ctx.needs_full_reindex {
         Vec::new()
     } else {
-        db.space_store().query_cells_view(
-            &CellQuery::new()
-                .in_space(space_id.clone())
-                .with_source_uri(BOUNDARY_SOURCE_URI),
-        )?
+        let q = CellQuery::new()
+            .in_space(sp.clone())
+            .with_source_uri(BOUNDARY_SOURCE_URI);
+        store.query_cells_view(&q)?
     };
-    for cell in &existing {
-        if let Some(tbl) = cell.id.as_str().strip_prefix("boundary:db:") {
-            known_tables.insert(tbl.to_owned());
-        }
-    }
-    for extracted in parsed_files {
-        if !is_test_rel_path(&extracted.rel_path) {
-            if let Some(src) = sources_by_path.get(extracted.rel_path.as_str()) {
-                known_tables.extend(collect_declared_tables(src, &extracted.language));
+    let mut old_decl = BTreeSet::new();
+    let writes = ["writes_table".to_owned()];
+    for c in &existing {
+        if let Some(t) = c.id.as_str().strip_prefix("boundary:db:") {
+            let incs = store.incident_edges(sp, &c.id, TraversalDirection::Incoming, &writes)?;
+            if incs.iter().any(is_ddl_inc) {
+                old_decl.insert(t.to_owned());
             }
         }
     }
-    let mut boundary_cells: BTreeMap<Id, Cell> = BTreeMap::new();
-    let mut touched_ids: BTreeSet<Id> = BTreeSet::new();
-    let boundary_prov = Provenance::new(
+    let parsed_ddl = ctx.parsed_files.iter().any(|ex| {
+        !is_test_rel_path(&ex.rel_path)
+            && ctx
+                .sources_by_path
+                .get(ex.rel_path.as_str())
+                .is_some_and(|s| !collect_declared_tables(s, &ex.language).is_empty())
+    });
+    let dropped_ddl = !ctx.needs_full_reindex && has_dropped_ddl(ctx)?;
+    let known = if ctx.needs_full_reindex || parsed_ddl || dropped_ddl {
+        all_declared_tables(ctx)
+    } else {
+        old_decl.clone()
+    };
+
+    let mut cells: BTreeMap<Id, Cell> = BTreeMap::new();
+    let mut touched = BTreeSet::new();
+    let bprov = Provenance::new(
         SourceRef::new(SourceKind::Code).with_uri(BOUNDARY_SOURCE_URI)?,
         Confidence::ONE,
     );
-    for extracted in parsed_files {
-        let Some(src) = sources_by_path.get(extracted.rel_path.as_str()) else {
-            continue;
-        };
-        for hit in extract_file_boundaries(extracted, src, &known_tables) {
-            let from_id = Id::new(hit.from_id.clone())?;
-            let (cell_id, label) = make_boundary_id(hit.kind, &hit.key)?;
-            let ctx_id = Id::new(hit.kind.context_id())?;
-            touched_ids.insert(cell_id.clone());
-            boundary_cells.entry(cell_id.clone()).or_insert_with(|| {
-                Cell::new(cell_id.clone(), space_id.clone(), 0, hit.kind.cell_type())
+    let mut emit = |rel: &str, h: BoundaryHit, ddl: bool| -> Result<()> {
+        let (cid, label) = make_boundary_id(h.kind, &h.key)?;
+        touched.insert(cid.clone());
+        if !cells.contains_key(&cid) {
+            let ctx_id = Id::new(h.kind.context_id())?;
+            cells.insert(
+                cid.clone(),
+                Cell::new(cid.clone(), sp.clone(), 0, h.kind.cell_type())
                     .with_label(label)
                     .with_context(ctx_id)
-                    .with_provenance(boundary_prov.clone())
-            });
-            let inc_id = compact_inc_id(&format!(
-                "inc:{}:{}:{}->{}",
-                extracted.rel_path, hit.relation_type, hit.from_id, cell_id
-            ))?;
-            let prov = Provenance::new(
-                SourceRef::new(SourceKind::Code)
-                    .with_uri(&extracted.rel_path)?
-                    .with_source_local_id(&hit.key)?,
-                Confidence::ONE,
-            );
-            new_incidences.insert(
-                inc_id.clone(),
-                Incidence::new(
-                    inc_id,
-                    space_id.clone(),
-                    from_id,
-                    cell_id,
-                    hit.relation_type.to_owned(),
-                    IncidenceOrientation::Directed,
-                )
-                .with_provenance(prov),
+                    .with_provenance(bprov.clone()),
             );
         }
-    }
-    if !needs_full_reindex {
-        for cell in existing {
-            if touched_ids.contains(&cell.id) {
-                continue;
+        let iid = compact_inc_id(&format!(
+            "inc:{rel}:{}:{}->{cid}",
+            h.relation_type, h.from_id
+        ))?;
+        let lid = if ddl {
+            format!("{DDL_LOCAL_ID_PREFIX}{}", h.key)
+        } else {
+            h.key
+        };
+        let prov = Provenance::new(
+            SourceRef::new(SourceKind::Code)
+                .with_uri(rel)?
+                .with_source_local_id(&lid)?,
+            Confidence::ONE,
+        );
+        new_incidences.insert(
+            iid.clone(),
+            Incidence::new(
+                iid,
+                sp.clone(),
+                Id::new(h.from_id)?,
+                cid,
+                h.relation_type.to_owned(),
+                IncidenceOrientation::Directed,
+            )
+            .with_provenance(prov),
+        );
+        Ok(())
+    };
+
+    for ex in ctx.parsed_files {
+        let Some(src) = ctx.sources_by_path.get(ex.rel_path.as_str()) else {
+            continue;
+        };
+        if !is_ignored_language(&ex.language) && !is_test_rel_path(&ex.rel_path) {
+            for (h, ddl) in extract_file_hits(ex, src, &known) {
+                emit(&ex.rel_path, h, ddl)?;
             }
-            let remaining = db.space_store().incident_edges(
-                space_id,
-                &cell.id,
-                TraversalDirection::Incoming,
-                &[],
-            )?;
-            if !remaining.iter().any(|inc| !drop_inc_ids.contains(&inc.id)) {
+        }
+    }
+    if !ctx.needs_full_reindex {
+        reextract_unchanged_db(ctx, &old_decl, &known, drop_inc_ids, &mut emit)?;
+        for cell in existing {
+            if !touched.contains(&cell.id)
+                && !store
+                    .incident_edges(sp, &cell.id, TraversalDirection::Incoming, &[])?
+                    .iter()
+                    .any(|i| !drop_inc_ids.contains(&i.id))
+            {
                 doomed_cell_ids.insert(cell.id);
             }
         }
     }
-    Ok(boundary_cells.into_values().collect())
+    Ok(cells.into_values().collect())
+}
+
+fn is_ddl_inc(inc: &Incidence) -> bool {
+    let lid = inc
+        .provenance
+        .as_ref()
+        .and_then(|p| p.source.source_local_id.as_deref());
+    inc.relation_type == "writes_table"
+        && inc.to_cell_id.as_str().starts_with("boundary:db:")
+        && lid.is_some_and(|s| s.starts_with(DDL_LOCAL_ID_PREFIX))
+}
+
+fn has_dropped_ddl(ctx: &BoundarySyncCtx<'_>) -> Result<bool> {
+    let store = ctx.db.space_store();
+    for u in ctx.deleted_set.iter().chain(ctx.replaced_uris.iter()) {
+        if is_test_rel_path(u) {
+            continue;
+        }
+        let q = IncidenceQuery::new()
+            .in_space(ctx.space_id.clone())
+            .with_source_uri(*u);
+        if store.query_incidences_view(&q)?.iter().any(is_ddl_inc) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn is_unchanged_nontest(ctx: &BoundarySyncCtx<'_>, rel: &str, lang: &str) -> bool {
+    !ctx.deleted_set.contains(rel)
+        && !ctx.replaced_uris.contains(rel)
+        && !is_test_rel_path(rel)
+        && !is_ignored_language(lang)
+}
+
+fn all_declared_tables(ctx: &BoundarySyncCtx<'_>) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for ex in ctx.parsed_files {
+        if let Some(src) = (!is_test_rel_path(&ex.rel_path))
+            .then(|| ctx.sources_by_path.get(ex.rel_path.as_str()).copied())
+            .flatten()
+        {
+            out.extend(collect_declared_tables(src, &ex.language));
+        }
+    }
+    for (rel, rec) in ctx.existing_files {
+        if !is_unchanged_nontest(ctx, rel, &rec.language) {
+            continue;
+        }
+        let Ok(b) = std::fs::read(ctx.repo_root.join(rel)) else {
+            continue;
+        };
+        if contains_ci(&b, b"create", false) && contains_ci(&b, b"table", false) {
+            if let Ok(src) = std::str::from_utf8(&b) {
+                out.extend(collect_declared_tables(src, &rec.language));
+            }
+        }
+    }
+    out
+}
+
+fn reextract_unchanged_db(
+    ctx: &BoundarySyncCtx<'_>,
+    old_decl: &BTreeSet<String>,
+    new_decl: &BTreeSet<String>,
+    drop_inc_ids: &mut BTreeSet<Id>,
+    emit: &mut impl FnMut(&str, BoundaryHit, bool) -> Result<()>,
+) -> Result<()> {
+    let added: Vec<&str> = new_decl.difference(old_decl).map(String::as_str).collect();
+    let removed: Vec<&str> = old_decl.difference(new_decl).map(String::as_str).collect();
+    if added.is_empty() && removed.is_empty() {
+        return Ok(());
+    }
+    let store = ctx.db.space_store();
+    let mut affected = BTreeSet::new();
+    for tbl in removed {
+        if let Ok((cid, _)) = make_boundary_id(BoundaryKind::Db, tbl) {
+            for inc in
+                store.incident_edges(ctx.space_id, &cid, TraversalDirection::Incoming, &[])?
+            {
+                if let Some(u) = inc
+                    .provenance
+                    .as_ref()
+                    .and_then(|p| p.source.uri.as_deref())
+                {
+                    if ctx
+                        .existing_files
+                        .get(u)
+                        .is_some_and(|r| is_unchanged_nontest(ctx, u, &r.language))
+                    {
+                        affected.insert(u.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    if !added.is_empty() {
+        for (rel, rec) in ctx.existing_files {
+            if !affected.contains(rel)
+                && is_unchanged_nontest(ctx, rel, &rec.language)
+                && std::fs::read(ctx.repo_root.join(rel))
+                    .is_ok_and(|b| added.iter().any(|t| contains_ci(&b, t.as_bytes(), true)))
+            {
+                affected.insert(rel.clone());
+            }
+        }
+    }
+    for rel in affected {
+        let Some(rec) = ctx.existing_files.get(&rel) else {
+            continue;
+        };
+        let q = IncidenceQuery::new()
+            .in_space(ctx.space_id.clone())
+            .with_source_uri(&rel);
+        drop_inc_ids.extend(
+            store
+                .query_incidences_view(&q)?
+                .into_iter()
+                .filter(|i| i.to_cell_id.as_str().starts_with("boundary:db:"))
+                .map(|i| i.id),
+        );
+        let Ok(src) = std::fs::read_to_string(ctx.repo_root.join(&rel)) else {
+            continue;
+        };
+        let spans: Vec<Span> = ctx
+            .db
+            .load_file_outline(&rel)?
+            .1
+            .into_iter()
+            .map(|s| (s.id, s.start_line, s.end_line, s.is_test))
+            .collect();
+        let fid = format!("file:{rel}");
+        for (h, ddl) in extract_sql_hits(
+            &strip_comments(&src, &rec.language),
+            &rec.language,
+            &spans,
+            Some((&fid, false)),
+            new_decl,
+        ) {
+            emit(&rel, h, ddl)?;
+        }
+    }
+    Ok(())
+}
+
+fn contains_ci(hay: &[u8], needle: &[u8], word: bool) -> bool {
+    let wb = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    !needle.is_empty()
+        && hay.windows(needle.len()).enumerate().any(|(i, w)| {
+            w.eq_ignore_ascii_case(needle)
+                && (!word
+                    || ((i == 0 || !wb(hay[i - 1]))
+                        && (i + needle.len() == hay.len() || !wb(hay[i + needle.len()]))))
+        })
 }
 
 /// Loads `context:spec` `corresponds_to` links for `impact`.
 pub(crate) fn load_spec_references(db: &CodeGraphDb, target_id: &str) -> Result<Vec<SpecLink>> {
-    let mut spec_references = Vec::new();
-    let mut seen_specs = BTreeSet::new();
-    for (sid, kind, label, rel, rel_path, start_line, _conf, _is_test, ctx) in
-        db.load_typed_incoming(target_id, &["corresponds_to"])?
-    {
-        if ctx == "context:spec" && seen_specs.insert(sid.clone()) {
-            spec_references.push(SpecLink {
-                id: sid,
+    let mut seen = BTreeSet::new();
+    let rows = db.load_typed_incoming(target_id, &["corresponds_to"])?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, kind, label, rt, rp, sl, _, _, ctx)| {
+            (ctx == "context:spec" && seen.insert(id.clone())).then_some(SpecLink {
+                id,
                 kind,
                 label,
-                rel_path,
-                start_line,
-                relation_type: rel,
-            });
-        }
-    }
-    Ok(spec_references)
+                rel_path: rp,
+                start_line: sl,
+                relation_type: rt,
+            })
+        })
+        .collect())
 }
 
 /// Collects compact boundary contract lines for `impact` and `diff-impact`.
@@ -375,20 +588,17 @@ fn is_ignored_language(language: &str) -> bool {
     matches!(language, "markdown" | "spec" | "json" | "toml" | "yaml")
 }
 
-fn enclosing_symbol(extracted: &ExtractedFile, line: usize) -> Option<(String, bool)> {
-    if let Some(sym) = extracted
-        .symbols
+fn enclosing_symbol(
+    spans: &[Span],
+    file_sym: Option<(&str, bool)>,
+    line: usize,
+) -> Option<(String, bool)> {
+    spans
         .iter()
-        .filter(|s| s.kind.as_str() != "file" && s.start_line <= line && line <= s.end_line)
-        .min_by_key(|s| (s.end_line.saturating_sub(s.start_line), s.id.as_str()))
-    {
-        return Some((sym.id.clone(), sym.is_test));
-    }
-    extracted
-        .symbols
-        .iter()
-        .find(|s| s.kind.as_str() == "file")
-        .map(|s| (s.id.clone(), s.is_test))
+        .filter(|(_, s, e, _)| *s <= line && line <= *e)
+        .min_by_key(|(id, s, e, _)| (e.saturating_sub(*s), id.as_str()))
+        .map(|(id, _, _, is_test)| (id.clone(), *is_test))
+        .or_else(|| file_sym.map(|(id, is_test)| (id.to_owned(), is_test)))
 }
 
 fn make_boundary_id(kind: BoundaryKind, key: &str) -> Result<(Id, String)> {
@@ -396,16 +606,8 @@ fn make_boundary_id(kind: BoundaryKind, key: &str) -> Result<(Id, String)> {
     if let Ok(id) = Id::new(label.clone()) {
         return Ok((id, label));
     }
-    let safe: String = key
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
+    let ok = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':');
+    let safe: String = key.chars().map(|c| if ok(c) { c } else { '_' }).collect();
     Ok((Id::new(format!("{}{safe}", kind.prefix()))?, label))
 }
 
@@ -418,21 +620,31 @@ fn extract_env_keys(clean: &str, language: &str) -> Vec<(usize, String)> {
         _ => return Vec::new(),
     };
     let mut out = Vec::new();
-    for (idx, line_str) in clean.lines().enumerate() {
+    for (idx, line) in clean.lines().enumerate() {
         for pat in pat_str.split_ascii_whitespace() {
-            let mut offset = 0;
-            while let Some(pos) = line_str[offset..].find(pat) {
-                let abs = offset + pos;
-                offset = abs + pat.len();
-                if matches!(line_str[..abs].chars().next_back(), Some(c) if c.is_ascii_alphanumeric() || c == '_')
-                {
+            let mut off = 0;
+            while let Some(pos) = line[off..].find(pat) {
+                let abs = off + pos;
+                off = abs + pat.len();
+                let prev_ident = matches!(line[..abs].chars().next_back(), Some(c) if c.is_ascii_alphanumeric() || c == '_');
+                let rest = &line[off..];
+                let py_write = language == "python"
+                    && pat == "os.environ["
+                    && rest.find(']').is_some_and(|c| {
+                        let a = rest[c + 1..].trim_start().as_bytes();
+                        a.first() == Some(&b'=') && a.get(1) != Some(&b'=')
+                    });
+                if prev_ident || py_write {
                     continue;
                 }
-                let rest = &line_str[abs + pat.len()..];
                 let key = if pat.ends_with('.') {
-                    take_env_ident(rest)
+                    let e = rest
+                        .bytes()
+                        .position(|b| !b.is_ascii_alphanumeric() && b != b'_')
+                        .unwrap_or(rest.len());
+                    (e >= 2).then(|| rest[..e].to_owned())
                 } else {
-                    take_quoted_arg(rest, true)
+                    take_quoted_arg(rest)
                 };
                 if let Some(k) = key.filter(|k| is_valid_env_key(k, language, pat)) {
                     out.push((idx + 1, k));
@@ -443,29 +655,17 @@ fn extract_env_keys(clean: &str, language: &str) -> Vec<(usize, String)> {
     out
 }
 
-fn take_env_ident(rest: &str) -> Option<String> {
-    let end = rest
-        .bytes()
-        .position(|b| !b.is_ascii_alphanumeric() && b != b'_')
-        .unwrap_or(rest.len());
-    (end >= 2).then(|| rest[..end].to_owned())
-}
-
-fn take_quoted_arg(rest: &str, strict_close: bool) -> Option<String> {
+fn take_quoted_arg(rest: &str) -> Option<String> {
     let trimmed = rest.trim_start();
-    let quote = trimmed.as_bytes().first().copied()?;
-    if quote != b'"' && quote != b'\'' {
-        return None;
-    }
+    let quote = trimmed
+        .as_bytes()
+        .first()
+        .copied()
+        .filter(|&q| q == b'"' || q == b'\'')?;
     let body = &trimmed[1..];
     let end = body.bytes().position(|b| b == quote)?;
-    if strict_close {
-        let after = body[end + 1..].trim_start().as_bytes().first().copied();
-        if !matches!(after, Some(b']' | b')' | b',')) {
-            return None;
-        }
-    }
-    Some(body[..end].to_owned())
+    let after = body[end + 1..].trim_start().as_bytes().first().copied();
+    matches!(after, Some(b']' | b')' | b',')).then(|| body[..end].to_owned())
 }
 
 fn is_valid_env_key(key: &str, language: &str, pat: &str) -> bool {
@@ -478,84 +678,12 @@ fn is_valid_env_key(key: &str, language: &str, pat: &str) -> bool {
     {
         return false;
     }
-    !(language == "rust"
-        && pat.ends_with("!(")
-        && (key.starts_with("CARGO_") || CARGO_ENV_EXCLUDES.contains(&key)))
+    !(language == "rust" && pat.ends_with("!(") && (key.starts_with("CARGO_") || is_cargo_env(key)))
 }
 
-fn extract_api_routes(clean: &str, language: &str) -> Vec<(usize, String, &'static str)> {
-    let groups: &[(&str, &'static str)] = match language {
-        "rust" => &[(
-            ".route( #[get( #[post( #[put( #[delete( #[patch( #[head(",
-            "serves_endpoint",
-        )],
-        "python" => &[
-            ("@app.get( @app.post( @app.put( @app.delete( @app.patch( @app.route( @app.api_route( @router.get( @router.post( @router.put( @router.delete( @router.patch( @router.route( @router.api_route( @bp.route( @blueprint.route(", "serves_endpoint"),
-            ("requests.get( requests.post( requests.put( requests.delete( requests.patch( httpx.get( httpx.post( httpx.put( httpx.delete( httpx.patch(", "calls_endpoint"),
-        ],
-        "javascript" | "typescript" | "tsx" => &[
-            ("app.get( app.post( app.put( app.delete( app.patch( app.all( router.get( router.post( router.put( router.delete( router.patch( router.all( server.get( server.post( server.put( server.delete( server.patch(", "serves_endpoint"),
-            ("fetch( axios.get( axios.post( axios.put( axios.delete( axios.patch(", "calls_endpoint"),
-        ],
-        "go" => &[(
-            "HandleFunc( .Handle( .GET( .POST( .PUT( .DELETE( .PATCH(",
-            "serves_endpoint",
-        )],
-        _ => return Vec::new(),
-    };
-    let mut out = Vec::new();
-    for (idx, line_str) in clean.lines().enumerate() {
-        for (pat_str, rel) in groups {
-            for pat in pat_str.split_ascii_whitespace() {
-                let mut offset = 0;
-                while let Some(pos) = line_str[offset..].find(pat) {
-                    let abs = offset + pos;
-                    offset = abs + pat.len();
-                    if !matches!(pat.as_bytes().first(), Some(b'.' | b'#' | b'@'))
-                        && matches!(line_str[..abs].chars().next_back(), Some(c) if c.is_ascii_alphanumeric() || c == '_')
-                    {
-                        continue;
-                    }
-                    let rest = &line_str[abs + pat.len()..];
-                    if let Some(route) =
-                        take_quoted_arg(rest, false).and_then(|s| normalize_api_route(&s, rel))
-                    {
-                        out.push((idx + 1, route, *rel));
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-fn normalize_api_route(raw: &str, rel: &str) -> Option<String> {
-    let base = raw.split(['?', '#']).next().unwrap_or(raw);
-    let ok_prefix = base.starts_with('/')
-        || (rel == "calls_endpoint"
-            && (base.starts_with("http://") || base.starts_with("https://")));
-    if !ok_prefix || base.is_empty() || base.len() > 128 {
-        return None;
-    }
-    if ["/tmp/", "/dev/", "/proc/", "/etc/", "/var/", "/usr/"]
-        .iter()
-        .any(|p| base.starts_with(p))
-    {
-        return None;
-    }
-    if !base.bytes().all(|b| {
-        b.is_ascii_alphanumeric()
-            || matches!(
-                b,
-                b'/' | b'_' | b'.' | b':' | b'{' | b'}' | b'-' | b'*' | b'<' | b'>' | b'+'
-            )
-    }) {
-        return None;
-    }
-    let trimmed = if base.len() > 1 && base.ends_with('/') {
-        &base[..base.len() - 1]
-    } else {
-        base
-    };
-    Some(trimmed.to_owned())
+fn is_cargo_env(k: &str) -> bool {
+    matches!(
+        k,
+        "OUT_DIR" | "TARGET" | "HOST" | "PROFILE" | "OPT_LEVEL" | "NUM_JOBS" | "DEBUG" | "DEP"
+    )
 }
