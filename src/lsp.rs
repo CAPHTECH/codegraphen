@@ -5,7 +5,7 @@
 use crate::error::{CodeGraphenError, Result};
 pub use crate::lsp_util::default_lsp_command;
 use crate::lsp_util::{
-    extract_definition_locations, file_uri_to_rel_path, find_call_position, lsp_install_hint,
+    extract_definition_locations, file_uri_to_rel_path, find_call_positions, lsp_install_hint,
     lsp_language_id, parse_cmd_override, path_to_file_uri, read_lsp_message, write_lsp_message,
 };
 use crate::model::{EvidenceRecord, EvidenceSummaryReport};
@@ -28,11 +28,38 @@ const LSP_CONFIDENCE: f64 = 0.98;
 
 struct LspClient {
     child: Child,
+    pgid: u32,
     stdin: ChildStdin,
     rx: Receiver<Value>,
     stderr_buf: Arc<Mutex<String>>,
     next_id: i64,
     timeout: Duration,
+}
+
+#[cfg(unix)]
+fn signal_process_group(pgid: u32, sig: &str) -> bool {
+    if pgid == 0 || pgid == std::process::id() {
+        return false;
+    }
+    let neg = format!("-{pgid}");
+    let flag = format!("-{sig}");
+    let ok = Command::new("kill")
+        .args([&flag, "--", &neg])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if ok {
+        return true;
+    }
+    Command::new("kill")
+        .args([&flag, &neg])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 impl LspClient {
@@ -42,16 +69,21 @@ impl LspClient {
                 "LSP command must not be empty".to_owned(),
             ));
         };
-        let mut child = Command::new(program)
-            .args(args)
+        let mut cmd = Command::new(program);
+        cmd.args(args)
             .current_dir(repo_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|err| {
-                CodeGraphenError::InvalidInput(format!("failed to spawn LSP `{program}`: {err}"))
-            })?;
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child = cmd.spawn().map_err(|err| {
+            CodeGraphenError::InvalidInput(format!("failed to spawn LSP `{program}`: {err}"))
+        })?;
+        let pgid = child.id();
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill();
             let _ = child.wait();
@@ -87,6 +119,7 @@ impl LspClient {
         });
         Ok(Self {
             child,
+            pgid,
             stdin,
             rx,
             stderr_buf,
@@ -180,7 +213,14 @@ impl LspClient {
             json!({
                 "processId": std::process::id(),
                 "rootUri": root_uri,
-                "initializationOptions": { "checkOnSave": false },
+                "initializationOptions": {
+                    "checkOnSave": false,
+                    "cargo": {
+                        "buildScripts": {
+                            "enable": false
+                        }
+                    }
+                },
                 "capabilities": {
                     "window": { "workDoneProgress": true },
                     "experimental": { "serverStatusNotification": true },
@@ -282,6 +322,11 @@ impl LspClient {
 impl Drop for LspClient {
     fn drop(&mut self) {
         self.shutdown_cleanly();
+        #[cfg(unix)]
+        if signal_process_group(self.pgid, "TERM") {
+            thread::sleep(Duration::from_millis(50));
+            let _ = signal_process_group(self.pgid, "KILL");
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -294,6 +339,7 @@ struct QuerySite {
     start_line: usize,
     end_line: usize,
     callee_name: String,
+    candidate_callee_ids: Vec<String>,
 }
 
 fn group_query_sites(
@@ -301,36 +347,51 @@ fn group_query_sites(
     pairs: &[(String, String, String)],
 ) -> Result<BTreeMap<String, BTreeMap<String, Vec<QuerySite>>>> {
     let mut grouped: BTreeMap<String, BTreeMap<String, Vec<QuerySite>>> = BTreeMap::new();
-    let mut seen_caller_callee = BTreeSet::new();
-    for (caller_id, _callee_id, callee_label) in pairs {
+    let mut index_by_key: BTreeMap<(String, String), (String, String, usize)> = BTreeMap::new();
+    for (caller_id, callee_id, callee_label) in pairs {
         let short_name = callee_label
             .rsplit("::")
             .next()
             .unwrap_or(callee_label)
             .trim()
             .to_owned();
-        if short_name.is_empty()
-            || !seen_caller_callee.insert((caller_id.clone(), short_name.clone()))
-        {
+        if short_name.is_empty() {
+            continue;
+        }
+        let key = (caller_id.clone(), short_name.clone());
+        if let Some((fam, rel, idx)) = index_by_key.get(&key) {
+            if let Some(site) = grouped
+                .get_mut(fam)
+                .and_then(|m| m.get_mut(rel))
+                .and_then(|v| v.get_mut(*idx))
+            {
+                if !site.candidate_callee_ids.contains(callee_id) {
+                    site.candidate_callee_ids.push(callee_id.clone());
+                }
+            }
             continue;
         }
         let Ok(Some(payload)) = db.load_payload(caller_id) else {
             continue;
         };
         let fam = crate::sync::language_family_for_id(&payload.language).to_owned();
-        grouped
-            .entry(fam)
+        let rel = payload.rel_path.clone();
+        let list = grouped
+            .entry(fam.clone())
             .or_default()
-            .entry(payload.rel_path.clone())
-            .or_default()
-            .push(QuerySite {
-                caller_id: caller_id.clone(),
-                caller_rel: payload.rel_path,
-                lang: payload.language,
-                start_line: payload.start_line,
-                end_line: payload.end_line,
-                callee_name: short_name,
-            });
+            .entry(rel.clone())
+            .or_default();
+        let idx = list.len();
+        list.push(QuerySite {
+            caller_id: caller_id.clone(),
+            caller_rel: payload.rel_path,
+            lang: payload.language,
+            start_line: payload.start_line,
+            end_line: payload.end_line,
+            callee_name: short_name,
+            candidate_callee_ids: vec![callee_id.clone()],
+        });
+        index_by_key.insert(key, (fam, rel, idx));
     }
     Ok(grouped)
 }
@@ -343,7 +404,7 @@ fn query_family_with_lsp(
     files: &BTreeMap<String, Vec<QuerySite>>,
     now: i64,
     notes: &mut Vec<String>,
-) -> Vec<EvidenceRecord> {
+) -> (Vec<EvidenceRecord>, Vec<(String, String)>) {
     let server_name = cmd_argv
         .first()
         .and_then(|p| Path::new(p).file_name())
@@ -356,7 +417,7 @@ fn query_family_with_lsp(
             notes.push(format!(
                 "lsp_spawn_failed:{server_name}:{err} | hint: {hint}"
             ));
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
     };
     if let Err(err) = client.initialize(repo_root) {
@@ -370,11 +431,12 @@ fn query_family_with_lsp(
                 "lsp_init_failed:{server_name}:{err} | stderr: {stderr} | hint: {hint}"
             ));
         }
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     client.wait_for_warmup(Duration::from_secs(WARMUP_MAX_SECS));
 
     let mut records = Vec::new();
+    let mut refuted_pairs = Vec::new();
     let mut seen_edges = BTreeSet::new();
     for (rel_path, sites) in files {
         let abs_path = repo_root.join(rel_path);
@@ -390,68 +452,88 @@ fn query_family_with_lsp(
             continue;
         }
         for site in sites {
-            let Some((line0, col0)) =
-                find_call_position(&source, site.start_line, site.end_line, &site.callee_name)
-            else {
+            let positions =
+                find_call_positions(&source, site.start_line, site.end_line, &site.callee_name);
+            if positions.is_empty() {
                 continue;
-            };
-            let result = match client.definition(&abs_path, line0, col0) {
-                Ok(val) => val,
-                Err(err) => {
-                    notes.push(format!(
-                        "lsp_definition_failed:{}:{}:{}",
-                        site.caller_rel,
-                        line0 + 1,
-                        err
-                    ));
+            }
+            let mut all_external = true;
+            for (line0, col0) in positions {
+                let result = match client.definition(&abs_path, line0, col0) {
+                    Ok(val) => val,
+                    Err(err) => {
+                        all_external = false;
+                        notes.push(format!(
+                            "lsp_definition_failed:{}:{}:{}",
+                            site.caller_rel,
+                            line0 + 1,
+                            err
+                        ));
+                        continue;
+                    }
+                };
+                let locs = extract_definition_locations(&result);
+                if locs.is_empty() {
+                    all_external = false;
                     continue;
                 }
-            };
-            for (uri, def_line0) in extract_definition_locations(&result) {
-                let Some(def_rel) = file_uri_to_rel_path(&uri, repo_root) else {
-                    continue;
-                };
-                let def_line1 = def_line0 + 1;
-                let Ok(targets) =
-                    db.load_symbols_in_line_ranges(&def_rel, &[(def_line1, def_line1)])
-                else {
-                    continue;
-                };
-                let target_id = targets.iter().find(|cid| {
-                    matches!(db.load_payload(cid), Ok(Some(p)) if p.start_line <= def_line1 && def_line1 <= p.end_line)
-                });
-                let Some(target_id) = target_id else {
-                    continue;
-                };
-                if target_id == &site.caller_id
-                    || !seen_edges.insert((site.caller_id.clone(), target_id.clone()))
-                {
-                    continue;
+                for (uri, def_line0) in locs {
+                    if !uri.starts_with("file://") {
+                        all_external = false;
+                        continue;
+                    }
+                    let Some(def_rel) = file_uri_to_rel_path(&uri, repo_root) else {
+                        continue;
+                    };
+                    all_external = false;
+                    let def_line1 = def_line0 + 1;
+                    let Ok(targets) =
+                        db.load_symbols_in_line_ranges(&def_rel, &[(def_line1, def_line1)])
+                    else {
+                        continue;
+                    };
+                    let target_id = targets.iter().find(|cid| {
+                        matches!(db.load_payload(cid), Ok(Some(p)) if p.start_line <= def_line1 && def_line1 <= p.end_line)
+                    });
+                    let Some(target_id) = target_id else {
+                        continue;
+                    };
+                    if target_id == &site.caller_id
+                        || !seen_edges.insert((site.caller_id.clone(), target_id.clone()))
+                    {
+                        continue;
+                    }
+                    records.push(EvidenceRecord {
+                        evidence_id: format!("ev:lsp:call:{}->{}", site.caller_id, target_id),
+                        kind: "lsp".to_owned(),
+                        subject_cell_id: site.caller_id.clone(),
+                        target_cell_id: Some(target_id.clone()),
+                        confidence: LSP_CONFIDENCE,
+                        source_uri: format!("lsp://{server_name}"),
+                        witness_json: format!(
+                            "{{\"rel\":\"calls\",\"line\":{},\"def_line\":{def_line1},\"lsp\":\"{server_name}\"}}",
+                            line0 + 1
+                        ),
+                        recorded_at: now,
+                    });
                 }
-                records.push(EvidenceRecord {
-                    evidence_id: format!("ev:lsp:call:{}->{}", site.caller_id, target_id),
-                    kind: "lsp".to_owned(),
-                    subject_cell_id: site.caller_id.clone(),
-                    target_cell_id: Some(target_id.clone()),
-                    confidence: LSP_CONFIDENCE,
-                    source_uri: format!("lsp://{server_name}"),
-                    witness_json: format!(
-                        "{{\"rel\":\"calls\",\"line\":{},\"def_line\":{def_line1},\"lsp\":\"{server_name}\"}}",
-                        line0 + 1
-                    ),
-                    recorded_at: now,
-                });
+            }
+            if all_external {
+                for cand_id in &site.candidate_callee_ids {
+                    refuted_pairs.push((site.caller_id.clone(), cand_id.clone()));
+                }
             }
         }
         client.did_close(&abs_path);
     }
-    records
+    (records, refuted_pairs)
 }
 
-/// Returns `true` when `lsp-resolve` produced zero records due to an LSP startup/init failure.
+/// Returns `true` when `lsp-resolve` produced zero records/clearances due to an LSP startup/init failure.
 #[must_use]
 pub fn has_lsp_startup_failure(report: &EvidenceSummaryReport) -> bool {
     report.record_count == 0
+        && report.cleared_possible_edges == 0
         && report.hotspots.iter().any(|h| {
             h.starts_with("lsp_spawn_failed:")
                 || h.starts_with("lsp_init_failed:")
@@ -494,6 +576,7 @@ pub fn run_lsp_disambiguation(
     let grouped = group_query_sites(db, &pairs)?;
     let mut notes = Vec::new();
     let mut all_records = Vec::new();
+    let mut all_refuted = Vec::new();
     for (family, files) in &grouped {
         let cmd_opt = match lsp_cmd {
             Some(raw) if !raw.trim().is_empty() => Some(parse_cmd_override(raw)),
@@ -506,16 +589,24 @@ pub fn run_lsp_disambiguation(
             ));
             continue;
         };
-        all_records.extend(query_family_with_lsp(
-            db, repo_root, family, &cmd_argv, files, now, &mut notes,
-        ));
+        let (recs, refuted) =
+            query_family_with_lsp(db, repo_root, family, &cmd_argv, files, now, &mut notes);
+        all_records.extend(recs);
+        all_refuted.extend(refuted);
     }
 
     for rec in &all_records {
         db.upsert_evidence_record(rec)?;
     }
-    let (promoted, cleared) =
+    let (promoted, cleared_promoted) =
         db.promote_verified_edges(space_id, "lsp", "codegraphen://lsp", &all_records)?;
+    let cleared_refuted = db.clear_refuted_possible_calls(space_id, &all_refuted)?;
+    if cleared_refuted > 0 {
+        notes.push(format!(
+            "lsp_refuted_external_calls: cleared {cleared_refuted} possible_calls edge(s) defined outside repo"
+        ));
+    }
+    let cleared = cleared_promoted + cleared_refuted;
 
     let mut distinct = BTreeSet::new();
     let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
