@@ -15,9 +15,12 @@ use crate::xiryu::{
     check_stale, resolve_code_ref_cell, sanitize_id_part, XiryuCodeRef, XiryuWitness,
     XIRYU_EVIDENCE_KIND,
 };
-use crate::xiryu_contract::{current_code_sha256, is_target_code_fresh, target_code_rel_path};
+pub use crate::xiryu_contract::build_xiryu_completion_candidates;
+use crate::xiryu_contract::{
+    compute_target_hashes, is_target_code_fresh, push_missing_stale_symbol_obstructions,
+    target_code_rel_path, TargetHashCache,
+};
 use higher_graphen_core::{Id, Provenance, Severity};
-use higher_graphen_reasoning::completion::{CompletionCandidate, MissingType, SuggestedStructure};
 use higher_graphen_reasoning::obstruction::{
     Obstruction, ObstructionExplanation, ObstructionType, RequiredResolution,
 };
@@ -62,6 +65,9 @@ pub struct XiryuDiffWitness {
     /// SHA-256 of the anchored target code file at ingest time (for code-only drift detection).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_code_sha256: Option<String>,
+    /// Normalized SHA-256 of the anchored symbol body (comment- and whitespace-insensitive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_symbol_sha256: Option<String>,
     /// Always `"unreviewed"` — ingesting `xiryu-diff/v1` never forges `ReviewStatus::Accepted`.
     pub review_status: String,
 }
@@ -99,6 +105,7 @@ pub fn parse_xiryu_diff_evidence(
         code_refs: code_refs.clone(),
         matched_ref: None,
         target_code_sha256: None,
+        target_symbol_sha256: None,
         review_status: "unreviewed".to_owned(),
     };
 
@@ -141,18 +148,21 @@ pub fn parse_xiryu_diff_evidence(
     }
 
     let mut out = Vec::with_capacity(code_refs.len());
+    let mut hash_cache = TargetHashCache::default();
     for (idx, cr) in code_refs.iter().enumerate() {
         let subject_cell_id = resolve_code_ref_cell(db, &indexed_files, repo_root.as_deref(), cr);
         let mut row_w = witness.clone();
         row_w.matched_ref = Some(cr.clone());
-        row_w.target_code_sha256 = target_code_rel_path(
+        let (file_sha, sym_sha) = compute_target_hashes(
             db,
             &indexed_files,
             repo_root.as_deref(),
             &subject_cell_id,
             Some(cr),
-        )
-        .and_then(|rel| current_code_sha256(&indexed_files, repo_root.as_deref(), &rel));
+            &mut hash_cache,
+        );
+        row_w.target_code_sha256 = file_sha;
+        row_w.target_symbol_sha256 = sym_sha;
         row_w.review_status = "unreviewed".to_owned();
         let witness_json = serde_json::to_string(&row_w).unwrap_or_else(|_| "{}".to_owned());
         out.push(EvidenceRecord {
@@ -201,6 +211,8 @@ pub fn collect_xiryu_contract_drift_obstructions(
     let mut code_fresh_verified_cells = BTreeSet::new();
     let mut code_stale_cells = BTreeSet::new();
     let mut code_ref_linked_cells = BTreeSet::new();
+    let mut missing_stale = BTreeMap::new();
+    let mut hash_cache = TargetHashCache::default();
 
     for rec in records {
         if let Ok(dw) = serde_json::from_str::<XiryuDiffWitness>(&rec.witness_json) {
@@ -217,9 +229,22 @@ pub fn collect_xiryu_contract_drift_obstructions(
                         &rec.subject_cell_id,
                         dw.matched_ref.as_ref(),
                         dw.target_code_sha256.as_deref(),
+                        dw.target_symbol_sha256.as_deref(),
+                        &mut hash_cache,
                     );
                 if dw.matched_ref.is_some() && !code_fresh {
                     code_stale_cells.insert(rec.subject_cell_id.clone());
+                    if let Some(rel) = target_code_rel_path(
+                        db,
+                        indexed_files,
+                        repo_root,
+                        &rec.subject_cell_id,
+                        dw.matched_ref.as_ref(),
+                    ) {
+                        missing_stale
+                            .entry(rec.subject_cell_id.clone())
+                            .or_insert(rel);
+                    }
                 }
                 if let Some(rel) = spec_fresh {
                     fresh_diff_spec_files.insert(rel.to_owned());
@@ -250,11 +275,24 @@ pub fn collect_xiryu_contract_drift_obstructions(
                     &rec.subject_cell_id,
                     ew.matched_ref.as_ref(),
                     ew.target_code_sha256.as_deref(),
+                    ew.target_symbol_sha256.as_deref(),
+                    &mut hash_cache,
                 );
             if ew.matched_ref.is_some() {
                 code_ref_linked_cells.insert(rec.subject_cell_id.clone());
                 if !code_fresh {
                     code_stale_cells.insert(rec.subject_cell_id.clone());
+                    if let Some(rel) = target_code_rel_path(
+                        db,
+                        indexed_files,
+                        repo_root,
+                        &rec.subject_cell_id,
+                        ew.matched_ref.as_ref(),
+                    ) {
+                        missing_stale
+                            .entry(rec.subject_cell_id.clone())
+                            .or_insert(rel);
+                    }
                 }
             }
             if ew.status == "VERIFIED"
@@ -460,6 +498,16 @@ pub fn collect_xiryu_contract_drift_obstructions(
         )?);
     }
 
+    push_missing_stale_symbol_obstructions(
+        db,
+        space_id,
+        &missing_stale,
+        &target_set,
+        &target_files,
+        &ctx_code,
+        prov,
+        &mut obstructions,
+    )?;
     Ok(obstructions)
 }
 
@@ -493,7 +541,7 @@ fn is_target_hit(
     target_set.contains(cell_id) || target_files.contains(cell_id)
 }
 
-fn build_drift_obstruction(
+pub(crate) fn build_drift_obstruction(
     space_id: &Id,
     direction: &str,
     cell_id: &str,
@@ -610,62 +658,6 @@ pub(crate) fn collect_unmodeled_caller_entry_obstructions(
         }
     }
     Ok(obstructions)
-}
-
-/// Builds `ReviewStatus::Unreviewed` completion candidates for custom `xiryu` obstructions.
-pub fn build_xiryu_completion_candidates(
-    space_id: &Id,
-    obstructions: &[Obstruction],
-) -> Result<Vec<CompletionCandidate>> {
-    let mut out = Vec::new();
-    for obs in obstructions {
-        let ObstructionType::Custom(ref kind) = obs.obstruction_type else {
-            continue;
-        };
-        let (missing_type, structure_type, action) = match kind.as_str() {
-            "unmodeled_code_boundary" => (
-                MissingType::Morphism,
-                "corresponds_to_or_evidence",
-                "Link a spec/DSFL or ingest fresh xiryu evidence",
-            ),
-            "stale_verification_evidence" => (
-                MissingType::Context,
-                "fresh_xiryu_evidence",
-                "Re-run xiryu check --json --evidence and re-ingest",
-            ),
-            "verification_violation" => (
-                MissingType::Cell,
-                "violation_fix_and_reverify",
-                "Inspect counterexample and fix spec or code",
-            ),
-            "asymmetric_contract_drift" => (
-                MissingType::Morphism,
-                "contract_alignment_and_reverify",
-                "Align code and spec changes and re-run xiryu diff/check",
-            ),
-            "unmodeled_caller_entry" => (
-                MissingType::Morphism,
-                "caller_entry_verification",
-                "Model this caller entry in xiryu spec or consolidate into the canonical path",
-            ),
-            _ => continue,
-        };
-        let suggested = SuggestedStructure::new(
-            structure_type,
-            format!("{action}: {}", obs.explanation.summary),
-        )?
-        .with_structure_id(Id::new(format!("suggested:{}", obs.id))?);
-        out.push(CompletionCandidate::new(
-            Id::new(format!("candidate:{}", obs.id))?,
-            space_id.clone(),
-            missing_type,
-            suggested,
-            vec![obs.id.clone()],
-            obs.explanation.summary.clone(),
-            obs.provenance.confidence,
-        )?);
-    }
-    Ok(out)
 }
 
 fn get_str_vec(val: &Value, key: &str) -> Vec<String> {

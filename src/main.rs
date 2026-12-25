@@ -370,7 +370,7 @@ enum Command {
         /// Action: `ingest`, `summary`, or `lsp-resolve`.
         #[arg(long, default_value = "summary")]
         action: String,
-        /// Format for `ingest`: `lcov`, `scip`, `scip-json`, `lsp-calls`, `witness`, or `xiryu`.
+        /// Format for `ingest`: `lcov`, `trace`, `scip`, `scip-json`, `lsp-calls`, `witness`, or `xiryu`.
         #[arg(long)]
         format: Option<String>,
         /// Input file path for `ingest`.

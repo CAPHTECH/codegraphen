@@ -297,6 +297,7 @@ pub fn format_impact(report: &ImpactReport) -> String {
             let _ = write!(out, "\n  {} [{}] ({sloc})", link.label, link.kind);
         }
     }
+    crate::boundary::append_boundaries_section(&mut out, &report.boundary_contracts, 16);
 
     if !report.obstructions.is_empty() {
         let _ = write!(out, "\nobstructions ({}):", report.obstructions.len());
@@ -725,6 +726,7 @@ pub fn format_diff_impact(report: &DiffImpactReport) -> String {
             let _ = write!(out, "\n  {line}");
         }
     }
+    crate::boundary::append_boundaries_section(&mut out, &report.boundary_contracts, 16);
     if !report.federated_callers.is_empty() {
         let _ = write!(
             out,
@@ -775,6 +777,7 @@ pub fn format_diff_impact_compact(report: &DiffImpactReport) -> String {
             let _ = write!(out, "\n  {line}");
         }
     }
+    crate::boundary::append_boundaries_section(&mut out, &report.boundary_contracts, 8);
     let _ = write!(out, "\nprod callers ({}):", report.prod_callers.len());
     if !report.prod_callers.is_empty() {
         let keep = report.prod_callers.len().min(10);
@@ -1158,20 +1161,13 @@ pub fn format_audit(report: &AuditReport) -> String {
         }
     }
     if let Some(ref math) = report.math_summary {
-        let _ = write!(
-            out,
-            "\nmath: hodge(grad={:.0}%, curl={:.0}%) | sheaf_h1={} | fca_groups={} | layer_violations={} | spec_links={} | evidence={}",
-            math.hodge_gradient_ratio * 100.0,
-            math.hodge_curl_ratio * 100.0,
-            math.sheaf_h1_dimension,
-            math.fca_clusters.len(),
-            math.layer_order_violations,
-            math.spec_pullback_matched,
-            math.evidence_count
-        );
+        let _ = write!(out, "\nmath: hodge(grad={:.0}%, curl={:.0}%) | sheaf_h1={} | fca_groups={} | layer_violations={} | spec_links={} | evidence={}", math.hodge_gradient_ratio * 100.0, math.hodge_curl_ratio * 100.0, math.sheaf_h1_dimension, math.fca_clusters.len(), math.layer_order_violations, math.spec_pullback_matched, math.evidence_count);
         for c in math.fca_clusters.iter().take(3) {
             let _ = write!(out, "\n  {c}");
         }
+    }
+    if let Some(ref a) = report.assurance {
+        let _ = write!(out, "\n{}", a.compact_line());
     }
     out
 }
@@ -1255,6 +1251,9 @@ pub fn format_evidence(report: &crate::model::EvidenceSummaryReport) -> String {
             report.promoted_edges, report.cleared_possible_edges
         );
     }
+    if let Some(ref a) = report.assurance {
+        let _ = write!(out, "\n{}", a.counts.compact_line());
+    }
     for h in report.hotspots.iter().take(15) {
         let _ = write!(out, "\n  {h}");
     }
@@ -1307,24 +1306,7 @@ fn append_grouped_edges(
     edges: &[RelationEdge],
     self_path: Option<&str>,
 ) {
-    if edges.is_empty() {
-        return;
-    }
-    let mut by_rel: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    for edge in edges {
-        let loc = match (edge.peer_path.as_deref(), edge.peer_line) {
-            (Some(p), Some(line)) if self_path == Some(p) => format!(":{line}"),
-            (Some(p), Some(line)) => format!("{p}:{line}"),
-            _ => "unresolved".to_owned(),
-        };
-        by_rel
-            .entry(edge.relation_type.as_str())
-            .or_default()
-            .push(format!("{} ({loc})", edge.peer_label));
-    }
-    for (rel, items) in by_rel {
-        let _ = write!(out, "\n{dir_label} {rel}: {}", items.join(", "));
-    }
+    crate::boundary::append_grouped_edges(out, dir_label, edges, self_path);
 }
 
 fn fmt_loc(path: Option<&str>, line: Option<usize>) -> String {

@@ -18,8 +18,7 @@ use crate::model::{
     TopologyDriftSummary, TopologyReport, WhyChain,
 };
 use crate::storage::CodeGraphDb;
-use higher_graphen_core::{Confidence, Id};
-use higher_graphen_evidence::confidence::EvidenceLikelihood;
+use higher_graphen_core::Id;
 use higher_graphen_reasoning::optimization::{
     solve_pareto_optimization, solve_submodular_knapsack, Objective, ObjectiveDirection,
     OptimizationCandidate, OptimizationProblem, SubmodularCandidate, SubmodularProblem,
@@ -1598,12 +1597,13 @@ fn load_and_store_evidence(
     } else {
         let raw = std::fs::read_to_string(path)?;
         match fmt {
-            "lcov" => parse_lcov_evidence(db, &raw, &uri, now)?,
+            "lcov" => crate::dynamic_evidence::parse_lcov_evidence(db, &raw, &uri, now)?,
+            "trace" => crate::dynamic_evidence::parse_trace_evidence(db, &raw, &uri, now)?,
             "scip-json" | "lsp-calls" | "witness" => parse_json_evidence(db, &raw, fmt, &uri, now)?,
             "xiryu" => crate::xiryu::parse_xiryu_evidence(db, &raw, &uri, now)?,
             other => {
                 return Err(CodeGraphenError::InvalidInput(format!(
-                    "unsupported evidence format {other:?}: expected lcov|scip|scip-json|lsp-calls|witness|xiryu"
+                    "unsupported evidence format {other:?}: expected lcov|trace|scip|scip-json|lsp-calls|witness|xiryu"
                 )));
             }
         }
@@ -1612,45 +1612,6 @@ fn load_and_store_evidence(
         db.upsert_evidence_record(rec)?;
     }
     Ok(records)
-}
-
-fn parse_lcov_evidence(
-    db: &CodeGraphDb,
-    raw: &str,
-    uri: &str,
-    now: i64,
-) -> Result<Vec<EvidenceRecord>> {
-    let mut out = Vec::new();
-    let mut current_file: Option<String> = None;
-    for line in raw.lines() {
-        if let Some(sf) = line.strip_prefix("SF:") {
-            current_file = Some(sf.trim().replace('\\', "/"));
-        } else if let Some(fn_hit) = line.strip_prefix("FNDA:") {
-            let Some((hits_s, fn_name)) = fn_hit.split_once(',') else {
-                continue;
-            };
-            let hits = hits_s.trim().parse::<u64>().unwrap_or(0);
-            if hits == 0 {
-                continue;
-            }
-            if let Ok(cell_id) = db.resolve_target_cell(fn_name.trim()) {
-                let lik = EvidenceLikelihood::new(Confidence::new(0.9)?, Confidence::new(0.2)?)?;
-                let conf =
-                    (lik.likelihood_ratio() / (lik.likelihood_ratio() + 1.0)).clamp(0.0, 1.0);
-                out.push(EvidenceRecord {
-                    evidence_id: format!("ev:lcov:{cell_id}"),
-                    kind: "lcov".to_owned(),
-                    subject_cell_id: cell_id,
-                    target_cell_id: None,
-                    confidence: conf,
-                    source_uri: current_file.clone().unwrap_or_else(|| uri.to_owned()),
-                    witness_json: format!("{{\"hits\":{hits}}}"),
-                    recorded_at: now,
-                });
-            }
-        }
-    }
-    Ok(out)
 }
 
 fn parse_json_evidence(
@@ -1703,39 +1664,4 @@ fn parse_json_evidence(
     Ok(out)
 }
 
-fn build_evidence_summary(
-    db: &CodeGraphDb,
-    action: &str,
-    count: usize,
-    limit: usize,
-    promoted_edges: usize,
-    cleared_possible_edges: usize,
-) -> Result<EvidenceSummaryReport> {
-    let records = db.list_evidence_records(limit.max(20))?;
-    let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
-    let mut syms = BTreeSet::new();
-    let mut hotspots = Vec::new();
-    for rec in records {
-        *by_kind.entry(rec.kind.clone()).or_insert(0) += 1;
-        syms.insert(rec.subject_cell_id.clone());
-        if hotspots.len() < limit.max(5) {
-            let label = db
-                .load_hop_node_meta(&rec.subject_cell_id, 0, "ev".into())
-                .map(|n| n.label)
-                .unwrap_or(rec.subject_cell_id);
-            hotspots.push(format!(
-                "[{}] {label} (conf={:.2})",
-                rec.kind, rec.confidence
-            ));
-        }
-    }
-    Ok(EvidenceSummaryReport {
-        action: action.to_owned(),
-        record_count: count,
-        distinct_symbols: syms.len(),
-        by_kind,
-        hotspots,
-        promoted_edges,
-        cleared_possible_edges,
-    })
-}
+use crate::assurance::build_evidence_summary;

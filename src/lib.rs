@@ -2,7 +2,11 @@
 //! built on HigherGraphen.
 
 pub mod analyzer;
+pub mod assurance;
+pub mod boundary;
+pub(crate) mod boundary_sql;
 pub mod config;
+pub mod dynamic_evidence;
 pub mod error;
 pub mod federation;
 pub mod format;
@@ -12,6 +16,7 @@ pub mod lsp;
 pub(crate) mod lsp_util;
 pub mod mcp;
 pub mod model;
+pub mod model_evidence;
 pub mod query;
 pub mod reasoning;
 pub mod scip;
@@ -23,6 +28,7 @@ pub mod worktree;
 pub mod xiryu;
 pub(crate) mod xiryu_contract;
 pub mod xiryu_diff;
+pub(crate) mod xiryu_symhash;
 
 pub use analyzer::{AnalyzerRegistry, LanguageAnalyzer};
 pub use config::{InvariantRuleConfig, RepoConfig};
