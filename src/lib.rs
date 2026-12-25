@@ -7,6 +7,7 @@ pub mod boundary;
 pub(crate) mod boundary_sql;
 pub mod config;
 pub mod dynamic_evidence;
+pub(crate) mod dynamic_parse;
 pub mod error;
 pub mod federation;
 pub mod format;
