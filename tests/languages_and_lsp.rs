@@ -397,6 +397,9 @@ while True:
     log.write(str(m) + "\n")
     log.flush()
     if m == "initialize":
+        init_opts = msg.get("params", {{}}).get("initializationOptions", {{}})
+        log.write("init_opts:" + json.dumps(init_opts, sort_keys=True) + "\n")
+        log.flush()
         send_msg({{"jsonrpc":"2.0","id":msg["id"],"result":{{"capabilities":{{"definitionProvider":True}}}}}})
     elif m == "initialized":
         send_msg({{"jsonrpc":"2.0","method":"$/progress","params":{{"token":"idx","value":{{"kind":"begin","title":"Indexing"}}}}}})
@@ -440,6 +443,13 @@ while True:
             "missing LSP method {expected}: {methods}"
         );
     }
+    let init_line = methods
+        .lines()
+        .find_map(|l| l.strip_prefix("init_opts:"))
+        .expect("init_opts logged");
+    let init_opts: Value = serde_json::from_str(init_line).expect("parse init_opts");
+    assert_eq!(init_opts["checkOnSave"], false);
+    assert_eq!(init_opts["cargo"]["buildScripts"]["enable"], false);
 
     // Verify DB invariants: custom:lsp, Unreviewed (NEVER Accepted), possible_calls cleared for A only.
     let conn = Connection::open(&db_path).expect("conn");
@@ -690,5 +700,298 @@ fn lsp_resolve_surfaces_stderr_install_hint_and_cli_exits_nonzero() {
     assert!(
         stdout.contains("rustup component add rust-analyzer"),
         "expected install hint on stdout:\n{stdout}"
+    );
+}
+
+#[test]
+fn lsp_refutes_external_calls_without_false_pruning() {
+    let dir = make_temp_dir("lsp_refute_external");
+    let db_path = dir.join("index.db");
+    write_file(
+        &dir,
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let src = "\
+pub struct LocalErr;
+impl LocalErr {
+    pub fn code(&self) -> i32 {
+        1
+    }
+}
+pub fn only_stdlib() {
+    let s = get_ext();
+    let _ = s.code();
+}
+pub fn mixed_calls(e: &LocalErr) {
+    let s = get_ext();
+    let _ = s.code();
+    let _ = e.code();
+}
+pub fn empty_lsp_answer() {
+    let s = get_ext();
+    let _ = s.code();
+}
+fn get_ext() -> std::process::ExitStatus {
+    std::process::Command::new(\"true\").status().unwrap()
+}
+";
+    write_file(&dir, "src/lib.rs", src);
+    sync_repository(&dir, &db_path, &AnalyzerRegistry::with_defaults()).expect("sync");
+
+    let conn = Connection::open(&db_path).expect("conn");
+    let find_id = |needle: &str| -> String {
+        conn.query_row(
+            "SELECT cell_id FROM hg_cells WHERE cell_id LIKE ?1 LIMIT 1",
+            rusqlite::params![format!("%{needle}%")],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| panic!("missing cell {needle}"))
+    };
+    let only_id = find_id("only_stdlib");
+    let mixed_id = find_id("mixed_calls");
+    let empty_id = find_id("empty_lsp_answer");
+    let local_code_id = find_id("LocalErr::code");
+    let count_poss = |from_id: &str| -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM hg_incidences i
+             JOIN hg_cells cf ON cf.cell_pk = i.from_pk
+             JOIN hg_cells ct ON ct.cell_pk = i.to_pk
+             WHERE i.relation_type = 'possible_calls' AND cf.cell_id = ?1 AND ct.cell_id = ?2",
+            rusqlite::params![from_id, local_code_id],
+            |r| r.get(0),
+        )
+        .expect("count poss")
+    };
+    assert!(count_poss(&only_id) >= 1);
+    assert!(count_poss(&mixed_id) >= 1);
+    assert!(count_poss(&empty_id) >= 1);
+    drop(conn);
+
+    let local_uri = format!(
+        "file://{}",
+        fs::canonicalize(dir.join("src/lib.rs"))
+            .expect("canon")
+            .to_string_lossy()
+            .replace('\\', "/")
+    );
+    let mock_path = dir.join("mock_refute_lsp.py");
+    let mock_py = format!(
+        r#"import json, sys
+LOCAL_URI = {local_uri:?}
+def read_msg():
+    cl = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        s = line.decode("ascii").strip()
+        if not s:
+            break
+        if s.lower().startswith("content-length:"):
+            cl = int(s.split(":", 1)[1].strip())
+    if cl is None:
+        return None
+    return json.loads(sys.stdin.buffer.read(cl).decode("utf-8"))
+def send_msg(obj):
+    data = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {{len(data)}}\r\n\r\n".encode("ascii") + data)
+    sys.stdout.buffer.flush()
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    m = msg.get("method")
+    if m == "initialize":
+        send_msg({{"jsonrpc":"2.0","id":msg["id"],"result":{{"capabilities":{{"definitionProvider":True}}}}}})
+    elif m == "textDocument/definition":
+        ln = msg["params"]["position"]["line"]
+        # line 8 (0-based): only_stdlib s.code() -> external stdlib URI
+        # line 12: mixed_calls s.code() -> external stdlib URI
+        # line 13: mixed_calls e.code() -> in-repo LocalErr::code (line 2)
+        # line 17: empty_lsp_answer s.code() -> []
+        if ln in (8, 12):
+            res = [{{"uri":"file:///external/rust-stdlib/process.rs","range":{{"start":{{"line":10,"character":0}},"end":{{"line":10,"character":4}}}}}}]
+        elif ln == 13:
+            res = [{{"uri":LOCAL_URI,"range":{{"start":{{"line":2,"character":4}},"end":{{"line":2,"character":8}}}}}}]
+        else:
+            res = []
+        send_msg({{"jsonrpc":"2.0","id":msg["id"],"result":res}})
+    elif m == "shutdown":
+        send_msg({{"jsonrpc":"2.0","id":msg["id"],"result":None}})
+    elif m == "exit":
+        break
+"#,
+        local_uri = local_uri
+    );
+    fs::write(&mock_path, mock_py).expect("write mock refute lsp");
+
+    let lsp_cmd = format!("python3 {}", mock_path.to_string_lossy());
+    let mut query = CodeGraphQuery::open(&db_path).expect("open query");
+    let report = query
+        .lsp_disambiguate(&dir, None, Some(&lsp_cmd), 20)
+        .expect("lsp refute run");
+    assert_eq!(report.promoted_edges, 1, "only mixed_calls should promote");
+    assert!(
+        report.cleared_possible_edges >= 2,
+        "expected cleared edges for only_stdlib and mixed_calls: {report:?}"
+    );
+    assert!(
+        report
+            .hotspots
+            .iter()
+            .any(|h| h.contains("lsp_refuted_external_calls")),
+        "expected refutation summary note: {:?}",
+        report.hotspots
+    );
+
+    let conn = Connection::open(&db_path).expect("conn2");
+    let count_poss = |from_id: &str| -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM hg_incidences i
+             JOIN hg_cells cf ON cf.cell_pk = i.from_pk
+             JOIN hg_cells ct ON ct.cell_pk = i.to_pk
+             WHERE i.relation_type = 'possible_calls' AND cf.cell_id = ?1 AND ct.cell_id = ?2",
+            rusqlite::params![from_id, local_code_id],
+            |r| r.get(0),
+        )
+        .expect("count poss")
+    };
+    let count_calls = |from_id: &str| -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM hg_incidences i
+             JOIN hg_cells cf ON cf.cell_pk = i.from_pk
+             JOIN hg_cells ct ON ct.cell_pk = i.to_pk
+             WHERE i.relation_type = 'calls' AND cf.cell_id = ?1 AND ct.cell_id = ?2",
+            rusqlite::params![from_id, local_code_id],
+            |r| r.get(0),
+        )
+        .expect("count calls")
+    };
+    assert_eq!(count_poss(&only_id), 0, "external-only call must be pruned");
+    assert_eq!(
+        count_calls(&only_id),
+        0,
+        "external-only call must not promote"
+    );
+    assert_eq!(count_poss(&mixed_id), 0, "mixed call promoted and cleared");
+    assert!(
+        count_calls(&mixed_id) >= 1,
+        "mixed call must keep/promote LocalErr::code"
+    );
+    let lsp_calls: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM hg_incidences i
+             JOIN hg_cells cf ON cf.cell_pk = i.from_pk
+             JOIN hg_cells ct ON ct.cell_pk = i.to_pk
+             WHERE i.relation_type = 'calls' AND i.source_kind = 'custom:lsp'
+               AND cf.cell_id = ?1 AND ct.cell_id = ?2",
+            rusqlite::params![mixed_id, local_code_id],
+            |r| r.get(0),
+        )
+        .expect("count lsp calls");
+    assert_eq!(lsp_calls, 1, "expected 1 custom:lsp edge for mixed_calls");
+    assert!(
+        count_poss(&empty_id) >= 1,
+        "empty LSP answer must NOT falsely refute possible_calls"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn lsp_drop_terminates_grandchild_process_group() {
+    let dir = make_temp_dir("lsp_pgid_kill");
+    let db_path = dir.join("index.db");
+    let pid_file = dir.join("grandchild.pid");
+    write_file(
+        &dir,
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &dir,
+        "src/lib.rs",
+        "pub trait Worker { fn run(&self); }\n\
+         pub struct A;\n\
+         impl Worker for A { fn run(&self) {} }\n\
+         pub struct B;\n\
+         impl Worker for B { fn run(&self) {} }\n\
+         pub fn caller(w: &dyn Worker) { w.run(); }\n",
+    );
+    sync_repository(&dir, &db_path, &AnalyzerRegistry::with_defaults()).expect("sync");
+
+    let mock_path = dir.join("mock_pgid_lsp.py");
+    let mock_py = format!(
+        r#"import json, subprocess, sys
+PID_FILE = {pid_file:?}
+grand = subprocess.Popen(["sleep", "60"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+with open(PID_FILE, "w") as f:
+    f.write(str(grand.pid))
+def read_msg():
+    cl = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        s = line.decode("ascii").strip()
+        if not s:
+            break
+        if s.lower().startswith("content-length:"):
+            cl = int(s.split(":", 1)[1].strip())
+    if cl is None:
+        return None
+    return json.loads(sys.stdin.buffer.read(cl).decode("utf-8"))
+def send_msg(obj):
+    data = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {{len(data)}}\r\n\r\n".encode("ascii") + data)
+    sys.stdout.buffer.flush()
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    m = msg.get("method")
+    if m == "initialize":
+        send_msg({{"jsonrpc":"2.0","id":msg["id"],"result":{{"capabilities":{{"definitionProvider":True}}}}}})
+    elif m == "textDocument/definition":
+        send_msg({{"jsonrpc":"2.0","id":msg["id"],"result":[]}})
+    elif m == "shutdown":
+        send_msg({{"jsonrpc":"2.0","id":msg["id"],"result":None}})
+    elif m == "exit":
+        break
+"#,
+        pid_file = pid_file.to_string_lossy().to_string()
+    );
+    fs::write(&mock_path, mock_py).expect("write mock pgid lsp");
+
+    let lsp_cmd = format!("python3 {}", mock_path.to_string_lossy());
+    let mut query = CodeGraphQuery::open(&db_path).expect("open query");
+    let _ = query
+        .lsp_disambiguate(&dir, None, Some(&lsp_cmd), 10)
+        .expect("lsp pgid run");
+
+    let gc_pid = fs::read_to_string(&pid_file)
+        .expect("read grandchild pid")
+        .trim()
+        .to_owned();
+    let mut alive = true;
+    for _ in 0..20 {
+        let ok = Command::new("kill")
+            .args(["-0", &gc_pid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            alive = false;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if alive {
+        let _ = Command::new("kill").args(["-KILL", &gc_pid]).status();
+    }
+    assert!(
+        !alive,
+        "grandchild process {gc_pid} survived LspClient drop"
     );
 }

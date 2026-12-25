@@ -2983,6 +2983,44 @@ impl CodeGraphDb {
         })?;
         Ok(result)
     }
+
+    /// Removes `possible_calls` incidences for `(src, dst)` pairs whose call sites were
+    /// deterministically refuted (e.g. LSP resolved every occurrence outside the repository).
+    pub fn clear_refuted_possible_calls(
+        &mut self,
+        space_id: &Id,
+        pairs: &[(String, String)],
+    ) -> Result<usize> {
+        let unique: BTreeSet<(&str, &str)> = pairs
+            .iter()
+            .map(|(s, d)| (s.as_str(), d.as_str()))
+            .collect();
+        if unique.is_empty() {
+            return Ok(0);
+        }
+        let cleared = self.store.with_transaction(|tx| {
+            let mut patch = SpacePatch::new(space_id.clone());
+            let mut count = 0usize;
+            for (src, dst) in unique {
+                let ids = load_possible_calls_between_conn(tx.connection(), space_id, src, dst)
+                    .map_err(|e| {
+                        higher_graphen_core::CoreError::storage_failure(
+                            "load_refuted_possible_calls",
+                            e.to_string(),
+                        )
+                    })?;
+                count += ids.len();
+                for pid in ids {
+                    patch = patch.remove_incidence(pid);
+                }
+            }
+            if count > 0 {
+                tx.apply_space_patch(patch)?;
+            }
+            Ok(count)
+        })?;
+        Ok(cleared)
+    }
 }
 
 const DBSP_TEST_REACH_MAX_DEPTH: usize = 6;

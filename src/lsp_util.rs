@@ -179,20 +179,22 @@ pub(crate) fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// Locates a 0-based `(line, utf16_col)` occurrence of a call to `callee` within `[start_line..=end_line]`.
-pub(crate) fn find_call_position(
+/// Locates all 0-based `(line, utf16_col)` occurrences of calls to `callee` within `[start_line..=end_line]`.
+/// Prefers explicit call sites (`callee(`); falls back to non-first-line identifier matches.
+pub(crate) fn find_call_positions(
     source: &str,
     start_line: usize,
     end_line: usize,
     callee: &str,
-) -> Option<(usize, usize)> {
+) -> Vec<(usize, usize)> {
     if callee.is_empty() {
-        return None;
+        return Vec::new();
     }
     let lines: Vec<&str> = source.lines().collect();
     let first_idx = start_line.saturating_sub(1);
     let last_idx = end_line.min(lines.len());
-    let mut fallback: Option<(usize, usize)> = None;
+    let mut calls = Vec::new();
+    let mut fallbacks = Vec::new();
     for (idx, line_text) in lines.iter().enumerate().take(last_idx).skip(first_idx) {
         let mut search_from = 0usize;
         while let Some(rel) = line_text[search_from..].find(callee) {
@@ -202,18 +204,20 @@ pub(crate) fn find_call_position(
             let right_ok = after >= line_text.len() || !is_ident_byte(line_text.as_bytes()[after]);
             if left_ok && right_ok {
                 let utf16_col = line_text[..pos].encode_utf16().count();
-                let tail = line_text[after..].trim_start();
-                if tail.starts_with('(') {
-                    return Some((idx, utf16_col));
-                }
-                if fallback.is_none() && idx > first_idx {
-                    fallback = Some((idx, utf16_col));
+                if line_text[after..].trim_start().starts_with('(') {
+                    calls.push((idx, utf16_col));
+                } else if idx > first_idx {
+                    fallbacks.push((idx, utf16_col));
                 }
             }
             search_from = after;
         }
     }
-    fallback
+    if calls.is_empty() {
+        fallbacks
+    } else {
+        calls
+    }
 }
 
 pub(crate) fn extract_definition_locations(result: &Value) -> Vec<(String, usize)> {
