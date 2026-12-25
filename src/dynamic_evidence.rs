@@ -50,7 +50,8 @@ pub fn parse_lcov_evidence(
     let mut by_id: BTreeMap<String, EvidenceRecord> = BTreeMap::new();
 
     for sec in sections {
-        let Some(matched) = match_indexed_file(&sec.file_path, &file_index) else {
+        let Some(matched) = match_indexed_file(&sec.file_path, repo_root.as_deref(), &file_index)
+        else {
             continue;
         };
         let syms = file_index.get(matched);

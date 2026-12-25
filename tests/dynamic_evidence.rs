@@ -1205,6 +1205,18 @@ end_of_record\n\
 SF:/proj/.venv/lib/python3.11/site-packages/pkg/mod.py\n\
 FN:1,py_vendor\n\
 FNDA:99,py_vendor\n\
+end_of_record\n\
+SF:/rustc/abc123/library/core/src/lib.rs\n\
+FN:1,covered_rust\n\
+FNDA:99,covered_rust\n\
+end_of_record\n\
+SF:/root/go/pkg/mod/example.com/mod@v1.0.0/src/lib.rs\n\
+FN:1,covered_rust\n\
+FNDA:99,covered_rust\n\
+end_of_record\n\
+SF:/usr/share/cargo/registry/foo-1.0/src/lib.rs\n\
+FN:1,covered_rust\n\
+FNDA:99,covered_rust\n\
 end_of_record\n",
     )
     .expect("write vendor lcov");
