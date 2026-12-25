@@ -37,12 +37,40 @@ confirmed targets (`source_kind: custom:lsp`, strictly
 `ReviewStatus::Unreviewed`, atomically clearing redundant `possible_calls`):
 
 ```sh
-# Auto-detect installed LSP server (rust-analyzer, clangd, gopls, jdtls, etc.)
+# Auto-detect installed LSP server per language family
+# (rust-analyzer, basedpyright-langserver/pyright-langserver,
+#  typescript-language-server, gopls, clangd, jdtls, etc.)
 codegraphen evidence --action lsp-resolve [--target <SYMBOL>]
 
-# Or specify an explicit LSP command
+# Or specify an explicit LSP command (bare known names auto-append --stdio where required)
 codegraphen evidence --action lsp-resolve --lsp-cmd "rust-analyzer"
 ```
+
+Only definitions resolving strictly **outside** `repo_root` are treated as
+external and allowed to refute `possible_calls` candidates; definitions under
+`repo_root` (including `.venv/` or `node_modules/`, which may contain a copy of
+the repository's own package) never auto-refute in-repo candidates. Note: live
+LSP integration testing currently covers `rust-analyzer` only; non-Rust servers
+are exercised via mock stdio LSP tests and command/family discovery checks.
+
+### Contract Drift, Boundary, Dynamic Evidence & Assurance Summary
+
+- **Symbol-scoped drift hashing (`target_symbol_sha256`)**: `xiryu` evidence
+  records a normalized symbol-body hash alongside the file-level
+  `target_code_sha256`, reducing false drift alerts from unrelated edits while
+  still detecting real changes to anchored symbols.
+- **SQL & Config boundary extraction**: Static extraction indexes database table
+  and configuration/environment boundary contracts (`boundary:db:*`,
+  `boundary:config:*`) to surface cross-boundary dependencies in impact and
+  contract queries.
+- **Dynamic evidence (`lcov` & JSONL `trace`)**: Ingest runtime coverage and
+  execution traces via `codegraphen evidence --action ingest --format lcov|trace
+  --path <FILE>` (keeping all ingested records `ReviewStatus::Unreviewed`).
+- **Assurance tier summary**: `codegraphen evidence --action summary` (and
+  `codegraphen audit` when evidence records exist) reports per-symbol
+  assurance tiers across formal proofs, bounded checks, dynamic/coverage hits,
+  unit-tested symbols, and unverified symbols, gated by freshness and violation
+  checks.
 
 ## Performance
 
@@ -237,6 +265,11 @@ cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.12.3
    `rm -rf .codegraphen` is required. Strict parse failures preserve the prior
    index and version until the broken file is fixed. (Git worktrees skip
    seeding from a stale main-worktree DB and rebuild cleanly.)
+
+   > **Upgrading from extractor `v14` → `v15`:** The automatic rebuild
+   > resets LSP-promoted `calls` edges back to `possible_calls`. Re-run
+   > `codegraphen evidence --action lsp-resolve` after upgrading if you rely on
+   > LSP-disambiguated call edges.
 
 4. **Update agent instructions (when new tools are added)**
    Refresh the `codegraphen` section in `CLAUDE.md`, `AGENTS.md`, or your
