@@ -107,6 +107,9 @@ pub struct XiryuWitness {
     /// Normalized SHA-256 of the anchored symbol body (comment- and whitespace-insensitive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_symbol_sha256: Option<String>,
+    /// Normalized SHA-256 of the whole anchored file (comment- and whitespace-insensitive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_file_norm_sha256: Option<String>,
     /// Always `"unreviewed"` — ingesting `xiryu` evidence never forges `ReviewStatus::Accepted`.
     pub review_status: String,
 }
@@ -205,7 +208,7 @@ pub fn parse_xiryu_evidence(
                 resolve_code_ref_cell(db, &indexed_files, repo_root.as_deref(), cr);
             let mut row_witness = witness.clone();
             row_witness.matched_ref = Some(cr.clone());
-            let (file_sha, sym_sha) = compute_target_hashes(
+            let (file_sha, sym_sha, norm_file_sha) = compute_target_hashes(
                 db,
                 &indexed_files,
                 repo_root.as_deref(),
@@ -215,6 +218,7 @@ pub fn parse_xiryu_evidence(
             );
             row_witness.target_code_sha256 = file_sha;
             row_witness.target_symbol_sha256 = sym_sha;
+            row_witness.target_file_norm_sha256 = norm_file_sha;
             row_witness.review_status = "unreviewed".to_owned();
             let witness_json =
                 serde_json::to_string(&row_witness).unwrap_or_else(|_| "{}".to_owned());
@@ -586,6 +590,7 @@ pub(crate) fn extract_witness(
         trace_check_status: None,
         target_code_sha256: None,
         target_symbol_sha256: None,
+        target_file_norm_sha256: None,
         review_status: "unreviewed".to_owned(),
     }
 }
@@ -636,14 +641,13 @@ pub(crate) fn resolve_code_ref_cell(
         .unwrap_or_else(|| format!("file:{norm}"))
 }
 
-pub(crate) fn check_stale(
+pub(crate) fn resolve_spec_rel_path(
     indexed_files: &BTreeMap<String, IndexedFileRecord>,
     repo_root: Option<&str>,
     rec: &EvidenceRecord,
     witness: &XiryuWitness,
-) -> Option<(String, String, String)> {
-    let expected = witness.spec_sha256.as_deref()?;
-    let rel_path = witness
+) -> Option<String> {
+    witness
         .spec
         .as_deref()
         .and_then(|s| match_indexed_path(indexed_files, repo_root, s))
@@ -653,7 +657,36 @@ pub(crate) fn check_stale(
                 .and_then(|t| t.strip_prefix("file:"))
                 .and_then(|s| match_indexed_path(indexed_files, repo_root, s))
         })
-        .or_else(|| match_indexed_path(indexed_files, repo_root, &rec.source_uri))?;
-    let file_rec = indexed_files.get(&rel_path)?;
+        .or_else(|| match_indexed_path(indexed_files, repo_root, &rec.source_uri))
+}
+
+pub(crate) fn check_stale(
+    indexed_files: &BTreeMap<String, IndexedFileRecord>,
+    repo_root: Option<&str>,
+    rec: &EvidenceRecord,
+    witness: &XiryuWitness,
+) -> Option<(String, String, String)> {
+    let expected = witness.spec_sha256.as_deref()?;
+    let Some(rel_path) = resolve_spec_rel_path(indexed_files, repo_root, rec, witness) else {
+        let label = witness
+            .spec
+            .as_deref()
+            .or_else(|| {
+                rec.target_cell_id
+                    .as_deref()
+                    .and_then(|t| t.strip_prefix("file:"))
+            })
+            .unwrap_or(rec.source_uri.as_str());
+        return Some((label.to_owned(), expected.to_owned(), "missing".to_owned()));
+    };
+    if let Some(root) = repo_root {
+        let rp = std::path::Path::new(root);
+        if rp.is_dir() && !rp.join(&rel_path).is_file() {
+            return Some((rel_path, expected.to_owned(), "missing".to_owned()));
+        }
+    }
+    let Some(file_rec) = indexed_files.get(&rel_path) else {
+        return Some((rel_path, expected.to_owned(), "missing".to_owned()));
+    };
     (file_rec.sha256 != expected).then(|| (rel_path, expected.to_owned(), file_rec.sha256.clone()))
 }
