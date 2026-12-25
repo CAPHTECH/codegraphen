@@ -948,7 +948,6 @@ pub fn audit_repository_with_config(
         &prod_callables,
         &prov,
     )?);
-
     let mut completion_candidates = derive_completions(
         space_id,
         &obstructions,
@@ -963,7 +962,7 @@ pub fn audit_repository_with_config(
     let spec_targets: Vec<String> = prod_callables.iter().take(20).cloned().collect();
     let spec_correspondences = hg_advanced::compute_spec_correspondences(db, &spec_targets)?;
     let math_summary = crate::hg_math_cmd::compute_audit_math_summary(db, space_id).ok();
-
+    let assurance = crate::assurance::compute_audit_assurance(db)?;
     Ok(AuditReport {
         space_id: space_id.as_str().to_owned(),
         checked_cells: report.input_cell_count,
@@ -976,6 +975,7 @@ pub fn audit_repository_with_config(
         invariant_violations,
         spec_correspondences,
         math_summary,
+        assurance,
     })
 }
 

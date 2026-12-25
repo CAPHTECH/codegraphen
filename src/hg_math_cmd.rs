@@ -1664,39 +1664,4 @@ fn parse_json_evidence(
     Ok(out)
 }
 
-fn build_evidence_summary(
-    db: &CodeGraphDb,
-    action: &str,
-    count: usize,
-    limit: usize,
-    promoted_edges: usize,
-    cleared_possible_edges: usize,
-) -> Result<EvidenceSummaryReport> {
-    let records = db.list_evidence_records(limit.max(20))?;
-    let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
-    let mut syms = BTreeSet::new();
-    let mut hotspots = Vec::new();
-    for rec in records {
-        *by_kind.entry(rec.kind.clone()).or_insert(0) += 1;
-        syms.insert(rec.subject_cell_id.clone());
-        if hotspots.len() < limit.max(5) {
-            let label = db
-                .load_hop_node_meta(&rec.subject_cell_id, 0, "ev".into())
-                .map(|n| n.label)
-                .unwrap_or(rec.subject_cell_id);
-            hotspots.push(format!(
-                "[{}] {label} (conf={:.2})",
-                rec.kind, rec.confidence
-            ));
-        }
-    }
-    Ok(EvidenceSummaryReport {
-        action: action.to_owned(),
-        record_count: count,
-        distinct_symbols: syms.len(),
-        by_kind,
-        hotspots,
-        promoted_edges,
-        cleared_possible_edges,
-    })
-}
+use crate::assurance::build_evidence_summary;

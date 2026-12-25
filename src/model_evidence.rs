@@ -46,4 +46,7 @@ pub struct EvidenceSummaryReport {
     /// Count of ambiguous `possible_calls` edges cleared by SCIP promotion.
     #[serde(default)]
     pub cleared_possible_edges: usize,
+    /// Per-symbol assurance heatmap summary (for `action = "summary"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assurance: Option<crate::assurance::AssuranceSummary>,
 }

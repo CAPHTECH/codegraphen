@@ -1,0 +1,608 @@
+//! Integration tests for Axis D:
+//! - D1: Per-symbol Assurance Heatmap (freshness, violation gate, `audit` gating, no truncation)
+//! - D2: Multi-Language LSP selection, initialization options, dep-path pruning, and live probe
+
+use codegraphen::assurance::{compute_assurance_heatmap, AssuranceTier};
+use codegraphen::lsp::{detect_installed_lsp_servers, server_family_for_name};
+use codegraphen::{sync_repository, AnalyzerRegistry, CodeGraphDb, CodeGraphQuery, EvidenceRecord};
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn make_temp_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("codegraphen_axis_d_{tag}_{nanos}"));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn write_file(root: &Path, rel: &str, contents: &str) {
+    let path = root.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent");
+    }
+    fs::write(path, contents).expect("write file");
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn find_cell_id(db_path: &Path, needle: &str) -> String {
+    let conn = Connection::open(db_path).expect("open conn");
+    conn.query_row(
+        "SELECT cell_id FROM hg_cells WHERE cell_id LIKE ?1 AND cell_type IN ('code.function', 'code.method') LIMIT 1",
+        rusqlite::params![format!("%{needle}%")],
+        |r| r.get(0),
+    )
+    .unwrap_or_else(|_| panic!("missing cell matching {needle}"))
+}
+
+fn make_xiryu_rec(
+    id: &str,
+    subject_cell_id: &str,
+    spec: &str,
+    spec_sha256: &str,
+    target_code_sha256: Option<&str>,
+    status: &str,
+    scope_kind: &str,
+) -> EvidenceRecord {
+    let witness = json!({
+        "schema": "xiryu-evidence/v1",
+        "spec": spec,
+        "status": status,
+        "scope_kind": scope_kind,
+        "spec_sha256": spec_sha256,
+        "target_code_sha256": target_code_sha256,
+        "kernel_certified": scope_kind == "unbounded_proof",
+        "code_refs": [],
+        "review_status": "unreviewed"
+    });
+    EvidenceRecord {
+        evidence_id: id.to_owned(),
+        kind: "xiryu".to_owned(),
+        subject_cell_id: subject_cell_id.to_owned(),
+        target_cell_id: Some(format!("file:{spec}")),
+        confidence: 0.9,
+        source_uri: spec.to_owned(),
+        witness_json: witness.to_string(),
+        recorded_at: 100,
+    }
+}
+
+#[test]
+fn d1_assurance_heatmap_orders_tiers_and_blocks_stale_or_violated_proofs() {
+    let dir = make_temp_dir("d1_tiers");
+    let db_path = dir.join("index.db");
+    let spec_text = "state S { x: 0..10 }\naction inc() { x' = x }\n";
+    let code_text = "\
+pub fn f_unbounded() {}
+pub fn f_bounded() {}
+pub fn f_stale_spec() {}
+pub fn f_stale_code() {}
+pub fn f_violated() {}
+pub fn f_dynamic() {}
+pub fn f_zero_cov_and_scip() {}
+pub fn f_tested() {}
+pub fn f_unverified() {}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn covers_f_tested() {
+        f_tested();
+        f_stale_spec();
+    }
+}
+";
+    write_file(&dir, "specs/demo.xry", spec_text);
+    write_file(&dir, "src/lib.rs", code_text);
+    sync_repository(&dir, &db_path, &AnalyzerRegistry::with_defaults()).expect("sync");
+
+    let spec_sha = sha256_hex(spec_text.as_bytes());
+    let code_sha = sha256_hex(code_text.as_bytes());
+    let db = CodeGraphDb::open(&db_path).expect("open db");
+
+    let id_unb = find_cell_id(&db_path, "f_unbounded");
+    let id_bnd = find_cell_id(&db_path, "f_bounded");
+    let id_ss = find_cell_id(&db_path, "f_stale_spec");
+    let id_sc = find_cell_id(&db_path, "f_stale_code");
+    let id_vio = find_cell_id(&db_path, "f_violated");
+    let id_dyn = find_cell_id(&db_path, "f_dynamic");
+    let id_zero = find_cell_id(&db_path, "f_zero_cov_and_scip");
+    let id_tst = find_cell_id(&db_path, "f_tested");
+    let id_unv = find_cell_id(&db_path, "f_unverified");
+
+    // 1. Fresh unbounded_proof -> unbounded_proof
+    db.upsert_evidence_record(&make_xiryu_rec(
+        "ev:1",
+        &id_unb,
+        "specs/demo.xry",
+        &spec_sha,
+        Some(&code_sha),
+        "VERIFIED",
+        "unbounded_proof",
+    ))
+    .expect("upsert");
+    // 2. Fresh bounded_check -> bounded_check
+    db.upsert_evidence_record(&make_xiryu_rec(
+        "ev:2",
+        &id_bnd,
+        "specs/demo.xry",
+        &spec_sha,
+        Some(&code_sha),
+        "VERIFIED",
+        "bounded_check",
+    ))
+    .expect("upsert");
+    // 3. Stale spec_sha256 -> MUST NOT count as unbounded_proof; reached by test -> unit_tested
+    db.upsert_evidence_record(&make_xiryu_rec(
+        "ev:3",
+        &id_ss,
+        "specs/demo.xry",
+        "0000000000000000",
+        Some(&code_sha),
+        "VERIFIED",
+        "unbounded_proof",
+    ))
+    .expect("upsert");
+    // 4. Stale target_code_sha256 + lcov hits=2 -> MUST NOT count as unbounded_proof; falls back to dynamic_verified
+    db.upsert_evidence_record(&make_xiryu_rec(
+        "ev:4",
+        &id_sc,
+        "specs/demo.xry",
+        &spec_sha,
+        Some("deadbeefdeadbeef"),
+        "VERIFIED",
+        "unbounded_proof",
+    ))
+    .expect("upsert");
+    db.upsert_evidence_record(&EvidenceRecord {
+        evidence_id: "ev:4:lcov".to_owned(),
+        kind: "lcov".to_owned(),
+        subject_cell_id: id_sc.clone(),
+        target_cell_id: None,
+        confidence: 0.85,
+        source_uri: "lcov.info".to_owned(),
+        witness_json: r#"{"hits":2}"#.to_owned(),
+        recorded_at: 100,
+    })
+    .expect("upsert");
+    // 5. Fresh unbounded_proof PLUS non-stale VIOLATION -> blocked from proof tier!
+    db.upsert_evidence_record(&make_xiryu_rec(
+        "ev:5:ok",
+        &id_vio,
+        "specs/demo.xry",
+        &spec_sha,
+        Some(&code_sha),
+        "VERIFIED",
+        "unbounded_proof",
+    ))
+    .expect("upsert");
+    db.upsert_evidence_record(&make_xiryu_rec(
+        "ev:5:vio",
+        &id_vio,
+        "specs/demo.xry",
+        &spec_sha,
+        Some(&code_sha),
+        "VIOLATION",
+        "single_trace",
+    ))
+    .expect("upsert");
+    // 6. Dynamic coverage hit -> dynamic_verified
+    db.upsert_evidence_record(&EvidenceRecord {
+        evidence_id: "ev:6".to_owned(),
+        kind: "lcov".to_owned(),
+        subject_cell_id: id_dyn.clone(),
+        target_cell_id: None,
+        confidence: 0.85,
+        source_uri: "lcov.info".to_owned(),
+        witness_json: r#"{"hits":5}"#.to_owned(),
+        recorded_at: 100,
+    })
+    .expect("upsert");
+    // 7. Zero-hit coverage + SCIP static evidence -> MUST stay unverified
+    db.upsert_evidence_record(&EvidenceRecord {
+        evidence_id: "ev:7:cov".to_owned(),
+        kind: "coverage".to_owned(),
+        subject_cell_id: id_zero.clone(),
+        target_cell_id: None,
+        confidence: 0.5,
+        source_uri: "lcov.info".to_owned(),
+        witness_json: r#"{"hits":0}"#.to_owned(),
+        recorded_at: 100,
+    })
+    .expect("upsert");
+    db.upsert_evidence_record(&EvidenceRecord {
+        evidence_id: "ev:7:scip".to_owned(),
+        kind: "scip".to_owned(),
+        subject_cell_id: id_zero.clone(),
+        target_cell_id: Some(id_dyn.clone()),
+        confidence: 0.99,
+        source_uri: "index.scip".to_owned(),
+        witness_json: r#"{}"#.to_owned(),
+        recorded_at: 100,
+    })
+    .expect("upsert");
+    drop(db);
+
+    let db = CodeGraphDb::open(&db_path).expect("reopen");
+    let (counts, entries) = compute_assurance_heatmap(&db).expect("heatmap");
+    let tier_of = |cid: &str| -> AssuranceTier {
+        entries
+            .iter()
+            .find(|e| e.cell_id == cid)
+            .unwrap_or_else(|| panic!("missing entry for {cid}"))
+            .tier
+    };
+
+    assert_eq!(tier_of(&id_unb), AssuranceTier::UnboundedProof);
+    assert_eq!(tier_of(&id_bnd), AssuranceTier::BoundedCheck);
+    assert_eq!(tier_of(&id_ss), AssuranceTier::UnitTested);
+    assert_eq!(tier_of(&id_sc), AssuranceTier::DynamicVerified);
+    assert_eq!(tier_of(&id_vio), AssuranceTier::Unverified);
+    assert_eq!(tier_of(&id_dyn), AssuranceTier::DynamicVerified);
+    assert_eq!(tier_of(&id_zero), AssuranceTier::Unverified);
+    assert_eq!(tier_of(&id_tst), AssuranceTier::UnitTested);
+    assert_eq!(tier_of(&id_unv), AssuranceTier::Unverified);
+
+    assert_eq!(counts.total_symbols, 9);
+    assert_eq!(counts.unbounded_proof, 1);
+    assert_eq!(counts.bounded_check, 1);
+    assert_eq!(counts.dynamic_verified, 2);
+    assert_eq!(counts.unit_tested, 2);
+    assert_eq!(counts.unverified, 3);
+    assert_eq!(counts.stale_proofs, 2);
+    assert_eq!(counts.violated_proofs, 1);
+    assert_eq!(
+        counts.unbounded_proof
+            + counts.bounded_check
+            + counts.dynamic_verified
+            + counts.unit_tested
+            + counts.unverified,
+        counts.total_symbols
+    );
+
+    // Unsynced spec edit on disk MUST immediately invalidate fresh unbounded_proof!
+    write_file(&dir, "specs/demo.xry", "state S { x: 0..20 }\n");
+    let (after_edit, _) = compute_assurance_heatmap(&db).expect("heatmap after edit");
+    assert_eq!(after_edit.unbounded_proof, 0);
+    assert_eq!(after_edit.bounded_check, 0);
+    drop(db);
+
+    // Surface compactly in `evidence --action summary` and `audit` (when evidence exists).
+    let bin = env!("CARGO_BIN_EXE_codegraphen");
+    let ev_out = Command::new(bin)
+        .args([
+            "--repo",
+            dir.to_str().expect("dir"),
+            "--db",
+            db_path.to_str().expect("db"),
+            "--json",
+            "evidence",
+            "--action",
+            "summary",
+        ])
+        .output()
+        .expect("evidence summary");
+    assert!(ev_out.status.success());
+    let ev_json: Value = serde_json::from_slice(&ev_out.stdout).expect("ev json");
+    assert_eq!(ev_json["assurance"]["counts"]["total_symbols"], 9);
+    assert_eq!(ev_json["assurance"]["counts"]["unbounded_proof"], 0);
+    assert!(
+        ev_json["assurance"]["counts"]["stale_proofs"]
+            .as_u64()
+            .unwrap()
+            >= 2
+    );
+
+    let aud_out = Command::new(bin)
+        .args([
+            "--repo",
+            dir.to_str().expect("dir"),
+            "--db",
+            db_path.to_str().expect("db"),
+            "--json",
+            "audit",
+        ])
+        .output()
+        .expect("audit");
+    assert!(aud_out.status.success());
+    let aud_json: Value = serde_json::from_slice(&aud_out.stdout).expect("audit json");
+    assert_eq!(aud_json["assurance"]["total_symbols"], 9);
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn d1_audit_omits_assurance_without_evidence_and_no_20_record_truncation() {
+    let dir = make_temp_dir("d1_gate_trunc");
+    let db_path = dir.join("index.db");
+    let mut code = String::new();
+    for i in 0..25 {
+        code.push_str(&format!("pub fn fn_{i:02}() {{}}\n"));
+    }
+    write_file(&dir, "src/lib.rs", &code);
+    write_file(&dir, "specs/s.xry", "state S { x: 0..1 }\n");
+    sync_repository(&dir, &db_path, &AnalyzerRegistry::with_defaults()).expect("sync");
+
+    // 1. Zero evidence records -> `audit` omits `assurance` completely (zero bloat!).
+    let bin = env!("CARGO_BIN_EXE_codegraphen");
+    let aud_empty = Command::new(bin)
+        .args([
+            "--repo",
+            dir.to_str().expect("dir"),
+            "--db",
+            db_path.to_str().expect("db"),
+            "--json",
+            "audit",
+        ])
+        .output()
+        .expect("audit empty");
+    assert!(aud_empty.status.success());
+    let aud_json: Value = serde_json::from_slice(&aud_empty.stdout).expect("json");
+    assert!(
+        aud_json.get("assurance").is_none(),
+        "audit must omit assurance when no evidence records exist: {aud_json}"
+    );
+    let aud_txt = Command::new(bin)
+        .args([
+            "--repo",
+            dir.to_str().expect("dir"),
+            "--db",
+            db_path.to_str().expect("db"),
+            "audit",
+        ])
+        .output()
+        .expect("audit txt");
+    assert!(
+        !String::from_utf8_lossy(&aud_txt.stdout).contains("assurance:"),
+        "text audit must omit assurance line when no evidence records exist"
+    );
+
+    // 1b. Zero evidence records -> `evidence --action summary` omits `attention`/`verified` noise.
+    let ev_empty = Command::new(bin)
+        .args([
+            "--repo",
+            dir.to_str().expect("dir"),
+            "--db",
+            db_path.to_str().expect("db"),
+            "--json",
+            "evidence",
+            "--action",
+            "summary",
+        ])
+        .output()
+        .expect("ev empty");
+    assert!(ev_empty.status.success());
+    let ev_empty_json: Value = serde_json::from_slice(&ev_empty.stdout).expect("ev json");
+    assert_eq!(ev_empty_json["assurance"]["counts"]["total_symbols"], 25);
+    assert!(
+        ev_empty_json["assurance"].get("attention").is_none(),
+        "0-evidence summary must omit alphabetical attention noise: {ev_empty_json}"
+    );
+
+    // 2. Insert 25 unbounded_proof records -> verify all 25 counted (no LIMIT 20 truncation)
+    //    in both `assurance.counts` and `by_kind` / `distinct_symbols`.
+    let spec_sha = sha256_hex(b"state S { x: 0..1 }\n");
+    let code_sha = sha256_hex(code.as_bytes());
+    let db = CodeGraphDb::open(&db_path).expect("open");
+    for i in 0..25 {
+        let cid = find_cell_id(&db_path, &format!("fn_{i:02}"));
+        db.upsert_evidence_record(&make_xiryu_rec(
+            &format!("ev:fn:{i:02}"),
+            &cid,
+            "specs/s.xry",
+            &spec_sha,
+            Some(&code_sha),
+            "VERIFIED",
+            "unbounded_proof",
+        ))
+        .expect("upsert");
+    }
+    let (counts, _) = compute_assurance_heatmap(&db).expect("heatmap");
+    assert_eq!(counts.total_symbols, 25);
+    assert_eq!(counts.unbounded_proof, 25);
+    drop(db);
+
+    let ev_full = Command::new(bin)
+        .args([
+            "--repo",
+            dir.to_str().expect("dir"),
+            "--db",
+            db_path.to_str().expect("db"),
+            "--json",
+            "evidence",
+            "--action",
+            "summary",
+        ])
+        .output()
+        .expect("ev full");
+    assert!(ev_full.status.success());
+    let ev_full_json: Value = serde_json::from_slice(&ev_full.stdout).expect("ev full json");
+    assert_eq!(ev_full_json["by_kind"]["xiryu"], 25);
+    assert_eq!(ev_full_json["distinct_symbols"], 25);
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn d2_multi_lang_explicit_server_filtering_and_dep_path_refutation() {
+    let dir = make_temp_dir("d2_multilang");
+    let db_path = dir.join("index.db");
+    write_file(
+        &dir,
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &dir,
+        "src/lib.rs",
+        "pub struct A;\nimpl A { pub fn run(&self) {} }\n\
+         pub struct B;\nimpl B { pub fn run(&self) {} }\n\
+         pub fn rust_caller(a: &A) { a.run(); }\n",
+    );
+    write_file(
+        &dir,
+        "app/service.py",
+        "class WorkerA:\n    def execute(self):\n        return 1\n\
+         class WorkerB:\n    def execute(self):\n        return 2\n\
+         def py_caller(w):\n    return w.execute()\n",
+    );
+    write_file(
+        &dir,
+        ".venv/lib/python3.12/site-packages/ext.py",
+        "def execute():\n    return 9\n",
+    );
+    sync_repository(&dir, &db_path, &AnalyzerRegistry::with_defaults()).expect("sync");
+
+    // Explicit bare server matching wrong language family reports unavailable cleanly.
+    let mut query = CodeGraphQuery::open(&db_path).expect("query");
+    let mismatch = query
+        .lsp_disambiguate(&dir, None, Some("gopls"), 20)
+        .expect("mismatch graceful");
+    assert_eq!(mismatch.record_count, 0);
+    let notes = mismatch.hotspots.join("\n");
+    assert!(
+        notes.contains("lsp_skipped_family:") && notes.contains("lsp_unavailable:go:"),
+        "expected family mismatch diagnostics: {notes}"
+    );
+    assert_eq!(server_family_for_name("pyright-langserver"), Some("python"));
+
+    // Verify mock LSP sees workspaceFolders + language-specific initializationOptions
+    // and refutes unindexed `.venv/...` dependency path inside repo_root.
+    let init_log = dir.join("init_log.json");
+    let venv_uri = format!(
+        "file://{}",
+        fs::canonicalize(dir.join(".venv/lib/python3.12/site-packages/ext.py"))
+            .expect("canon")
+            .to_string_lossy()
+            .replace('\\', "/")
+    );
+    let mock_path = dir.join("mock_multi_lsp.py");
+    let mock_py = format!(
+        r#"import json, sys
+LOG = {init_log:?}
+VENV_URI = {venv_uri:?}
+def read_msg():
+    cl = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line: return None
+        s = line.decode("ascii").strip()
+        if not s: break
+        if s.lower().startswith("content-length:"): cl = int(s.split(":", 1)[1].strip())
+    if cl is None: return None
+    return json.loads(sys.stdin.buffer.read(cl).decode("utf-8"))
+def send_msg(obj):
+    data = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {{len(data)}}\r\n\r\n".encode("ascii") + data)
+    sys.stdout.buffer.flush()
+while True:
+    msg = read_msg()
+    if msg is None: break
+    m = msg.get("method")
+    if m == "initialize":
+        with open(LOG, "a") as f:
+            f.write(json.dumps(msg["params"]) + "\n")
+        send_msg({{"jsonrpc":"2.0","id":msg["id"],"result":{{"capabilities":{{"definitionProvider":True}}}}}})
+    elif m == "textDocument/definition":
+        uri = msg["params"]["textDocument"]["uri"]
+        if uri.endswith(".py"):
+            res = [{{"uri": VENV_URI, "range": {{"start": {{"line": 0, "character": 4}}, "end": {{"line": 0, "character": 11}}}}}}]
+        else:
+            res = []
+        send_msg({{"jsonrpc":"2.0","id":msg["id"],"result":res}})
+    elif m == "shutdown":
+        send_msg({{"jsonrpc":"2.0","id":msg["id"],"result":None}})
+    elif m == "exit":
+        break
+"#,
+        init_log = init_log.to_string_lossy(),
+        venv_uri = venv_uri,
+    );
+    fs::write(&mock_path, mock_py).expect("write mock");
+
+    let lsp_cmd = format!("python3 {}", mock_path.to_string_lossy());
+    let report = query
+        .lsp_disambiguate(&dir, None, Some(&lsp_cmd), 20)
+        .expect("mock multi lsp run");
+    let log_text = fs::read_to_string(&init_log).expect("read init log");
+    let lines: Vec<Value> = log_text
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("init json"))
+        .collect();
+    assert!(!lines.is_empty());
+    assert!(lines.iter().all(|p| p["workspaceFolders"].is_array()));
+    // At least one non-rust init received empty `{}` initializationOptions.
+    assert!(
+        lines
+            .iter()
+            .any(|p| p["initializationOptions"] == json!({})),
+        "expected empty init options for non-rust server: {lines:?}"
+    );
+    assert!(
+        report.cleared_possible_edges >= 1,
+        "expected .venv dependency call to be refuted: {report:?}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn d2_live_rust_analyzer_probe_if_installed() {
+    let installed = detect_installed_lsp_servers();
+    if !installed.iter().any(|(_, bin)| *bin == "rust-analyzer") {
+        eprintln!("rust-analyzer not installed; skipping live D2 probe");
+        return;
+    }
+    let dir = make_temp_dir("d2_live_ra");
+    let db_path = dir.join("index.db");
+    write_file(
+        &dir,
+        "Cargo.toml",
+        "[package]\nname = \"live_ra_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &dir,
+        "src/lib.rs",
+        "pub struct LocalErr;\n\
+         impl LocalErr { pub fn code(&self) -> i32 { 1 } }\n\
+         pub struct OtherErr;\n\
+         impl OtherErr { pub fn code(&self) -> i32 { 2 } }\n\
+         pub fn call_local(e: &LocalErr) -> i32 { e.code() }\n\
+         pub fn call_ext() -> Option<i32> { std::process::Command::new(\"true\").status().ok().and_then(|s| s.code()) }\n",
+    );
+    sync_repository(&dir, &db_path, &AnalyzerRegistry::with_defaults()).expect("sync");
+
+    let mut query = CodeGraphQuery::open(&db_path).expect("open query");
+    let t0 = std::time::Instant::now();
+    let report = query
+        .lsp_disambiguate(&dir, None, None, 10)
+        .expect("live rust-analyzer");
+    let elapsed_ms = t0.elapsed().as_millis();
+    eprintln!(
+        "live rust-analyzer: elapsed_ms={elapsed_ms} records={} promoted={} cleared={} hotspots={:?}",
+        report.record_count, report.promoted_edges, report.cleared_possible_edges, report.hotspots
+    );
+    assert!(
+        !codegraphen::lsp::has_lsp_startup_failure(&report),
+        "live rust-analyzer failed to start: {report:?}"
+    );
+    assert!(
+        report.promoted_edges >= 1
+            || report.cleared_possible_edges >= 1
+            || report.record_count >= 1,
+        "expected rust-analyzer to resolve or refute ambiguous code() calls: {report:?}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}

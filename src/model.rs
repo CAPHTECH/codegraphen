@@ -740,6 +740,9 @@ pub struct AuditReport {
     /// Mathematical health summary (Hodge, FCA, Sheaf H^1, Pullback, order monotonicity).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub math_summary: Option<AuditMathSummary>,
+    /// Compact assurance tier counts when `evidence_records` is non-empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assurance: Option<crate::assurance::AssuranceCounts>,
 }
 
 /// Top value-of-information observation recommended to resolve uncertainty fastest.

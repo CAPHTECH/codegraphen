@@ -2,6 +2,7 @@
 //! built on HigherGraphen.
 
 pub mod analyzer;
+pub mod assurance;
 pub mod boundary;
 pub(crate) mod boundary_sql;
 pub mod config;
