@@ -204,7 +204,7 @@ cargo binstall codegraphen
 cargo install codegraphen
 
 # From GitHub
-cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.11.1
+cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.12.0
 ```
 
 ## Upgrading
