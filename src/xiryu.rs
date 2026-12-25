@@ -9,6 +9,9 @@ use crate::error::{CodeGraphenError, Result};
 use crate::hg_math_cmd::{infer_effect_bits, EFFECT_DB, EFFECT_IO};
 use crate::model::EvidenceRecord;
 use crate::storage::{CodeGraphDb, IndexedFileRecord};
+pub(crate) use crate::xiryu_contract::{
+    current_code_sha256, match_indexed_path, normalize_path, target_code_rel_path,
+};
 pub use crate::xiryu_diff::build_xiryu_completion_candidates;
 use higher_graphen_core::{Id, Provenance, Severity};
 use higher_graphen_reasoning::obstruction::{
@@ -85,6 +88,21 @@ pub struct XiryuWitness {
     /// Specific code reference anchored by this row (when `code_refs` is non-empty).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_ref: Option<XiryuCodeRef>,
+    /// Optional contract name from `xiryu-contract-evidence/v1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<String>,
+    /// Optional diff verdict from `xiryu-contract-evidence/v1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_status: Option<String>,
+    /// Optional judgment verdict from `xiryu-contract-evidence/v1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judgment_status: Option<String>,
+    /// Optional trace-check verdict from `xiryu-contract-evidence/v1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_check_status: Option<String>,
+    /// SHA-256 of the anchored target code file at ingest time (for code-only drift detection).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_code_sha256: Option<String>,
     /// Always `"unreviewed"` — ingesting `xiryu` evidence never forges `ReviewStatus::Accepted`.
     pub review_status: String,
 }
@@ -107,6 +125,9 @@ pub fn parse_xiryu_evidence(
         "xiryu-diff/v1" => {
             return crate::xiryu_diff::parse_xiryu_diff_evidence(db, &val, uri, now);
         }
+        "xiryu-contract-evidence/v1" => {
+            crate::xiryu_contract::parse_contract_evidence_envelope(&val)?
+        }
         "xiryu-evidence/v1" => vec![extract_witness(&val, None, None)],
         "xiryu-check/v1" | "xiryu-domain-check/v1" => {
             let domain = val.get("domain").and_then(Value::as_str);
@@ -127,7 +148,7 @@ pub fn parse_xiryu_evidence(
         }
         other => {
             return Err(CodeGraphenError::InvalidInput(format!(
-                "unsupported xiryu schema {other:?}: expected xiryu-evidence/v1, xiryu-check/v1, xiryu-domain-check/v1, or xiryu-diff/v1"
+                "unsupported xiryu schema {other:?}: expected xiryu-evidence/v1, xiryu-check/v1, xiryu-domain-check/v1, xiryu-diff/v1, or xiryu-contract-evidence/v1"
             )));
         }
     };
@@ -179,6 +200,14 @@ pub fn parse_xiryu_evidence(
                 resolve_code_ref_cell(db, &indexed_files, repo_root.as_deref(), cr);
             let mut row_witness = witness.clone();
             row_witness.matched_ref = Some(cr.clone());
+            row_witness.target_code_sha256 = target_code_rel_path(
+                db,
+                &indexed_files,
+                repo_root.as_deref(),
+                &subject_cell_id,
+                Some(cr),
+            )
+            .and_then(|rel| current_code_sha256(&indexed_files, repo_root.as_deref(), &rel));
             row_witness.review_status = "unreviewed".to_owned();
             let witness_json =
                 serde_json::to_string(&row_witness).unwrap_or_else(|_| "{}".to_owned());
@@ -490,7 +519,11 @@ fn get_opt_str(outer: Option<&Value>, ev: &Value, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn extract_witness(ev: &Value, outer: Option<&Value>, domain: Option<&str>) -> XiryuWitness {
+pub(crate) fn extract_witness(
+    ev: &Value,
+    outer: Option<&Value>,
+    domain: Option<&str>,
+) -> XiryuWitness {
     let scope_kind_raw = ev.get("scope_kind").and_then(Value::as_str);
     let mode = get_opt_str(outer, ev, "mode");
     let status = get_opt_str(outer, ev, "status").unwrap_or_else(|| match scope_kind_raw {
@@ -540,6 +573,11 @@ fn extract_witness(ev: &Value, outer: Option<&Value>, domain: Option<&str>) -> X
             .unwrap_or(false),
         code_refs,
         matched_ref: None,
+        contract: None,
+        diff_status: None,
+        judgment_status: None,
+        trace_check_status: None,
+        target_code_sha256: None,
         review_status: "unreviewed".to_owned(),
     }
 }
@@ -590,7 +628,7 @@ pub(crate) fn resolve_code_ref_cell(
         .unwrap_or_else(|| format!("file:{norm}"))
 }
 
-fn check_stale(
+pub(crate) fn check_stale(
     indexed_files: &BTreeMap<String, IndexedFileRecord>,
     repo_root: Option<&str>,
     rec: &EvidenceRecord,
@@ -612,38 +650,6 @@ fn check_stale(
     (file_rec.sha256 != expected).then(|| (rel_path, expected.to_owned(), file_rec.sha256.clone()))
 }
 
-pub(crate) fn match_indexed_path(
-    indexed_files: &BTreeMap<String, IndexedFileRecord>,
-    repo_root: Option<&str>,
-    raw_path: &str,
-) -> Option<String> {
-    let norm = normalize_path(raw_path, repo_root);
-    if norm.is_empty() {
-        return None;
-    }
-    if indexed_files.contains_key(&norm) {
-        return Some(norm);
-    }
-    let suffix = format!("/{norm}");
-    let mut matches = indexed_files.keys().filter(|k| k.ends_with(&suffix));
-    let first = matches.next()?.clone();
-    matches.next().is_none().then_some(first)
-}
-
-fn normalize_path(raw: &str, repo_root: Option<&str>) -> String {
-    let mut s = raw.trim().replace('\\', "/");
-    if let Some(root) = repo_root {
-        let norm_root = root.trim_end_matches('/').replace('\\', "/");
-        if let Some(rest) = s.strip_prefix(&norm_root).and_then(|r| r.strip_prefix('/')) {
-            s = rest.to_owned();
-        }
-    }
-    while let Some(rest) = s.strip_prefix("./") {
-        s = rest.to_owned();
-    }
-    s
-}
-
 fn xiryu_confidence(status: &str, scope_kind: &str, kernel_certified: bool) -> f64 {
     match (status, scope_kind, kernel_certified) {
         ("VERIFIED", "unbounded_proof", true) => 0.95,
@@ -660,7 +666,7 @@ fn is_xiryu_spec_path(rel_path: &str) -> bool {
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "xry" | "dsl" | "aflow" | "sqlm"
+        "xry" | "dsl" | "aflow" | "sqlm" | "xrytt"
     )
 }
 

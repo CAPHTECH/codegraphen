@@ -18,8 +18,10 @@ pub mod scip;
 pub mod storage;
 pub mod sync;
 pub(crate) mod sync_rebind;
+pub(crate) mod test_cmd;
 pub mod worktree;
 pub mod xiryu;
+pub(crate) mod xiryu_contract;
 pub mod xiryu_diff;
 
 pub use analyzer::{AnalyzerRegistry, LanguageAnalyzer};

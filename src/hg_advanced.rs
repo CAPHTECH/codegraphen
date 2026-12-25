@@ -1023,7 +1023,7 @@ pub fn select_minimal_tests_with_graph(
     covered_targets.sort();
     uncovered_targets.sort();
 
-    let suggested_test_commands = build_suggested_test_commands(&selected_tests);
+    let suggested_test_commands = crate::test_cmd::build_suggested_test_commands(&selected_tests);
     Ok(MinimalTestPlan {
         selected_tests,
         total_reachable_tests,
@@ -1037,49 +1037,6 @@ pub fn select_minimal_tests_with_graph(
         auto_deepened,
         suggested_test_commands,
     })
-}
-
-fn build_suggested_test_commands(selected: &[SelectedTest]) -> Vec<String> {
-    let mut by_scope: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for t in selected {
-        let short = t.label.rsplit("::").next().unwrap_or(&t.label).to_owned();
-        let scope = if let Some(p) = t.rel_path.as_deref() {
-            if let Some(rest) = p.strip_prefix("crates/") {
-                if let Some((pkg, _)) = rest.split_once('/') {
-                    format!("-p {pkg}")
-                } else {
-                    String::new()
-                }
-            } else if let Some(rest) = p.strip_prefix("tests/") {
-                let stem = rest.strip_suffix(".rs").unwrap_or(rest);
-                format!("--test {stem}")
-            } else {
-                String::new()
-            }
-        } else {
-            String::new()
-        };
-        let list = by_scope.entry(scope).or_default();
-        if !list.contains(&short) {
-            list.push(short);
-        }
-    }
-    let mut cmds = Vec::new();
-    for (scope, names) in by_scope {
-        let cmd = if names.len() == 1 {
-            if scope.is_empty() {
-                format!("cargo test {}", names[0])
-            } else {
-                format!("cargo test {scope} {}", names[0])
-            }
-        } else if scope.is_empty() {
-            format!("cargo test -- {}", names.join(" "))
-        } else {
-            format!("cargo test {scope} -- {}", names.join(" "))
-        };
-        cmds.push(cmd);
-    }
-    cmds
 }
 
 /// Uses HigherGraphen's `EGraph` congruence closure to group `target_id` with its
