@@ -606,3 +606,90 @@ fn d2_live_rust_analyzer_probe_if_installed() {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn d1_symbol_sha_preserves_assurance_on_comment_and_sibling_edits() {
+    let dir = make_temp_dir("d1_symhash");
+    let db_path = dir.join("index.db");
+    let spec_text = "state S { x: 0..10 }\naction inc() { x' = x }\n";
+    let code_v1 = "\
+pub fn target_fn(x: i32) -> i32 {
+    x + 1
+}
+pub fn sibling_fn() -> i32 {
+    10
+}
+";
+    write_file(&dir, "specs/demo.xry", spec_text);
+    write_file(&dir, "src/lib.rs", code_v1);
+    sync_repository(&dir, &db_path, &AnalyzerRegistry::with_defaults()).expect("sync");
+
+    let db = CodeGraphDb::open(&db_path).expect("open db");
+    let id_target = find_cell_id(&db_path, "target_fn");
+    let raw = json!({
+        "schema": "xiryu-evidence/v1",
+        "spec": "specs/demo.xry",
+        "status": "VERIFIED",
+        "scope_kind": "unbounded_proof",
+        "kernel_certified": true,
+        "code_refs": [
+            { "path": "src/lib.rs", "symbol": "target_fn", "role": "impl" }
+        ]
+    })
+    .to_string();
+    let records =
+        codegraphen::xiryu::parse_xiryu_evidence(&db, &raw, "specs/demo.xry", 100).expect("parse");
+    assert!(!records.is_empty());
+    for rec in &records {
+        db.upsert_evidence_record(rec).expect("upsert");
+    }
+
+    let tier_of = |db: &CodeGraphDb| -> (AssuranceTier, usize) {
+        let (counts, entries) = compute_assurance_heatmap(db).expect("heatmap");
+        let tier = entries
+            .iter()
+            .find(|e| e.cell_id == id_target)
+            .expect("target entry")
+            .tier;
+        (tier, counts.stale_proofs)
+    };
+
+    assert_eq!(tier_of(&db), (AssuranceTier::UnboundedProof, 0));
+
+    // Comment-only + sibling edit (shifting target_fn lines) MUST keep UnboundedProof.
+    let code_comment_sibling = "\
+// header comment added
+pub fn extra_above() -> i32 { 0 }
+pub fn target_fn(x: i32) -> i32 {
+    // inline comment inside target_fn
+    x + 1
+}
+pub fn sibling_fn() -> i32 {
+    42
+}
+";
+    write_file(&dir, "src/lib.rs", code_comment_sibling);
+    assert_eq!(tier_of(&db), (AssuranceTier::UnboundedProof, 0));
+
+    // Re-syncing after comment/sibling edit must also keep UnboundedProof.
+    drop(db);
+    sync_repository(&dir, &db_path, &AnalyzerRegistry::with_defaults()).expect("resync");
+    let db = CodeGraphDb::open(&db_path).expect("reopen db");
+    assert_eq!(tier_of(&db), (AssuranceTier::UnboundedProof, 0));
+
+    // Real logic edit inside target_fn MUST demote assurance and mark stale.
+    let code_logic_edit = "\
+// header comment added
+pub fn extra_above() -> i32 { 0 }
+pub fn target_fn(x: i32) -> i32 {
+    x + 2
+}
+pub fn sibling_fn() -> i32 {
+    42
+}
+";
+    write_file(&dir, "src/lib.rs", code_logic_edit);
+    assert_eq!(tier_of(&db), (AssuranceTier::Unverified, 1));
+
+    let _ = fs::remove_dir_all(dir);
+}

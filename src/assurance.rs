@@ -5,7 +5,7 @@ use crate::error::Result;
 use crate::model::{EvidenceRecord, EvidenceSummaryReport};
 use crate::storage::{CodeGraphDb, IndexedFileRecord};
 use crate::sync::CODE_SPACE_ID;
-use crate::xiryu::{check_stale, current_code_sha256, match_indexed_path, XiryuWitness};
+use crate::xiryu::{check_stale, match_indexed_path, XiryuWitness};
 use crate::xiryu_contract::{is_target_code_fresh, TargetHashCache};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -477,7 +477,7 @@ fn is_xiryu_record_stale(
             })
             .or_else(|| match_indexed_path(indexed_files, repo_root, &rec.source_uri));
         if let Some(rel) = spec_rel {
-            if let Some(actual_sha) = current_code_sha256(indexed_files, repo_root, &rel) {
+            if let Some(actual_sha) = hash_cache.file_sha256(indexed_files, repo_root, &rel) {
                 if actual_sha != expected_spec_sha {
                     return true;
                 }
