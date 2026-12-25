@@ -3,16 +3,22 @@
 //! strictly `ReviewStatus::Unreviewed`).
 
 use crate::error::{CodeGraphenError, Result};
+pub use crate::lsp_util::default_lsp_command;
+use crate::lsp_util::{
+    extract_definition_locations, file_uri_to_rel_path, find_call_position, lsp_install_hint,
+    lsp_language_id, parse_cmd_override, path_to_file_uri, read_lsp_message, write_lsp_message,
+};
 use crate::model::{EvidenceRecord, EvidenceSummaryReport};
 use crate::storage::CodeGraphDb;
 use higher_graphen_core::Id;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::io::{BufReader, Read};
+use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -24,6 +30,7 @@ struct LspClient {
     child: Child,
     stdin: ChildStdin,
     rx: Receiver<Value>,
+    stderr_buf: Arc<Mutex<String>>,
     next_id: i64,
     timeout: Duration,
 }
@@ -40,7 +47,7 @@ impl LspClient {
             .current_dir(repo_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|err| {
                 CodeGraphenError::InvalidInput(format!("failed to spawn LSP `{program}`: {err}"))
@@ -52,7 +59,23 @@ impl LspClient {
                 "failed to open LSP stdio".to_owned(),
             ));
         };
-
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+        if let Some(mut stderr) = child.stderr.take() {
+            let buf_ref = Arc::clone(&stderr_buf);
+            thread::spawn(move || {
+                let mut chunk = [0u8; 512];
+                while let Ok(n) = stderr.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Ok(mut guard) = buf_ref.lock() {
+                        if guard.len() < 2048 {
+                            guard.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                        }
+                    }
+                }
+            });
+        }
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
@@ -62,14 +85,42 @@ impl LspClient {
                 }
             }
         });
-
         Ok(Self {
             child,
             stdin,
             rx,
+            stderr_buf,
             next_id: 1,
             timeout: Duration::from_millis(timeout_ms),
         })
+    }
+
+    fn stderr_summary(&self) -> String {
+        for _ in 0..5 {
+            if self
+                .stderr_buf
+                .lock()
+                .ok()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let raw = self
+            .stderr_buf
+            .lock()
+            .ok()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        raw.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("; ")
+            .chars()
+            .take(240)
+            .collect()
     }
 
     fn send_raw(&mut self, msg: &Value) -> Result<()> {
@@ -236,231 +287,6 @@ impl Drop for LspClient {
     }
 }
 
-fn write_lsp_message(writer: &mut impl Write, msg: &Value) -> Result<()> {
-    let body = serde_json::to_vec(msg)
-        .map_err(|e| CodeGraphenError::InvalidInput(format!("LSP JSON encode error: {e}")))?;
-    write!(writer, "Content-Length: {}\r\n\r\n", body.len())?;
-    writer.write_all(&body)?;
-    writer.flush()?;
-    Ok(())
-}
-
-fn read_lsp_message(reader: &mut impl BufRead) -> Result<Option<Value>> {
-    let mut content_length: Option<usize> = None;
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let bytes = reader.read_line(&mut line)?;
-        if bytes == 0 {
-            return Ok(None);
-        }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((key, val)) = trimmed.split_once(':') {
-            if key.trim().eq_ignore_ascii_case("content-length") {
-                content_length = val.trim().parse::<usize>().ok();
-            }
-        }
-    }
-    let Some(len) = content_length else {
-        return Ok(None);
-    };
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf)?;
-    let val: Value = serde_json::from_slice(&buf)
-        .map_err(|e| CodeGraphenError::InvalidInput(format!("LSP JSON decode error: {e}")))?;
-    Ok(Some(val))
-}
-
-fn binary_in_path(name: &str) -> bool {
-    let Some(paths) = std::env::var_os("PATH") else {
-        return false;
-    };
-    for dir in std::env::split_paths(&paths) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return true;
-        }
-        #[cfg(windows)]
-        {
-            if dir.join(format!("{name}.exe")).is_file()
-                || dir.join(format!("{name}.cmd")).is_file()
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Returns a default installed LSP command for `lang_family`, if one is found on `PATH`.
-#[must_use]
-pub fn default_lsp_command(lang_family: &str) -> Option<Vec<String>> {
-    let candidates: &[&[&str]] = match lang_family {
-        "rust" => &[&["rust-analyzer"]],
-        "js_ts" => &[&["typescript-language-server", "--stdio"]],
-        "python" => &[
-            &["basedpyright-langserver", "--stdio"],
-            &["pyright-langserver", "--stdio"],
-        ],
-        "go" => &[&["gopls"]],
-        "c_cpp" => &[&["clangd"]],
-        "java" => &[&["jdtls"]],
-        "csharp" => &[&["csharp-ls"], &["omnisharp", "-lsp"]],
-        "kotlin" => &[&["kotlin-language-server"]],
-        "swift" => &[&["sourcekit-lsp"]],
-        "php" => &[&["intelephense", "--stdio"]],
-        _ => &[],
-    };
-    for argv in candidates {
-        if let Some(first) = argv.first() {
-            if binary_in_path(first) {
-                return Some(argv.iter().map(|s| (*s).to_owned()).collect());
-            }
-        }
-    }
-    None
-}
-
-fn lsp_language_id(lang: &str) -> &str {
-    match lang {
-        "tsx" => "typescriptreact",
-        "javascript" => "javascript",
-        "c" => "c",
-        "cpp" => "cpp",
-        "csharp" => "csharp",
-        other => other,
-    }
-}
-
-fn path_to_file_uri(path: &Path) -> String {
-    let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let posix = abs.to_string_lossy().replace('\\', "/");
-    let encoded: String = posix
-        .bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
-                (b as char).to_string()
-            }
-            other => format!("%{other:02X}"),
-        })
-        .collect();
-    if encoded.starts_with('/') {
-        format!("file://{encoded}")
-    } else {
-        format!("file:///{encoded}")
-    }
-}
-
-fn file_uri_to_rel_path(uri: &str, repo_root: &Path) -> Option<String> {
-    let stripped = uri.strip_prefix("file://")?;
-    let decoded = percent_decode(stripped);
-    let path =
-        if decoded.len() >= 3 && decoded.as_bytes()[0] == b'/' && decoded.as_bytes()[2] == b':' {
-            PathBuf::from(&decoded[1..])
-        } else {
-            PathBuf::from(&decoded)
-        };
-    let canon_root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
-    let canon_path = fs::canonicalize(&path).unwrap_or(path);
-    let rel = canon_path.strip_prefix(&canon_root).ok()?;
-    Some(rel.to_string_lossy().replace('\\', "/"))
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(val) = u8::from_str_radix(hex, 16) {
-                    out.push(val);
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-/// Locates a 0-based `(line, utf16_col)` occurrence of a call to `callee` within `[start_line..=end_line]`.
-fn find_call_position(
-    source: &str,
-    start_line: usize,
-    end_line: usize,
-    callee: &str,
-) -> Option<(usize, usize)> {
-    if callee.is_empty() {
-        return None;
-    }
-    let lines: Vec<&str> = source.lines().collect();
-    let first_idx = start_line.saturating_sub(1);
-    let last_idx = end_line.min(lines.len());
-    let mut fallback: Option<(usize, usize)> = None;
-    for (idx, line_text) in lines.iter().enumerate().take(last_idx).skip(first_idx) {
-        let mut search_from = 0usize;
-        while let Some(rel) = line_text[search_from..].find(callee) {
-            let pos = search_from + rel;
-            let after = pos + callee.len();
-            let left_ok = pos == 0 || !is_ident_byte(line_text.as_bytes()[pos - 1]);
-            let right_ok = after >= line_text.len() || !is_ident_byte(line_text.as_bytes()[after]);
-            if left_ok && right_ok {
-                let utf16_col = line_text[..pos].encode_utf16().count();
-                let tail = line_text[after..].trim_start();
-                if tail.starts_with('(') {
-                    return Some((idx, utf16_col));
-                }
-                if fallback.is_none() && idx > first_idx {
-                    fallback = Some((idx, utf16_col));
-                }
-            }
-            search_from = after;
-        }
-    }
-    fallback
-}
-
-fn extract_definition_locations(result: &Value) -> Vec<(String, usize)> {
-    let mut out = Vec::new();
-    let push_one = |item: &Value, out: &mut Vec<(String, usize)>| {
-        if let (Some(uri), Some(line)) = (
-            item.get("targetUri").and_then(Value::as_str),
-            item.pointer("/targetSelectionRange/start/line")
-                .or_else(|| item.pointer("/targetRange/start/line"))
-                .and_then(Value::as_u64),
-        ) {
-            out.push((uri.to_owned(), line as usize));
-        } else if let (Some(uri), Some(line)) = (
-            item.get("uri").and_then(Value::as_str),
-            item.pointer("/range/start/line").and_then(Value::as_u64),
-        ) {
-            out.push((uri.to_owned(), line as usize));
-        }
-    };
-    if let Some(arr) = result.as_array() {
-        for item in arr {
-            push_one(item, &mut out);
-        }
-    } else if result.is_object() {
-        push_one(result, &mut out);
-    }
-    out
-}
-
-fn parse_cmd_override(lsp_cmd: &str) -> Vec<String> {
-    lsp_cmd.split_whitespace().map(str::to_owned).collect()
-}
-
 struct QuerySite {
     caller_id: String,
     caller_rel: String,
@@ -512,6 +338,7 @@ fn group_query_sites(
 fn query_family_with_lsp(
     db: &CodeGraphDb,
     repo_root: &Path,
+    family: &str,
     cmd_argv: &[String],
     files: &BTreeMap<String, Vec<QuerySite>>,
     now: i64,
@@ -522,15 +349,27 @@ fn query_family_with_lsp(
         .and_then(|p| Path::new(p).file_name())
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "lsp".to_owned());
+    let hint = lsp_install_hint(&server_name, family);
     let mut client = match LspClient::spawn(cmd_argv, repo_root, DEFAULT_TIMEOUT_MS) {
         Ok(c) => c,
         Err(err) => {
-            notes.push(format!("lsp_spawn_failed:{server_name}:{err}"));
+            notes.push(format!(
+                "lsp_spawn_failed:{server_name}:{err} | hint: {hint}"
+            ));
             return Vec::new();
         }
     };
     if let Err(err) = client.initialize(repo_root) {
-        notes.push(format!("lsp_init_failed:{server_name}:{err}"));
+        let stderr = client.stderr_summary();
+        if stderr.is_empty() {
+            notes.push(format!(
+                "lsp_init_failed:{server_name}:{err} | hint: {hint}"
+            ));
+        } else {
+            notes.push(format!(
+                "lsp_init_failed:{server_name}:{err} | stderr: {stderr} | hint: {hint}"
+            ));
+        }
         return Vec::new();
     }
     client.wait_for_warmup(Duration::from_secs(WARMUP_MAX_SECS));
@@ -609,6 +448,17 @@ fn query_family_with_lsp(
     records
 }
 
+/// Returns `true` when `lsp-resolve` produced zero records due to an LSP startup/init failure.
+#[must_use]
+pub fn has_lsp_startup_failure(report: &EvidenceSummaryReport) -> bool {
+    report.record_count == 0
+        && report.hotspots.iter().any(|h| {
+            h.starts_with("lsp_spawn_failed:")
+                || h.starts_with("lsp_init_failed:")
+                || h.starts_with("lsp_unavailable:")
+        })
+}
+
 /// Runs on-demand hybrid LSP disambiguation for ambiguous `possible_calls` edges,
 /// persisting `EvidenceRecord` (`kind: "lsp"`) and atomically promoting confirmed edges
 /// as `source_kind: custom:lsp` with `ReviewStatus::Unreviewed`.
@@ -651,12 +501,13 @@ pub fn run_lsp_disambiguation(
         };
         let Some(cmd_argv) = cmd_opt else {
             notes.push(format!(
-                "lsp_unavailable:{family}: install an LSP server or pass --lsp-cmd"
+                "lsp_unavailable:{family}: {}",
+                lsp_install_hint("", family)
             ));
             continue;
         };
         all_records.extend(query_family_with_lsp(
-            db, repo_root, &cmd_argv, files, now, &mut notes,
+            db, repo_root, family, &cmd_argv, files, now, &mut notes,
         ));
     }
 
