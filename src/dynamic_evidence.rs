@@ -204,7 +204,8 @@ pub fn collect_dynamic_diff_obstructions(
     if target_ids.is_empty() || db.count_evidence_records()? == 0 {
         return Ok(Vec::new());
     }
-    let records = db.list_evidence_records_by_kind(COVERAGE_EVIDENCE_KIND)?;
+    let mut records = db.list_evidence_records_by_kind(COVERAGE_EVIDENCE_KIND)?;
+    records.extend(db.list_evidence_records_by_kind("lcov")?);
     if records.is_empty() {
         return Ok(Vec::new());
     }
@@ -214,6 +215,12 @@ pub fn collect_dynamic_diff_obstructions(
     for rec in &records {
         let hits = serde_json::from_str::<CoverageWitness>(&rec.witness_json)
             .map(|w| w.hits)
+            .ok()
+            .or_else(|| {
+                serde_json::from_str::<Value>(&rec.witness_json)
+                    .ok()
+                    .and_then(|v| v.get("hits").and_then(Value::as_u64))
+            })
             .unwrap_or(u64::from(rec.confidence > 0.0));
         cov_by_cell
             .entry(rec.subject_cell_id.clone())
@@ -294,7 +301,7 @@ pub fn load_dynamic_test_hits(
         let tgt = rec.target_cell_id.as_deref().filter(|t| u_set.contains(t));
         if w.kind == "test_hit" {
             if let Some(t) = tgt {
-                if known_cell(db, test_ids, &rec.subject_cell_id)? {
+                if test_ids.contains(&rec.subject_cell_id) {
                     hits.insert((rec.subject_cell_id.clone(), t.to_owned()));
                 }
             }
@@ -304,7 +311,7 @@ pub fn load_dynamic_test_hits(
                 continue;
             }
             for test_id in &w.tests {
-                if known_cell(db, test_ids, test_id)? {
+                if test_ids.contains(test_id) {
                     if subj_in_u {
                         hits.insert((test_id.clone(), rec.subject_cell_id.clone()));
                     }
@@ -659,10 +666,6 @@ fn resolve_sym(db: &CodeGraphDb, raw: &str) -> String {
                 .flatten()
         })
         .unwrap_or_else(|| raw.to_owned())
-}
-
-fn known_cell(db: &CodeGraphDb, test_ids: &BTreeSet<String>, id: &str) -> Result<bool> {
-    Ok(test_ids.contains(id) || db.load_cell_info(id)?.is_some())
 }
 
 fn is_callable(kind: &str) -> bool {

@@ -575,3 +575,116 @@ fn zero_impact_gate_with_no_dynamic_evidence() {
 
     let _ = fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn non_test_symbol_in_trace_cannot_poison_minimal_test_plan() {
+    let repo = build_multilang_repo("trace_no_poison");
+    let db_path = repo.join(".codegraphen/index.db");
+    let trace_path = repo.join("poison.jsonl");
+    fs::write(
+        &trace_path,
+        r#"{"test":"covered_rust","symbol":"dyn_target"}
+{"caller":"entry_fn","callee":"dyn_callee","test":"covered_rust"}
+"#,
+    )
+    .expect("write poison trace");
+
+    let q = CodeGraphQuery::open(&db_path).expect("open query");
+    q.evidence("ingest", Some("trace"), Some(&trace_path), 20)
+        .expect("ingest poison trace");
+
+    let report = q
+        .diff_impact_full(
+            Some(&repo),
+            &["dyn_target".to_owned(), "dyn_callee".to_owned()],
+            None,
+            None,
+            3,
+            None,
+            false,
+            &[],
+        )
+        .expect("diff after poison trace");
+    assert_eq!(report.minimal_test_plan.direct_targets_covered, 0);
+    assert!(
+        report.minimal_test_plan.selected_tests.is_empty(),
+        "production symbol poisoned minimal_test_plan: {:?}",
+        report.minimal_test_plan.selected_tests
+    );
+
+    let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn legacy_lcov_kind_records_are_honored_in_diff_impact() {
+    let repo = build_multilang_repo("legacy_lcov");
+    let db_path = repo.join(".codegraphen/index.db");
+    let db = CodeGraphDb::open(&db_path).expect("open db");
+    let cov_id = db
+        .resolve_target_cell("covered_rust")
+        .expect("covered_rust");
+    let uncov_id = db
+        .resolve_target_cell("uncovered_rust")
+        .expect("uncovered_rust");
+    db.upsert_evidence_record(&codegraphen::EvidenceRecord {
+        evidence_id: format!("ev:lcov:{cov_id}"),
+        kind: "lcov".to_owned(),
+        subject_cell_id: cov_id,
+        target_cell_id: None,
+        confidence: 0.82,
+        source_uri: "src/lib.rs".to_owned(),
+        witness_json: r#"{"hits":5}"#.to_owned(),
+        recorded_at: 1,
+    })
+    .expect("upsert legacy covered");
+    db.upsert_evidence_record(&codegraphen::EvidenceRecord {
+        evidence_id: format!("ev:lcov:{uncov_id}"),
+        kind: "lcov".to_owned(),
+        subject_cell_id: uncov_id,
+        target_cell_id: None,
+        confidence: 0.0,
+        source_uri: "src/lib.rs".to_owned(),
+        witness_json: r#"{"hits":0}"#.to_owned(),
+        recorded_at: 1,
+    })
+    .expect("upsert legacy uncovered");
+
+    let q = CodeGraphQuery::open(&db_path).expect("open query");
+    let d_cov = q
+        .diff_impact_full(
+            Some(&repo),
+            &["covered_rust".to_owned()],
+            None,
+            None,
+            3,
+            None,
+            false,
+            &[],
+        )
+        .expect("diff covered");
+    assert!(!d_cov
+        .obstructions
+        .iter()
+        .any(|o| is_obs_type(o, "uncovered_dynamic_target")));
+
+    let d_uncov = q
+        .diff_impact_full(
+            Some(&repo),
+            &["uncovered_rust".to_owned()],
+            None,
+            None,
+            3,
+            None,
+            false,
+            &[],
+        )
+        .expect("diff uncovered");
+    let obs = d_uncov
+        .obstructions
+        .iter()
+        .find(|o| is_obs_type(o, "uncovered_dynamic_target"))
+        .expect("legacy lcov hits=0 should emit uncovered_dynamic_target");
+    assert_eq!(obs.provenance.review_status, ReviewStatus::Unreviewed);
+
+    let _ = fs::remove_dir_all(&repo);
+}
