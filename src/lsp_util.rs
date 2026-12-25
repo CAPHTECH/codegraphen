@@ -354,13 +354,30 @@ pub(crate) fn parse_cmd_override(lsp_cmd: &str) -> Vec<String> {
     lsp_cmd.split_whitespace().map(str::to_owned).collect()
 }
 
+fn is_keyword_before(prefix: &str, kw: &str) -> bool {
+    let trimmed = prefix.trim_end();
+    trimmed.ends_with(kw)
+        && (trimmed.len() == kw.len()
+            || !is_ident_byte(trimmed.as_bytes()[trimmed.len() - kw.len() - 1]))
+}
+
 fn is_decl_keyword_before(prefix: &str) -> bool {
     let trimmed = prefix.trim_end();
-    ["fn", "def", "func", "function"].iter().any(|kw| {
-        trimmed.ends_with(kw)
-            && (trimmed.len() == kw.len()
-                || !is_ident_byte(trimmed.as_bytes()[trimmed.len() - kw.len() - 1]))
-    })
+    if ["fn", "def", "func", "function"]
+        .iter()
+        .any(|kw| is_keyword_before(trimmed, kw))
+    {
+        return true;
+    }
+    // Go method receiver declaration: `func (s *Srv) run(`
+    if trimmed.ends_with(')') {
+        if let Some(open) = trimmed.rfind('(') {
+            if is_keyword_before(&trimmed[..open], "func") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -467,6 +484,11 @@ mod tests {
         assert_eq!(find_call_positions(py_src, 1, 2, "run"), vec![(1, 16)]);
         let go_src = "func run(x int) int {\n    return run(x - 1)\n}\n";
         assert_eq!(find_call_positions(go_src, 1, 3, "run"), vec![(1, 11)]);
+        let go_method_src = "func (s *Srv) run(x int) int {\n    return s.run(x - 1)\n}\n";
+        assert_eq!(
+            find_call_positions(go_method_src, 1, 3, "run"),
+            vec![(1, 13)]
+        );
         let ts_src = "function run(x: number) { return run(x); }\n";
         assert_eq!(find_call_positions(ts_src, 1, 1, "run"), vec![(0, 33)]);
     }

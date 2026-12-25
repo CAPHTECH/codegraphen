@@ -368,7 +368,30 @@ fn d1_audit_omits_assurance_without_evidence_and_no_20_record_truncation() {
         "text audit must omit assurance line when no evidence records exist"
     );
 
-    // 2. Insert 25 unbounded_proof records -> verify all 25 counted (no LIMIT 20 truncation).
+    // 1b. Zero evidence records -> `evidence --action summary` omits `attention`/`verified` noise.
+    let ev_empty = Command::new(bin)
+        .args([
+            "--repo",
+            dir.to_str().expect("dir"),
+            "--db",
+            db_path.to_str().expect("db"),
+            "--json",
+            "evidence",
+            "--action",
+            "summary",
+        ])
+        .output()
+        .expect("ev empty");
+    assert!(ev_empty.status.success());
+    let ev_empty_json: Value = serde_json::from_slice(&ev_empty.stdout).expect("ev json");
+    assert_eq!(ev_empty_json["assurance"]["counts"]["total_symbols"], 25);
+    assert!(
+        ev_empty_json["assurance"].get("attention").is_none(),
+        "0-evidence summary must omit alphabetical attention noise: {ev_empty_json}"
+    );
+
+    // 2. Insert 25 unbounded_proof records -> verify all 25 counted (no LIMIT 20 truncation)
+    //    in both `assurance.counts` and `by_kind` / `distinct_symbols`.
     let spec_sha = sha256_hex(b"state S { x: 0..1 }\n");
     let code_sha = sha256_hex(code.as_bytes());
     let db = CodeGraphDb::open(&db_path).expect("open");
@@ -388,6 +411,25 @@ fn d1_audit_omits_assurance_without_evidence_and_no_20_record_truncation() {
     let (counts, _) = compute_assurance_heatmap(&db).expect("heatmap");
     assert_eq!(counts.total_symbols, 25);
     assert_eq!(counts.unbounded_proof, 25);
+    drop(db);
+
+    let ev_full = Command::new(bin)
+        .args([
+            "--repo",
+            dir.to_str().expect("dir"),
+            "--db",
+            db_path.to_str().expect("db"),
+            "--json",
+            "evidence",
+            "--action",
+            "summary",
+        ])
+        .output()
+        .expect("ev full");
+    assert!(ev_full.status.success());
+    let ev_full_json: Value = serde_json::from_slice(&ev_full.stdout).expect("ev full json");
+    assert_eq!(ev_full_json["by_kind"]["xiryu"], 25);
+    assert_eq!(ev_full_json["distinct_symbols"], 25);
 
     let _ = fs::remove_dir_all(dir);
 }
