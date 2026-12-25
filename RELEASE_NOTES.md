@@ -1,5 +1,76 @@
 # Release Notes
 
+## v0.13.0
+
+Evolution ABCD release adding symbol-scoped contract drift hashing, SQL/Config
+boundary extraction, dynamic evidence fusion (`lcov` + JSONL `trace`),
+per-symbol assurance tier summaries, and multi-language on-demand LSP
+disambiguation — with **zero new production dependencies**, MCP preset counts
+kept at **`core` = 6 / `full` = 20**, and **`ReviewStatus::Unreviewed`**
+strictly preserved across all ingested evidence and promotions:
+
+1. **Symbol-scoped drift hashing (`target_symbol_sha256`)**:
+   - `xiryu` evidence records a normalized symbol-body hash alongside the
+     file-level `target_code_sha256` using each language's `tree-sitter`
+     grammar to subtract comment spans while preserving every non-comment byte
+     verbatim (including escaped, whitespace-only, raw, heredoc, template,
+     regex, and multiline literals).
+   - Fails closed to whole-file `target_code_sha256` on parse errors or
+     extensions without a `tree-sitter` grammar.
+   - Detects decorator/attribute edits and sibling-context changes
+     (`context_changed`), and handles `.mts`/`.cts`/`.pyi` and all 13 code
+     languages uniformly.
+2. **SQL & Config boundary extraction (`boundary:db:*`, `boundary:config:*`)**:
+   - Indexes database table and configuration/environment boundary contracts
+     across supported languages, with incremental `known_tables` re-extraction
+     when DDL changes and safe Rust char/byte quote handling.
+3. **Dynamic evidence fusion (`lcov` & JSONL `trace`)**:
+   - Ingests standard LCOV (`--format lcov`, `kind = "coverage"`) and JSONL
+     execution/test traces (`--format trace`, `kind = "trace"`), flagging
+     changed production targets with 0 dynamic hits (`uncovered_dynamic_target`)
+     and supplementing `minimal_test_plan` with observed test edges.
+   - **LCOV path policy**: Absolute `SF:` paths are accepted strictly under
+     `repo_root` (normalized and canonicalized) so external, stdlib, registry,
+     and vendor paths (e.g., `/rustc/...`, `/root/go/pkg/mod/...`,
+     `.cargo/registry/`, `node_modules/`, `site-packages/`) cannot falsely
+     attribute coverage to repository files.
+4. **Per-symbol assurance tier heatmap & summary**:
+   - `codegraphen evidence --action summary` (and `codegraphen audit` when
+     evidence exists) reports per-symbol tiers (`unbounded_proof`,
+     `bounded_check`, `executed`, `unit_tested`, `unverified`) gated fail-closed
+     on spec/code/trace freshness, shared `select_latest_coverage_records`
+     tie-breaking, and file/spec-level `VIOLATION` propagation (including
+     `PROPERTY_VIOLATED`).
+5. **Multi-language on-demand LSP discovery & safe refutation**:
+   - Auto-detects language-specific stdio LSP servers per family and only
+     allows definitions strictly outside `repo_root` (never `.venv/` or
+     `node_modules/` copies) to refute `possible_calls` candidates.
+
+### Upgrading (`EXTRACTOR_VERSION` `14` → `16`)
+
+- Existing `.codegraphen/index.db` indexes built on extractor `v14` (or `v15`
+  pre-release builds) automatically undergo a transactional rebuild on the next
+  `sync`, `mcp --auto-sync`, or `hook` call — no manual deletion required.
+- The rebuild resets LSP-promoted `calls` edges back to `possible_calls`.
+  Re-run `codegraphen evidence --action lsp-resolve` after upgrading if you
+  rely on LSP-disambiguated call edges.
+
+### Known limitations
+
+- Unmatched LCOV `SF:` paths (e.g., CI/container absolute paths outside
+  `repo_root` or symlinked paths) are skipped safely without emitting an
+  unmatched-count warning.
+- In `boundary_sql.rs`, JS/TS regex literals containing quotes (e.g.,
+  `/["']/g`) can mask SQL strings appearing later in the same scope.
+- Incremental `known_tables` tracking skips DDL inside `#[cfg(test)]`;
+  `EXPLAIN ANALYZE SELECT`, trigger `INSERT`, and 1-character CTEs
+  (`WITH c AS`) are not currently extracted.
+- If an LSP server blocks without reading stdin, the 15-second read timeout
+  does not interrupt the write.
+- Live LSP integration testing covers `rust-analyzer` on Linux; other LSP
+  servers and Windows/macOS targets are verified via mock stdio LSP tests and
+  release cross-builds.
+
 ## v0.11.1
 
 Real-world `rust-analyzer 1.99.1` fix & precision hardening for hybrid LSP
