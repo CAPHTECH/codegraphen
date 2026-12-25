@@ -2,6 +2,8 @@
 //! built on HigherGraphen.
 
 pub mod analyzer;
+pub mod boundary;
+pub(crate) mod boundary_sql;
 pub mod config;
 pub mod error;
 pub mod federation;
@@ -12,6 +14,7 @@ pub mod lsp;
 pub(crate) mod lsp_util;
 pub mod mcp;
 pub mod model;
+pub mod model_evidence;
 pub mod query;
 pub mod reasoning;
 pub mod scip;

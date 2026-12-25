@@ -1724,6 +1724,7 @@ pub fn compute_diff_impact_full(
             pareto_note: None,
             topology_drift: None,
             contract_deltas: Vec::new(),
+            boundary_contracts: Vec::new(),
             file_summaries,
             impacted_crates: changed_crates.into_iter().collect(),
             federated_callers: Vec::new(),
@@ -1946,6 +1947,12 @@ pub fn compute_diff_impact_full(
         contract_deltas: repo_root
             .map(|r| extract_contract_deltas(r, effective_ref))
             .unwrap_or_default(),
+        boundary_contracts: crate::boundary::collect_boundary_contracts(
+            db,
+            space_id,
+            &target_ids,
+            24,
+        )?,
         file_summaries,
         impacted_crates,
         federated_callers,

@@ -6,7 +6,7 @@ use crate::error::Result;
 use crate::hg_advanced;
 use crate::model::{
     AuditReport, CandidateCaller, HopNode, ImpactReport, OverviewEntry, OverviewLossMetrics,
-    OverviewReport, SpecLink, VerifyReport,
+    OverviewReport, VerifyReport,
 };
 use crate::storage::CodeGraphDb;
 use higher_graphen_core::{Confidence, Id, Provenance, Severity, SourceKind, SourceRef};
@@ -185,23 +185,13 @@ pub fn compute_impact_full(
         }
     }
 
-    // Linked specifications & documentation (`context:spec` -> `corresponds_to`).
-    let mut spec_references = Vec::new();
-    let mut seen_specs = BTreeSet::new();
-    for (sid, kind, label, rel, rel_path, start_line, _conf, _is_test, ctx) in
-        db.load_typed_incoming(&target_id, &["corresponds_to"])?
-    {
-        if ctx == "context:spec" && seen_specs.insert(sid.clone()) {
-            spec_references.push(SpecLink {
-                id: sid,
-                kind,
-                label,
-                rel_path,
-                start_line,
-                relation_type: rel,
-            });
-        }
-    }
+    let spec_references = crate::boundary::load_spec_references(db, &target_id)?;
+    let boundary_contracts = crate::boundary::collect_boundary_contracts(
+        db,
+        space_id,
+        std::slice::from_ref(&target_id),
+        24,
+    )?;
 
     let rev_graph = hg_advanced::ReverseCallGraph::load(db)?;
     let (behavioral_equiv_members, transitive_candidates) =
@@ -509,6 +499,7 @@ pub fn compute_impact_full(
         total_test_callers,
         candidate_callers,
         spec_references,
+        boundary_contracts,
         obstructions,
         completion_candidates,
         propagated_possible_callers: abs.propagated_possible_callers,

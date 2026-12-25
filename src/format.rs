@@ -297,6 +297,7 @@ pub fn format_impact(report: &ImpactReport) -> String {
             let _ = write!(out, "\n  {} [{}] ({sloc})", link.label, link.kind);
         }
     }
+    crate::boundary::append_boundaries_section(&mut out, &report.boundary_contracts, 16);
 
     if !report.obstructions.is_empty() {
         let _ = write!(out, "\nobstructions ({}):", report.obstructions.len());
@@ -725,6 +726,7 @@ pub fn format_diff_impact(report: &DiffImpactReport) -> String {
             let _ = write!(out, "\n  {line}");
         }
     }
+    crate::boundary::append_boundaries_section(&mut out, &report.boundary_contracts, 16);
     if !report.federated_callers.is_empty() {
         let _ = write!(
             out,
@@ -775,6 +777,7 @@ pub fn format_diff_impact_compact(report: &DiffImpactReport) -> String {
             let _ = write!(out, "\n  {line}");
         }
     }
+    crate::boundary::append_boundaries_section(&mut out, &report.boundary_contracts, 8);
     let _ = write!(out, "\nprod callers ({}):", report.prod_callers.len());
     if !report.prod_callers.is_empty() {
         let keep = report.prod_callers.len().min(10);
@@ -1307,24 +1310,7 @@ fn append_grouped_edges(
     edges: &[RelationEdge],
     self_path: Option<&str>,
 ) {
-    if edges.is_empty() {
-        return;
-    }
-    let mut by_rel: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    for edge in edges {
-        let loc = match (edge.peer_path.as_deref(), edge.peer_line) {
-            (Some(p), Some(line)) if self_path == Some(p) => format!(":{line}"),
-            (Some(p), Some(line)) => format!("{p}:{line}"),
-            _ => "unresolved".to_owned(),
-        };
-        by_rel
-            .entry(edge.relation_type.as_str())
-            .or_default()
-            .push(format!("{} ({loc})", edge.peer_label));
-    }
-    for (rel, items) in by_rel {
-        let _ = write!(out, "\n{dir_label} {rel}: {}", items.join(", "));
-    }
+    crate::boundary::append_grouped_edges(out, dir_label, edges, self_path);
 }
 
 fn fmt_loc(path: Option<&str>, line: Option<usize>) -> String {

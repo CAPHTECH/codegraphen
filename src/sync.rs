@@ -619,6 +619,25 @@ pub fn sync_repository_with_options(
         face_cells.push(face);
     }
 
+    let sources_by_path: BTreeMap<&str, &str> = succeeded_files
+        .iter()
+        .filter_map(|f| {
+            std::str::from_utf8(&f.bytes)
+                .ok()
+                .map(|s| (f.rel_path.as_str(), s))
+        })
+        .collect();
+    let boundary_cells = crate::boundary::reconcile_boundaries(
+        &db,
+        &space_id,
+        &parsed_files,
+        &sources_by_path,
+        needs_full_reindex,
+        &drop_inc_ids,
+        &mut doomed_cell_ids,
+        &mut new_incidences,
+    )?;
+
     // Build ONE atomic SpacePatch in dependency-safe order.
     let mut patch = SpacePatch::new(space_id.clone()).with_dangling_policy(DanglingPolicy::Reject);
     for inc_id in drop_inc_ids {
@@ -628,6 +647,9 @@ pub fn sync_repository_with_options(
         patch = patch.upsert_cell(cell);
     }
     for cell in new_defined_cells {
+        patch = patch.upsert_cell(cell);
+    }
+    for cell in boundary_cells {
         patch = patch.upsert_cell(cell);
     }
     for face in face_cells {
@@ -2587,6 +2609,7 @@ fn build_symbol_index(
     for row in existing_rows {
         if deleted_uris.contains(row.source_uri.as_str())
             || replaced_uris.contains(row.source_uri.as_str())
+            || row.source_uri == crate::boundary::BOUNDARY_SOURCE_URI
         {
             continue;
         }
