@@ -17,6 +17,7 @@ pub mod reasoning;
 pub mod scip;
 pub mod storage;
 pub mod sync;
+pub(crate) mod sync_rebind;
 pub mod worktree;
 pub mod xiryu;
 pub mod xiryu_diff;

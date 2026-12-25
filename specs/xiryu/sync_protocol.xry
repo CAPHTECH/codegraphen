@@ -18,19 +18,23 @@ var stub_foo
 var payload_foo
 var edge_b_calls_foo
 var edge_target_is_stub
+var call_is_method
+var bound_to_free_fn
 var extractor_current
 
 init not fs_a_has_foo and fs_a_parse_ok and not fs_b_calls_foo
 init db_a_synced and db_b_synced and extractor_current
 init not cell_foo and not stub_foo and not payload_foo
 init not edge_b_calls_foo and not edge_target_is_stub
+init not call_is_method and not bound_to_free_fn
 
 # Working-tree mutations invalidate the corresponding file sync watermark.
 action edit_file_a_add_foo: true => next.fs_a_has_foo and next.fs_a_parse_ok and not next.db_a_synced
 action edit_file_a_remove_foo: true => not next.fs_a_has_foo and next.fs_a_parse_ok and not next.db_a_synced
 action edit_file_a_syntax_err: true => not next.fs_a_parse_ok and not next.db_a_synced
-action edit_file_b_add_call: not fs_b_calls_foo => next.fs_b_calls_foo and not next.db_b_synced
-action edit_file_b_remove_call: fs_b_calls_foo => not next.fs_b_calls_foo and not next.db_b_synced
+action edit_file_b_add_call: not fs_b_calls_foo => next.fs_b_calls_foo and not next.db_b_synced and not next.call_is_method and not next.bound_to_free_fn
+action edit_file_b_add_method_call: not fs_b_calls_foo => next.fs_b_calls_foo and not next.db_b_synced and next.call_is_method and not next.bound_to_free_fn
+action edit_file_b_remove_call: fs_b_calls_foo => not next.fs_b_calls_foo and not next.db_b_synced and not next.call_is_method and not next.bound_to_free_fn
 
 # Parse failure aborts before touching SQLite or advancing watermarks.
 action sync_a_parse_fail: not db_a_synced and not fs_a_parse_ok => true
@@ -40,8 +44,9 @@ action sync_a_parse_fail: not db_a_synced and not fs_a_parse_ok => true
 action sync_lenient_skip_a_sync_b_add_call: not db_a_synced and not fs_a_parse_ok and not db_b_synced and fs_b_calls_foo => next.edge_b_calls_foo and (cell_foo -> (not next.stub_foo and not next.edge_target_is_stub)) and (not cell_foo -> (next.stub_foo and next.edge_target_is_stub)) and next.db_b_synced
 action sync_lenient_skip_a_sync_b_remove_call: not db_a_synced and not fs_a_parse_ok and not db_b_synced and not fs_b_calls_foo => not next.edge_b_calls_foo and not next.stub_foo and not next.edge_target_is_stub and next.db_b_synced
 
-# Sync file_a when foo is defined: upsert cell+payload, clear stub, rebind incoming edge.
-action sync_a_add_foo: not db_a_synced and fs_a_parse_ok and fs_a_has_foo => next.cell_foo and next.payload_foo and not next.stub_foo and not next.edge_target_is_stub and next.db_a_synced
+# Sync file_a when foo is defined: upsert cell+payload, clear stub, rebind incoming edge
+# via the canonical `resolve_relation` path (preserving `call_is_method`).
+action sync_a_add_foo: not db_a_synced and fs_a_parse_ok and fs_a_has_foo => next.cell_foo and next.payload_foo and not next.stub_foo and not next.edge_target_is_stub and next.db_a_synced and (call_is_method -> not next.bound_to_free_fn)
 
 # Sync file_a when foo is removed: remove cell+payload; stub iff edge_b_calls_foo exists.
 action sync_a_remove_foo: not db_a_synced and fs_a_parse_ok and not fs_a_has_foo => not next.cell_foo and not next.payload_foo and (edge_b_calls_foo -> (next.stub_foo and next.edge_target_is_stub)) and (not edge_b_calls_foo -> (not next.stub_foo and not next.edge_target_is_stub)) and next.db_a_synced
@@ -73,3 +78,6 @@ invariant not edge_b_calls_foo -> not edge_target_is_stub
 
 # Invariant 5: Parse failure never advances file_a watermark.
 invariant not fs_a_parse_ok -> not db_a_synced
+
+# Invariant 6: Incremental rebinding preserves method-call kind and never binds a method call to a free function.
+invariant call_is_method -> not bound_to_free_fn

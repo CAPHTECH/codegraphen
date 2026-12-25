@@ -3,7 +3,7 @@
 use codegraphen::xiryu::XiryuWitness;
 use codegraphen::xiryu_diff::XiryuDiffWitness;
 use codegraphen::{sync_repository, AnalyzerRegistry, CodeGraphDb, CodeGraphQuery};
-use higher_graphen_core::ReviewStatus;
+use higher_graphen_core::{ReviewStatus, Severity};
 use higher_graphen_reasoning::obstruction::{Obstruction, ObstructionType};
 
 fn is_obs_type(o: &Obstruction, name: &str) -> bool {
@@ -1038,6 +1038,102 @@ fn non_xiryu_repo_emits_zero_unmodeled_boundary_obstructions() {
         diff.obstructions
     );
     assert!(diff.completion_candidates.is_empty());
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn detects_unmodeled_caller_entry_bypassing_verified_core_symbol() {
+    let dir = temp_dir("unmodeled_caller");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write_file(
+        &repo,
+        "src/lib.rs",
+        "pub mod core;\npub mod canonical;\npub mod bypass;\n",
+    );
+    write_file(&repo, "src/core.rs", "pub fn core_resolve() {}\n");
+    write_file(
+        &repo,
+        "src/canonical.rs",
+        "pub fn canonical_entry() {\n    crate::core::core_resolve();\n}\n",
+    );
+    write_file(
+        &repo,
+        "src/bypass.rs",
+        "pub fn bypass_entry() {\n    crate::core::core_resolve();\n}\n",
+    );
+    write_file(
+        &repo,
+        "specs/resolve.xry",
+        "mode induction\nsteps 1\nvar ok\ninit ok\nforbid not ok\n",
+    );
+    sync_repository(&repo, &db, &registry).unwrap();
+
+    let raw_db = CodeGraphDb::open(&db).unwrap();
+    let spec_sha = raw_db
+        .load_indexed_files()
+        .unwrap()
+        .get("specs/resolve.xry")
+        .unwrap()
+        .sha256
+        .clone();
+    drop(raw_db);
+
+    let ev_path = dir.join("ev.json");
+    fs::write(
+        &ev_path,
+        serde_json::to_string_pretty(&json!({
+            "schema": "xiryu-check/v1",
+            "results": [{
+                "spec": "specs/resolve.xry",
+                "status": "VERIFIED",
+                "mode": "induction",
+                "evidence": {
+                    "schema": "xiryu-evidence/v1",
+                    "spec_sha256": spec_sha,
+                    "scope_kind": "unbounded_proof",
+                    "bound_steps": 1,
+                    "kernel_certified": true,
+                    "code_refs": [
+                        { "path": "src/core.rs", "symbol": "core_resolve", "line": 1, "role": "action" },
+                        { "path": "src/canonical.rs", "symbol": "canonical_entry", "line": 1, "role": "action" }
+                    ]
+                }
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let q = CodeGraphQuery::open(&db).unwrap();
+    q.evidence("ingest", Some("xiryu"), Some(&ev_path), 20)
+        .unwrap();
+
+    let audit = q.audit(false).unwrap();
+    let caller_obs: Vec<&Obstruction> = audit
+        .obstructions
+        .iter()
+        .filter(|o| is_obs_type(o, "unmodeled_caller_entry"))
+        .collect();
+    assert_eq!(
+        caller_obs.len(),
+        1,
+        "expected 1 unmodeled_caller_entry, got {caller_obs:?}"
+    );
+    assert_eq!(caller_obs[0].severity, Severity::High);
+    assert!(caller_obs[0].explanation.summary.contains("bypass_entry"));
+    assert!(!caller_obs[0]
+        .explanation
+        .summary
+        .contains("canonical_entry"));
+    assert!(audit
+        .completion_candidates
+        .iter()
+        .any(|c| c.review_status == ReviewStatus::Unreviewed
+            && c.inferred_from.contains(&caller_obs[0].id)));
 
     let _ = fs::remove_dir_all(dir);
 }
