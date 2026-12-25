@@ -3,6 +3,7 @@
 
 pub mod analyzer;
 pub mod config;
+pub mod dynamic_evidence;
 pub mod error;
 pub mod federation;
 pub mod format;

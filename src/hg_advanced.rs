@@ -749,6 +749,26 @@ pub fn select_minimal_tests_with_graph(
         }
     }
 
+    for (tid, uid) in
+        crate::dynamic_evidence::load_dynamic_test_hits(db, &universe_keys, &test_ids)?
+    {
+        covered_at_initial.insert(uid.clone());
+        test_reach
+            .entry(tid)
+            .or_default()
+            .entry(uid)
+            .and_modify(|cur| {
+                cur.min_hops = cur.min_hops.min(1);
+                cur.min_cost = cur.min_cost.min(1);
+                cur.has_definite = true;
+            })
+            .or_insert(ReachInfo {
+                min_hops: 1,
+                min_cost: 1,
+                has_definite: true,
+            });
+    }
+
     let uncovered_after_initial: Vec<String> = direct_target_ids
         .iter()
         .filter(|uid| !covered_at_initial.contains(*uid))
@@ -1970,8 +1990,11 @@ fn collect_diff_xiryu_findings(
         Confidence::new(1.0)?,
     )
     .with_review_status(ReviewStatus::Unreviewed);
-    let obstructions =
+    let mut obstructions =
         crate::xiryu::collect_xiryu_diff_obstructions(db, space_id, target_ids, &xiryu_prov)?;
+    obstructions.extend(crate::dynamic_evidence::collect_dynamic_diff_obstructions(
+        db, space_id, target_ids,
+    )?);
     let mut candidates = if obstructions.is_empty() {
         Vec::new()
     } else {
