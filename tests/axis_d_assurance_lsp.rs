@@ -564,6 +564,15 @@ fn d2_live_rust_analyzer_probe_if_installed() {
         eprintln!("rust-analyzer not installed; skipping live D2 probe");
         return;
     }
+    // Skip when `rust-analyzer` on PATH is an uninstalled rustup proxy shim.
+    let runnable = Command::new("rust-analyzer")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if !runnable {
+        eprintln!("rust-analyzer is not runnable (missing component/shim); skipping live D2 probe");
+        return;
+    }
     let dir = make_temp_dir("d2_live_ra");
     let db_path = dir.join("index.db");
     write_file(
