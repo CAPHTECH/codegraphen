@@ -7,8 +7,8 @@ use crate::model::{ExtractedSymbol, SymbolKind};
 use crate::storage::{CodeGraphDb, IndexedFileRecord};
 use crate::xiryu::{extract_witness, XiryuCodeRef, XiryuWitness};
 use crate::xiryu_symhash::{
-    extend_decorator_start_line, extract_line_span_bytes, is_js_ts_path, normalize_js_ts_slice,
-    normalize_symbol_source, parse_js_ts, sha256_hex, JsTsParsed,
+    extend_decorator_start_line, extract_line_span_bytes, normalize_symbol_source,
+    normalize_ts_slice, parse_source_ts, sha256_hex, TsParsed,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -119,8 +119,8 @@ fn merge_worst_contract_status(ev: Option<&Value>, rec: &Value, w: &XiryuWitness
 
 fn classify_contract_status(raw: &str, scope_kind: &str) -> (u8, String) {
     match raw.trim().to_ascii_uppercase().as_str() {
-        "FAIL" | "VIOLATION" | "INVALID_TRACE" | "REJECTED" | "ERROR" | "REFUTED"
-        | "COUNTEREXAMPLE" | "MISMATCH" | "UNSOUND" => (3, "VIOLATION".to_owned()),
+        "FAIL" | "VIOLATION" | "PROPERTY_VIOLATED" | "INVALID_TRACE" | "REJECTED" | "ERROR"
+        | "REFUTED" | "COUNTEREXAMPLE" | "MISMATCH" | "UNSOUND" => (3, "VIOLATION".to_owned()),
         "PASS" | "VERIFIED" | "SATISFIED" | "CONFORMS" | "MATCH" | "ALLOWED" | "ADDED" | "OK" => {
             let norm = if matches!(scope_kind, "unbounded_proof" | "bounded_check") {
                 "VERIFIED"
@@ -211,7 +211,7 @@ struct CachedFile {
     file_sha: Option<String>,
     norm_computed: bool,
     norm_file_sha: Option<String>,
-    js_ts_parsed: Option<Option<JsTsParsed>>,
+    ts_parsed: Option<Option<TsParsed>>,
     text: Option<String>,
     parsed: bool,
     symbols: Option<Vec<ExtractedSymbol>>,
@@ -225,7 +225,7 @@ impl CachedFile {
             file_sha,
             norm_computed: true,
             norm_file_sha: None,
-            js_ts_parsed: Some(None),
+            ts_parsed: Some(None),
             text: None,
             parsed: true,
             symbols: None,
@@ -239,15 +239,11 @@ impl CachedFile {
         s: usize,
         e: usize,
     ) -> Option<String> {
-        if is_js_ts_path(rel_path) {
-            let parsed = self
-                .js_ts_parsed
-                .get_or_insert_with(|| parse_js_ts(text, rel_path))
-                .as_ref()?;
-            Some(normalize_js_ts_slice(text, s, e, parsed))
-        } else {
-            normalize_symbol_source(text.get(s..e)?, rel_path)
-        }
+        let parsed = self
+            .ts_parsed
+            .get_or_insert_with(|| parse_source_ts(text, rel_path))
+            .as_ref()?;
+        Some(normalize_ts_slice(text, s, e, parsed))
     }
 }
 
@@ -267,7 +263,7 @@ impl TargetHashCache {
                             file_sha: Some(sha256_hex(&bytes)),
                             norm_computed: false,
                             norm_file_sha: None,
-                            js_ts_parsed: None,
+                            ts_parsed: None,
                             text: String::from_utf8(bytes).ok(),
                             parsed: false,
                             symbols: None,

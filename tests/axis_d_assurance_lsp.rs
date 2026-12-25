@@ -175,7 +175,7 @@ mod tests {
         target_cell_id: None,
         confidence: 0.85,
         source_uri: "lcov.info".to_owned(),
-        witness_json: r#"{"hits":2}"#.to_owned(),
+        witness_json: format!(r#"{{"hits":2,"target_code_sha256":"{code_sha}"}}"#),
         recorded_at: 100,
     })
     .expect("upsert");
@@ -208,7 +208,7 @@ mod tests {
         target_cell_id: None,
         confidence: 0.85,
         source_uri: "lcov.info".to_owned(),
-        witness_json: r#"{"hits":5}"#.to_owned(),
+        witness_json: format!(r#"{{"hits":5,"target_code_sha256":"{code_sha}"}}"#),
         recorded_at: 100,
     })
     .expect("upsert");
@@ -833,7 +833,9 @@ fn d1_h1_h2_h4_m1_m2_m3_assurance_regressions() {
         "single_trace",
     ))
     .unwrap();
-    // M2: trace `call` credits both caller and callee; `test_hit` credits target only.
+    // M2 + N3: trace `call` credits both caller and callee only with fresh hashes; `test_hit` credits target only.
+    let code_a_edited = code_a.replace("MAX: u64 = 10", "MAX: u64 = 999999");
+    let code_a_edited_sha = sha256_hex(code_a_edited.as_bytes());
     db.upsert_evidence_record(&EvidenceRecord {
         evidence_id: "ev:m2:call".to_owned(),
         kind: "trace".to_owned(),
@@ -841,7 +843,9 @@ fn d1_h1_h2_h4_m1_m2_m3_assurance_regressions() {
         target_cell_id: Some(id_callee.clone()),
         confidence: 0.9,
         source_uri: "trace.jsonl".to_owned(),
-        witness_json: r#"{"kind":"call","count":1}"#.to_owned(),
+        witness_json: format!(
+            r#"{{"kind":"call","count":1,"subject_code_sha256":"{code_a_edited_sha}","target_code_sha256":"{code_a_edited_sha}"}}"#
+        ),
         recorded_at: 1,
     })
     .unwrap();
@@ -852,7 +856,9 @@ fn d1_h1_h2_h4_m1_m2_m3_assurance_regressions() {
         target_cell_id: Some(id_hit.clone()),
         confidence: 0.9,
         source_uri: "trace.jsonl".to_owned(),
-        witness_json: r#"{"kind":"test_hit","count":1}"#.to_owned(),
+        witness_json: format!(
+            r#"{{"kind":"test_hit","count":1,"target_code_sha256":"{code_a_edited_sha}"}}"#
+        ),
         recorded_at: 1,
     })
     .unwrap();
@@ -869,11 +875,7 @@ fn d1_h1_h2_h4_m1_m2_m3_assurance_regressions() {
     })
     .unwrap();
     // Edit const MAX in src/a.rs to trigger SymbolFreshFileChanged for sym_const_ctx.
-    write_file(
-        &dir,
-        "src/a.rs",
-        &code_a.replace("MAX: u64 = 10", "MAX: u64 = 999999"),
-    );
+    write_file(&dir, "src/a.rs", &code_a_edited);
 
     let (_, entries) = compute_assurance_heatmap(&db).expect("heatmap");
     let find = |cid: &str| entries.iter().find(|e| e.cell_id == cid).unwrap();
@@ -904,5 +906,113 @@ fn d1_h1_h2_h4_m1_m2_m3_assurance_regressions() {
         .verified
         .iter()
         .all(|e| !e.violated_proof && !e.stale_proof));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn n3_dynamic_coverage_and_trace_fail_closed() {
+    let dir = make_temp_dir("n3_fail_closed");
+    let db_path = dir.join("index.db");
+    let code = "pub fn latest_zero() {}\npub fn legacy_hashless() {}\npub fn trace_hashless() {}\npub fn trace_stale() {}\npub fn trace_caller() {}\npub fn trace_callee_stale() {}\n";
+    write_file(&dir, "src/lib.rs", code);
+    sync_repository(&dir, &db_path, &AnalyzerRegistry::with_defaults()).expect("sync");
+    let sha = sha256_hex(code.as_bytes());
+    let db = CodeGraphDb::open(&db_path).expect("open");
+
+    let id_zero = find_cell_id(&db_path, "latest_zero");
+    let id_legacy = find_cell_id(&db_path, "legacy_hashless");
+    let id_t_hashless = find_cell_id(&db_path, "trace_hashless");
+    let id_t_stale = find_cell_id(&db_path, "trace_stale");
+    let id_caller = find_cell_id(&db_path, "trace_caller");
+    let id_callee_stale = find_cell_id(&db_path, "trace_callee_stale");
+
+    // (a) Old lcov hits=5 + newer coverage hits=0 -> Unverified
+    db.upsert_evidence_record(&EvidenceRecord {
+        evidence_id: "ev:n3:old_hit".to_owned(),
+        kind: "lcov".to_owned(),
+        subject_cell_id: id_zero.clone(),
+        target_cell_id: None,
+        confidence: 0.9,
+        source_uri: "lcov.info".to_owned(),
+        witness_json: format!(r#"{{"hits":5,"target_code_sha256":"{sha}"}}"#),
+        recorded_at: 10,
+    })
+    .unwrap();
+    db.upsert_evidence_record(&EvidenceRecord {
+        evidence_id: "ev:n3:new_zero".to_owned(),
+        kind: "coverage".to_owned(),
+        subject_cell_id: id_zero.clone(),
+        target_cell_id: None,
+        confidence: 0.0,
+        source_uri: "lcov.info".to_owned(),
+        witness_json: format!(r#"{{"hits":0,"target_code_sha256":"{sha}"}}"#),
+        recorded_at: 20,
+    })
+    .unwrap();
+    // (b) Hashless legacy lcov hits=5 -> Unverified
+    db.upsert_evidence_record(&EvidenceRecord {
+        evidence_id: "ev:n3:legacy_hashless".to_owned(),
+        kind: "lcov".to_owned(),
+        subject_cell_id: id_legacy.clone(),
+        target_cell_id: None,
+        confidence: 0.9,
+        source_uri: "lcov.info".to_owned(),
+        witness_json: r#"{"hits":5}"#.to_owned(),
+        recorded_at: 10,
+    })
+    .unwrap();
+    // (c) Hashless / stale trace -> Unverified
+    db.upsert_evidence_record(&EvidenceRecord {
+        evidence_id: "ev:n3:trace_hashless".to_owned(),
+        kind: "trace".to_owned(),
+        subject_cell_id: id_legacy.clone(),
+        target_cell_id: Some(id_t_hashless.clone()),
+        confidence: 0.9,
+        source_uri: "trace.jsonl".to_owned(),
+        witness_json: r#"{"kind":"test_hit","count":1}"#.to_owned(),
+        recorded_at: 10,
+    })
+    .unwrap();
+    db.upsert_evidence_record(&EvidenceRecord {
+        evidence_id: "ev:n3:trace_stale".to_owned(),
+        kind: "trace".to_owned(),
+        subject_cell_id: id_legacy.clone(),
+        target_cell_id: Some(id_t_stale.clone()),
+        confidence: 0.9,
+        source_uri: "trace.jsonl".to_owned(),
+        witness_json: r#"{"kind":"test_hit","count":1,"target_code_sha256":"deadbeef"}"#.to_owned(),
+        recorded_at: 10,
+    })
+    .unwrap();
+    db.upsert_evidence_record(&EvidenceRecord {
+        evidence_id: "ev:n3:trace_call_stale".to_owned(),
+        kind: "trace".to_owned(),
+        subject_cell_id: id_caller.clone(),
+        target_cell_id: Some(id_callee_stale.clone()),
+        confidence: 0.9,
+        source_uri: "trace.jsonl".to_owned(),
+        witness_json: format!(
+            r#"{{"kind":"call","count":1,"subject_code_sha256":"{sha}","target_code_sha256":"deadbeef"}}"#
+        ),
+        recorded_at: 10,
+    })
+    .unwrap();
+
+    let (_, entries) = compute_assurance_heatmap(&db).expect("heatmap");
+    let tier = |cid: &str| entries.iter().find(|e| e.cell_id == cid).unwrap().tier;
+    for cid in [
+        &id_zero,
+        &id_legacy,
+        &id_t_hashless,
+        &id_t_stale,
+        &id_caller,
+        &id_callee_stale,
+    ] {
+        assert_eq!(
+            tier(cid),
+            AssuranceTier::Unverified,
+            "{cid} must be Unverified"
+        );
+    }
     let _ = fs::remove_dir_all(dir);
 }

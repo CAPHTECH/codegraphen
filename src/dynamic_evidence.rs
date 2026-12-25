@@ -171,7 +171,18 @@ pub fn parse_trace_evidence(
     if count == 0 {
         return Err(bad_input("invalid trace JSONL: input is empty"));
     }
-    Ok(build_trace_records(calls, hits, uri, now))
+    let payloads = db.load_all_payloads()?;
+    let indexed_files = db.load_indexed_files()?;
+    let repo_root = db.load_repo_root()?;
+    Ok(build_trace_records(
+        calls,
+        hits,
+        &payloads,
+        &indexed_files,
+        repo_root.as_deref(),
+        uri,
+        now,
+    ))
 }
 
 /// Emits `uncovered_dynamic_target` obstructions (`ReviewStatus::Unreviewed`) for
@@ -214,7 +225,7 @@ pub fn collect_dynamic_diff_obstructions(
             continue;
         }
         let uncovered = match cov_by_cell.get(tid) {
-            Some(c) => c.hits == 0,
+            Some(&hits) => hits == 0,
             None => cov_files.contains(&norm_path(&p.rel_path)),
         };
         if !uncovered {
@@ -241,37 +252,48 @@ pub fn collect_dynamic_diff_obstructions(
     Ok(out)
 }
 
-#[derive(Clone, Copy)]
-struct LatestCov {
-    recorded_at: i64,
-    is_coverage_kind: bool,
-    hits: u64,
+fn latest_coverage_map(records: &[EvidenceRecord]) -> (BTreeMap<String, u64>, BTreeSet<String>) {
+    let cov_by_cell = select_latest_coverage_records(records)
+        .into_iter()
+        .map(|(k, (_, hits))| (k, hits))
+        .collect();
+    let cov_files = records
+        .iter()
+        .map(|rec| norm_path(&rec.source_uri))
+        .collect();
+    (cov_by_cell, cov_files)
 }
-
-fn latest_coverage_map(
-    records: &[EvidenceRecord],
-) -> (BTreeMap<String, LatestCov>, BTreeSet<String>) {
-    let mut cov_by_cell: BTreeMap<String, LatestCov> = BTreeMap::new();
-    let mut cov_files: BTreeSet<String> = BTreeSet::new();
+/// Selects the winning dynamic coverage record per `subject_cell_id`.
+/// Tie-break: latest `recorded_at`, preferring `kind = "coverage"` over legacy `"lcov"`,
+/// and fail-closed on lower `hits` when timestamps and kind tie.
+pub(crate) fn select_latest_coverage_records<'a>(
+    records: &'a [EvidenceRecord],
+) -> BTreeMap<String, (&'a EvidenceRecord, u64)> {
+    let mut best: BTreeMap<String, (&'a EvidenceRecord, u64)> = BTreeMap::new();
     for rec in records {
-        let cand = LatestCov {
-            recorded_at: rec.recorded_at,
-            is_coverage_kind: rec.kind == COVERAGE_EVIDENCE_KIND,
-            hits: extract_cov_hits(rec),
-        };
-        cov_by_cell
-            .entry(rec.subject_cell_id.clone())
+        if !matches!(rec.kind.as_str(), COVERAGE_EVIDENCE_KIND | "lcov") {
+            continue;
+        }
+        let hits = extract_cov_hits(rec);
+        best.entry(rec.subject_cell_id.clone())
             .and_modify(|cur| {
-                let cand_key = (cand.recorded_at, cand.is_coverage_kind, Reverse(cand.hits));
-                let cur_key = (cur.recorded_at, cur.is_coverage_kind, Reverse(cur.hits));
+                let cand_key = (
+                    rec.recorded_at,
+                    rec.kind == COVERAGE_EVIDENCE_KIND,
+                    Reverse(hits),
+                );
+                let cur_key = (
+                    cur.0.recorded_at,
+                    cur.0.kind == COVERAGE_EVIDENCE_KIND,
+                    Reverse(cur.1),
+                );
                 if cand_key > cur_key {
-                    *cur = cand;
+                    *cur = (rec, hits);
                 }
             })
-            .or_insert(cand);
-        cov_files.insert(norm_path(&rec.source_uri));
+            .or_insert((rec, hits));
     }
-    (cov_by_cell, cov_files)
+    best
 }
 
 fn extract_cov_hits(rec: &EvidenceRecord) -> u64 {
@@ -394,12 +416,15 @@ fn merge_cov(by_id: &mut BTreeMap<String, EvidenceRecord>, inc: EvidenceRecord) 
     by_id.insert(inc.evidence_id.clone(), inc);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_trace_rec(
     kind: &str,
     count: u64,
     tests: Vec<String>,
     subject_cell_id: String,
     target_cell_id: String,
+    subject_code_sha256: Option<String>,
+    target_code_sha256: Option<String>,
     uri: &str,
     recorded_at: i64,
 ) -> EvidenceRecord {
@@ -413,6 +438,8 @@ fn parse_trace_rec(
         kind: kind.to_owned(),
         count,
         tests,
+        target_code_sha256,
+        subject_code_sha256,
         review_status: "unreviewed".to_owned(),
     };
     EvidenceRecord {
@@ -427,28 +454,168 @@ fn parse_trace_rec(
     }
 }
 
+fn cell_file_sha(
+    cell_id: &str,
+    payloads: &BTreeMap<String, crate::model::SymbolPayload>,
+    indexed_files: &BTreeMap<String, crate::storage::IndexedFileRecord>,
+    repo_root: Option<&str>,
+    cache: &mut BTreeMap<String, Option<String>>,
+) -> Option<String> {
+    let rel = payloads
+        .get(cell_id)
+        .map(|p| norm_path(&p.rel_path))
+        .or_else(|| cell_id.strip_prefix("file:").map(norm_path))?;
+    if let Some(cached) = cache.get(&rel) {
+        return cached.clone();
+    }
+    let sha = compute_file_sha256(indexed_files, repo_root, &rel);
+    cache.insert(rel, sha.clone());
+    sha
+}
+
 fn build_trace_records(
     calls: BTreeMap<(String, String), TraceCallAgg>,
     hits: BTreeMap<(String, String), u64>,
+    payloads: &BTreeMap<String, crate::model::SymbolPayload>,
+    indexed_files: &BTreeMap<String, crate::storage::IndexedFileRecord>,
+    repo_root: Option<&str>,
     uri: &str,
     now: i64,
 ) -> Vec<EvidenceRecord> {
-    calls
-        .into_iter()
-        .map(|((a, b), g)| {
-            parse_trace_rec(
-                "call",
-                g.count,
-                g.tests.into_iter().collect(),
-                a,
-                b,
-                uri,
-                now,
-            )
-        })
-        .chain(
-            hits.into_iter()
-                .map(|((t, s), n)| parse_trace_rec("test_hit", n, Vec::new(), t, s, uri, now)),
-        )
-        .collect()
+    let mut cache: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut out = Vec::with_capacity(calls.len() + hits.len());
+    for ((a, b), g) in calls {
+        let subj_sha = cell_file_sha(&a, payloads, indexed_files, repo_root, &mut cache);
+        let tgt_sha = cell_file_sha(&b, payloads, indexed_files, repo_root, &mut cache);
+        out.push(parse_trace_rec(
+            "call",
+            g.count,
+            g.tests.into_iter().collect(),
+            a,
+            b,
+            subj_sha,
+            tgt_sha,
+            uri,
+            now,
+        ));
+    }
+    for ((t, s), n) in hits {
+        let tgt_sha = cell_file_sha(&s, payloads, indexed_files, repo_root, &mut cache);
+        out.push(parse_trace_rec(
+            "test_hit",
+            n,
+            Vec::new(),
+            t,
+            s,
+            None,
+            tgt_sha,
+            uri,
+            now,
+        ));
+    }
+    out
+}
+
+/// Returns `true` when `expected` matches the current disk (or indexed watermark)
+/// SHA-256 for the file owning `cell_id`. Fails closed on missing hash or path.
+pub(crate) fn cell_sha_matches(
+    db: &CodeGraphDb,
+    indexed_files: &BTreeMap<String, crate::storage::IndexedFileRecord>,
+    repo_root: Option<&str>,
+    cell_id: &str,
+    expected: Option<&str>,
+    hash_cache: &mut crate::xiryu_contract::TargetHashCache,
+) -> bool {
+    let Some(expected) = expected else {
+        return false;
+    };
+    let Some(rel) =
+        crate::xiryu_contract::target_code_rel_path(db, indexed_files, repo_root, cell_id, None)
+    else {
+        return false;
+    };
+    hash_cache
+        .file_sha256(indexed_files, repo_root, &rel)
+        .as_deref()
+        == Some(expected)
+}
+
+/// Evaluates whether a `trace` record is fresh and returns the cell IDs credited
+/// with dynamic execution. Fails closed on missing or mismatched SHA-256 hashes.
+pub(crate) fn fresh_trace_cells(
+    db: &CodeGraphDb,
+    indexed_files: &BTreeMap<String, crate::storage::IndexedFileRecord>,
+    repo_root: Option<&str>,
+    rec: &EvidenceRecord,
+    hash_cache: &mut crate::xiryu_contract::TargetHashCache,
+) -> Vec<String> {
+    let Ok(val) = serde_json::from_str::<Value>(&rec.witness_json) else {
+        return Vec::new();
+    };
+    let trace_kind = val.get("kind").and_then(Value::as_str);
+    let tgt_sha = val.get("target_code_sha256").and_then(Value::as_str);
+    let subj_sha = val.get("subject_code_sha256").and_then(Value::as_str);
+    if trace_kind == Some("call") {
+        let subj_ok = cell_sha_matches(
+            db,
+            indexed_files,
+            repo_root,
+            &rec.subject_cell_id,
+            subj_sha,
+            hash_cache,
+        );
+        let tgt_ok = rec
+            .target_cell_id
+            .as_deref()
+            .is_none_or(|t| cell_sha_matches(db, indexed_files, repo_root, t, tgt_sha, hash_cache));
+        if subj_ok && tgt_ok {
+            let mut out = vec![rec.subject_cell_id.clone()];
+            if let Some(ref target) = rec.target_cell_id {
+                out.push(target.clone());
+            }
+            return out;
+        }
+        return Vec::new();
+    }
+    let cid = rec
+        .target_cell_id
+        .as_deref()
+        .unwrap_or(&rec.subject_cell_id);
+    if cell_sha_matches(db, indexed_files, repo_root, cid, tgt_sha, hash_cache) {
+        vec![cid.to_owned()]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Evaluates whether a winning `coverage`/`lcov` record is fresh (fail-closed).
+pub(crate) fn is_fresh_winning_coverage(
+    db: &CodeGraphDb,
+    indexed_files: &BTreeMap<String, crate::storage::IndexedFileRecord>,
+    repo_root: Option<&str>,
+    rec: &EvidenceRecord,
+    latest_cov: &BTreeMap<String, (&EvidenceRecord, u64)>,
+    hash_cache: &mut crate::xiryu_contract::TargetHashCache,
+) -> bool {
+    let is_winner = latest_cov
+        .get(&rec.subject_cell_id)
+        .is_some_and(|(w, hits)| w.evidence_id == rec.evidence_id && *hits > 0);
+    if !is_winner {
+        return false;
+    }
+    let exp = serde_json::from_str::<Value>(&rec.witness_json)
+        .ok()
+        .and_then(|v| {
+            v.get("target_code_sha256")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+    cell_sha_matches(
+        db,
+        indexed_files,
+        repo_root,
+        &rec.subject_cell_id,
+        exp.as_deref(),
+        hash_cache,
+    )
 }

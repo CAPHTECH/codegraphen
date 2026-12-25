@@ -31,6 +31,10 @@ pub(crate) struct TraceWitness {
     pub(crate) count: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) tests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) target_code_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) subject_code_sha256: Option<String>,
     pub(crate) review_status: String,
 }
 
@@ -203,11 +207,30 @@ pub(crate) fn build_file_symbol_index(
     map
 }
 
+fn is_external_registry_or_vendor_path(norm: &str) -> bool {
+    const SEGMENTS: &[&str] = &[
+        ".cargo/registry/",
+        ".cargo/git/",
+        "node_modules/",
+        "site-packages/",
+        "dist-packages/",
+        ".venv/",
+        "venv/",
+    ];
+    let padded = format!("/{norm}");
+    SEGMENTS
+        .iter()
+        .any(|seg| padded.contains(&format!("/{seg}")))
+}
+
 pub(crate) fn match_indexed_file<'a>(
     sf: &str,
     index: &'a BTreeMap<String, Vec<&SymbolPayload>>,
 ) -> Option<&'a str> {
     let norm = norm_path(sf);
+    if is_external_registry_or_vendor_path(&norm) {
+        return None;
+    }
     if let Some((k, _)) = index.get_key_value(&norm) {
         return Some(k.as_str());
     }

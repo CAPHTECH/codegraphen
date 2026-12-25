@@ -6,9 +6,7 @@ use crate::model::{EvidenceRecord, EvidenceSummaryReport};
 use crate::storage::{CodeGraphDb, IndexedFileRecord};
 use crate::sync::CODE_SPACE_ID;
 use crate::xiryu::{check_stale, resolve_spec_rel_path, XiryuWitness};
-use crate::xiryu_contract::{
-    target_code_freshness, target_code_rel_path, CodeFreshness, TargetHashCache,
-};
+use crate::xiryu_contract::{target_code_freshness, CodeFreshness, TargetHashCache};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -178,21 +176,15 @@ pub fn compute_assurance_heatmap(
     let tested_pks = load_tested_pks(conn)?;
     let records = load_all_evidence_records(conn)?;
 
-    let needs_files = records.iter().any(|r| {
-        r.kind == "xiryu"
-            || (matches!(r.kind.as_str(), "coverage" | "lcov")
-                && r.witness_json.contains("target_code_sha256"))
-    });
-    let indexed_files = if needs_files {
-        db.load_indexed_files()?
+    let needs_files = records
+        .iter()
+        .any(|r| matches!(r.kind.as_str(), "xiryu" | "coverage" | "lcov" | "trace"));
+    let (indexed_files, repo_root) = if needs_files {
+        (db.load_indexed_files()?, db.load_repo_root()?)
     } else {
-        BTreeMap::new()
+        (BTreeMap::new(), None)
     };
-    let repo_root = if needs_files {
-        db.load_repo_root()?
-    } else {
-        None
-    };
+    let latest_cov = crate::dynamic_evidence::select_latest_coverage_records(&records);
 
     let mut signals: BTreeMap<String, CellSignals> = BTreeMap::new();
     let mut violations = ViolationSets::default();
@@ -203,6 +195,7 @@ pub fn compute_assurance_heatmap(
             &indexed_files,
             repo_root.as_deref(),
             rec,
+            &latest_cov,
             &mut hash_cache,
             &mut signals,
             &mut violations,
@@ -408,11 +401,13 @@ fn load_all_evidence_records(conn: &rusqlite::Connection) -> Result<Vec<Evidence
         .map_err(Into::into)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_evidence_record(
     db: &CodeGraphDb,
     indexed_files: &BTreeMap<String, IndexedFileRecord>,
     repo_root: Option<&str>,
     rec: &EvidenceRecord,
+    latest_cov: &BTreeMap<String, (&EvidenceRecord, u64)>,
     hash_cache: &mut TargetHashCache,
     signals: &mut BTreeMap<String, CellSignals>,
     violations: &mut ViolationSets,
@@ -427,63 +422,33 @@ fn apply_evidence_record(
             signals,
             violations,
         );
-        return;
-    }
-    if rec.kind == "trace" {
-        apply_trace_record(rec, signals);
-        return;
-    }
-    if is_positive_dynamic_evidence(rec)
-        && is_dynamic_code_fresh(db, indexed_files, repo_root, rec, hash_cache)
+    } else if rec.kind == "trace" {
+        for cid in crate::dynamic_evidence::fresh_trace_cells(
+            db,
+            indexed_files,
+            repo_root,
+            rec,
+            hash_cache,
+        ) {
+            let entry = signals.entry(cid).or_default();
+            entry.dynamic = true;
+            entry.kinds.insert(rec.kind.clone());
+        }
+    } else if matches!(rec.kind.as_str(), "coverage" | "lcov")
+        && is_positive_dynamic_evidence(rec)
+        && crate::dynamic_evidence::is_fresh_winning_coverage(
+            db,
+            indexed_files,
+            repo_root,
+            rec,
+            latest_cov,
+            hash_cache,
+        )
     {
         let entry = signals.entry(rec.subject_cell_id.clone()).or_default();
         entry.dynamic = true;
         entry.kinds.insert(rec.kind.clone());
     }
-}
-
-fn apply_trace_record(rec: &EvidenceRecord, signals: &mut BTreeMap<String, CellSignals>) {
-    let trace_kind = serde_json::from_str::<Value>(&rec.witness_json)
-        .ok()
-        .and_then(|v| v.get("kind").and_then(Value::as_str).map(str::to_owned));
-    let mut mark = |cid: &str| {
-        let entry = signals.entry(cid.to_owned()).or_default();
-        entry.dynamic = true;
-        entry.kinds.insert(rec.kind.clone());
-    };
-    if trace_kind.as_deref() == Some("call") {
-        mark(&rec.subject_cell_id);
-        if let Some(ref target) = rec.target_cell_id {
-            mark(target);
-        }
-    } else if let Some(ref target) = rec.target_cell_id {
-        mark(target);
-    } else {
-        mark(&rec.subject_cell_id);
-    }
-}
-
-fn is_dynamic_code_fresh(
-    db: &CodeGraphDb,
-    indexed_files: &BTreeMap<String, IndexedFileRecord>,
-    repo_root: Option<&str>,
-    rec: &EvidenceRecord,
-    hash_cache: &mut TargetHashCache,
-) -> bool {
-    let Ok(val) = serde_json::from_str::<Value>(&rec.witness_json) else {
-        return true;
-    };
-    let Some(expected) = val.get("target_code_sha256").and_then(Value::as_str) else {
-        return true;
-    };
-    let Some(rel) = target_code_rel_path(db, indexed_files, repo_root, &rec.subject_cell_id, None)
-    else {
-        return false;
-    };
-    hash_cache
-        .file_sha256(indexed_files, repo_root, &rel)
-        .as_deref()
-        == Some(expected)
 }
 
 fn apply_xiryu_record(
