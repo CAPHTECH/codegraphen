@@ -2070,3 +2070,370 @@ fn live_xiryu_symhash_e2e_comment_sibling_logic_reingest_remove() {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn c1_js_ts_go_symhash_regex_asi_and_fail_closed() {
+    let dir = temp_dir("c1_js_ts_go");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write_file(
+        &repo,
+        "src/url.ts",
+        "export function normalize(u: string): string {\n\
+             const re = /^https?:\\/\\//;\n\
+             return u.replace(/\\/*$/, '').replace(re, '');\n\
+         }\n\
+         export function asi(x: number): number {\n\
+             return\n\
+                 x;\n\
+         }\n",
+    );
+    write_file(
+        &repo,
+        "src/bad.js",
+        "export function broken() { return 1; }\n",
+    );
+    write_file(
+        &repo,
+        "src/norm.go",
+        "package p\nfunc Clean(u string) string {\n\t// comment\n\treturn `http://a//b` + u\n}\n",
+    );
+    write_file(&repo, "specs/c1.dsl", "mode induction\nhorizon 2\n");
+    sync_repository(&repo, &db, &registry).unwrap();
+
+    let raw_db = CodeGraphDb::open(&db).unwrap();
+    let spec_sha = raw_db.load_indexed_files().unwrap()["specs/c1.dsl"]
+        .sha256
+        .clone();
+    drop(raw_db);
+
+    // Corrupt src/bad.js on disk after sync so tree-sitter fails closed -> target_symbol_sha256 is None.
+    write_file(
+        &repo,
+        "src/bad.js",
+        "export function broken( { return 1; }\n",
+    );
+
+    let q = CodeGraphQuery::open(&db).unwrap();
+    let ev = dir.join("ev_c1.json");
+    fs::write(
+        &ev,
+        serde_json::to_string(&json!({
+            "schema": "xiryu-check/v1",
+            "results": [{
+                "spec": "specs/c1.dsl",
+                "status": "VERIFIED",
+                "mode": "induction",
+                "evidence": {
+                    "schema": "xiryu-evidence/v1",
+                    "spec_sha256": spec_sha,
+                    "scope_kind": "unbounded_proof",
+                    "kernel_certified": true,
+                    "code_refs": [
+                        { "path": "src/url.ts", "symbol": "normalize", "line": 1, "role": "action" },
+                        { "path": "src/url.ts", "symbol": "asi", "line": 5, "role": "action" },
+                        { "path": "src/bad.js", "symbol": "broken", "line": 1, "role": "action" },
+                        { "path": "src/norm.go", "symbol": "Clean", "line": 2, "role": "action" }
+                    ]
+                }
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    q.evidence("ingest", Some("xiryu"), Some(&ev), 20).unwrap();
+
+    // Unparseable JS file MUST fail closed (target_symbol_sha256 is None).
+    let raw_db = CodeGraphDb::open(&db).unwrap();
+    let recs = raw_db.list_evidence_records_by_kind("xiryu").unwrap();
+    let bad_w: XiryuWitness = serde_json::from_str(
+        &recs
+            .iter()
+            .find(|r| r.subject_cell_id.contains("bad.js"))
+            .unwrap()
+            .witness_json,
+    )
+    .unwrap();
+    assert_eq!(bad_w.target_symbol_sha256, None);
+    assert!(bad_w.target_code_sha256.is_some());
+    drop(raw_db);
+
+    // Restore valid JS so subsequent strict sync_repository calls succeed.
+    write_file(
+        &repo,
+        "src/bad.js",
+        "export function broken() { return 1; }\n",
+    );
+
+    let has_code_only = |q: &CodeGraphQuery, target: &str| {
+        q.diff_impact_full(
+            Some(&repo),
+            &[target.to_owned()],
+            None,
+            None,
+            4,
+            None,
+            false,
+            &[],
+        )
+        .unwrap()
+        .obstructions
+        .iter()
+        .any(|o| {
+            is_obs_type(o, "asymmetric_contract_drift") && o.id.as_str().contains(":code_only:")
+        })
+    };
+
+    // Pure comment edit in TS & Go -> NO code_only drift.
+    write_file(
+        &repo,
+        "src/url.ts",
+        "export function normalize(u: string): string {\n\
+             // keep regex literals intact\n\
+             const re = /^https?:\\/\\//;\n\
+             return u.replace(/\\/*$/, '').replace(re, '');\n\
+         }\n\
+         export function asi(x: number): number {\n\
+             return\n\
+                 x;\n\
+         }\n",
+    );
+    write_file(
+        &repo,
+        "src/norm.go",
+        "package p\nfunc Clean(u string) string {\n\t/* block comment */\n\treturn `http://a//b` + u\n}\n",
+    );
+    sync_repository(&repo, &db, &registry).unwrap();
+    let q1 = CodeGraphQuery::open(&db).unwrap();
+    assert!(!has_code_only(&q1, "normalize"));
+    assert!(!has_code_only(&q1, "asi"));
+    assert!(!has_code_only(&q1, "Clean"));
+
+    // Edit AFTER regex literal `/\/*$/` AND change ASI `return\n x` -> `return x` -> BOTH MUST drift!
+    write_file(
+        &repo,
+        "src/url.ts",
+        "export function normalize(u: string): string {\n\
+             const re = /^https?:\\/\\//;\n\
+             return u.replace(/\\/*$/, 'X').replace(re, '');\n\
+         }\n\
+         export function asi(x: number): number {\n\
+             return x;\n\
+         }\n",
+    );
+    // Edit inside Go raw string literal -> MUST drift!
+    write_file(
+        &repo,
+        "src/norm.go",
+        "package p\nfunc Clean(u string) string {\n\treturn `http://a//c` + u\n}\n",
+    );
+    sync_repository(&repo, &db, &registry).unwrap();
+    let q2 = CodeGraphQuery::open(&db).unwrap();
+    assert!(
+        has_code_only(&q2, "normalize"),
+        "edit after /\\/*$/ regex literal must trigger code_only drift"
+    );
+    assert!(
+        has_code_only(&q2, "asi"),
+        "JS ASI return\\n x -> return x must trigger code_only drift"
+    );
+    assert!(
+        has_code_only(&q2, "Clean"),
+        "Go raw string literal edit must trigger code_only drift"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn c2_h2_h3_m8_decorators_context_changed_missing_spec_envelope_and_deleted_file() {
+    let dir = temp_dir("c2_h2_h3_m8");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write_file(
+        &repo,
+        "src/auth.py",
+        "@require_admin\ndef delete_user(uid):\n    return uid\n",
+    );
+    write_file(
+        &repo,
+        "src/guard.rs",
+        "const MAX: u64 = 10;\n\
+         #[cfg(unix)]\n\
+         pub fn allow(n: u64) -> bool {\n\
+             n <= MAX\n\
+         }\n",
+    );
+    write_file(
+        &repo,
+        "src/gone.rs",
+        "pub fn deleted_anchor() -> bool { true }\n",
+    );
+    write_file(&repo, "specs/c2.dsl", "mode induction\nhorizon 2\n");
+    write_file(&repo, "specs/vanish.dsl", "mode induction\nhorizon 2\n");
+    sync_repository(&repo, &db, &registry).unwrap();
+
+    let raw_db = CodeGraphDb::open(&db).unwrap();
+    let files = raw_db.load_indexed_files().unwrap();
+    let spec_sha = files["specs/c2.dsl"].sha256.clone();
+    let vanish_sha = files["specs/vanish.dsl"].sha256.clone();
+    drop(raw_db);
+
+    let q = CodeGraphQuery::open(&db).unwrap();
+    let ev = dir.join("ev_c2.json");
+    fs::write(
+        &ev,
+        serde_json::to_string(&json!({
+            "schema": "xiryu-check/v1",
+            "results": [
+                {
+                    "spec": "specs/c2.dsl",
+                    "status": "VERIFIED",
+                    "mode": "induction",
+                    "evidence": {
+                        "schema": "xiryu-evidence/v1",
+                        "spec_sha256": spec_sha,
+                        "scope_kind": "unbounded_proof",
+                        "kernel_certified": true,
+                        "code_refs": [
+                            { "path": "src/auth.py", "symbol": "delete_user", "line": 2, "role": "action" },
+                            { "path": "src/guard.rs", "symbol": "allow", "line": 3, "role": "action" },
+                            { "path": "src/gone.rs", "symbol": "deleted_anchor", "line": 1, "role": "action" }
+                        ]
+                    }
+                },
+                {
+                    "spec": "specs/vanish.dsl",
+                    "status": "VERIFIED",
+                    "mode": "induction",
+                    "evidence": {
+                        "schema": "xiryu-evidence/v1",
+                        "spec_sha256": vanish_sha,
+                        "scope_kind": "unbounded_proof",
+                        "kernel_certified": true,
+                        "code_refs": []
+                    }
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    q.evidence("ingest", Some("xiryu"), Some(&ev), 20).unwrap();
+
+    // C2: Change `const MAX = 10 -> 1000000` in src/guard.rs (allow body untouched).
+    write_file(
+        &repo,
+        "src/guard.rs",
+        "const MAX: u64 = 1000000;\n\
+         #[cfg(unix)]\n\
+         pub fn allow(n: u64) -> bool {\n\
+             n <= MAX\n\
+         }\n",
+    );
+    // C2: Delete Python `@require_admin` decorator.
+    write_file(
+        &repo,
+        "src/auth.py",
+        "def delete_user(uid):\n    return uid\n",
+    );
+    // M8: Delete anchored file `src/gone.rs` completely.
+    fs::remove_file(repo.join("src/gone.rs")).unwrap();
+    // H2: Delete `specs/vanish.dsl` completely.
+    fs::remove_file(repo.join("specs/vanish.dsl")).unwrap();
+
+    sync_repository(&repo, &db, &registry).unwrap();
+    let q1 = CodeGraphQuery::open(&db).unwrap();
+
+    let di = q1
+        .diff_impact_full(
+            Some(&repo),
+            &["allow".to_owned(), "delete_user".to_owned()],
+            None,
+            None,
+            4,
+            None,
+            false,
+            &[],
+        )
+        .unwrap();
+    // C2: `const MAX` edit emits Low `context_changed` for `allow`, NOT `code_only`.
+    assert!(di.obstructions.iter().any(|o| {
+        is_obs_type(o, "asymmetric_contract_drift")
+            && o.id.as_str().contains(":context_changed:")
+            && o.id.as_str().contains("allow")
+            && o.severity == Severity::Low
+    }));
+    assert!(!di.obstructions.iter().any(|o| {
+        is_obs_type(o, "asymmetric_contract_drift")
+            && o.id.as_str().contains(":code_only:")
+            && o.id.as_str().contains("allow")
+    }));
+    // C2: Deleting `@require_admin` emits `code_only` for `delete_user`.
+    assert!(di.obstructions.iter().any(|o| {
+        is_obs_type(o, "asymmetric_contract_drift")
+            && o.id.as_str().contains(":code_only:")
+            && o.id.as_str().contains("delete_user")
+    }));
+    // M8: Deleted `src/gone.rs` emits `code_only` even though not in `target_ids`!
+    assert!(di.obstructions.iter().any(|o| {
+        is_obs_type(o, "asymmetric_contract_drift")
+            && o.id.as_str().contains(":code_only:")
+            && o.id.as_str().contains("deleted_anchor")
+    }));
+    // H2: Deleted `specs/vanish.dsl` emits `stale_verification_evidence`!
+    assert!(di
+        .obstructions
+        .iter()
+        .any(|o| is_obs_type(o, "stale_verification_evidence")
+            && o.id.as_str().contains("vanish.dsl")));
+
+    // H3: Contract evidence envelope never lets inner `evidence.status == "VERIFIED"`
+    // overwrite failing outer `record.status`, `trace_check_status`, `judgment_status`, or `diff_status`.
+    let env = dir.join("h3_env.json");
+    fs::write(
+        &env,
+        serde_json::to_string(&json!({
+            "schema": "xiryu-contract-evidence/v1",
+            "records": [
+                {
+                    "contract": "outer_fail", "spec": "specs/c2.dsl", "status": "FAIL",
+                    "evidence": { "schema": "xiryu-evidence/v1", "status": "VERIFIED", "scope_kind": "unbounded_proof", "kernel_certified": true, "code_refs": [] }
+                },
+                {
+                    "contract": "trace_invalid", "spec": "specs/c2.dsl", "status": "PASS", "trace_check_status": "INVALID_TRACE",
+                    "evidence": { "schema": "xiryu-evidence/v1", "status": "VERIFIED", "scope_kind": "unbounded_proof", "kernel_certified": true, "code_refs": [] }
+                },
+                {
+                    "contract": "judgment_rej", "spec": "specs/c2.dsl", "status": "PASS", "judgment_status": "REJECTED",
+                    "evidence": { "schema": "xiryu-evidence/v1", "status": "VERIFIED", "scope_kind": "unbounded_proof", "kernel_certified": true, "code_refs": [] }
+                },
+                {
+                    "contract": "diff_err", "spec": "specs/c2.dsl", "status": "PASS", "diff_status": "ERROR",
+                    "evidence": { "schema": "xiryu-evidence/v1", "status": "VERIFIED", "scope_kind": "unbounded_proof", "kernel_certified": true, "code_refs": [] }
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    q1.evidence("ingest", Some("xiryu"), Some(&env), 20)
+        .unwrap();
+    let raw_db = CodeGraphDb::open(&db).unwrap();
+    for name in ["outer_fail", "trace_invalid", "judgment_rej", "diff_err"] {
+        let w: XiryuWitness = raw_db
+            .list_evidence_records_by_kind("xiryu")
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| serde_json::from_str::<XiryuWitness>(&r.witness_json).ok())
+            .find(|w| w.contract.as_deref() == Some(name))
+            .unwrap();
+        assert_eq!(w.status, "VIOLATION", "contract {name} must fail closed");
+    }
+
+    let _ = fs::remove_dir_all(dir);
+}

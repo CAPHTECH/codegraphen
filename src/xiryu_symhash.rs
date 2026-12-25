@@ -1,11 +1,13 @@
-//! Normalized symbol-body hashing for `code_only` contract drift detection.
+//! Normalized symbol-body and whole-file hashing for `code_only` contract drift detection.
 //!
-//! Strips source comments (preserving string/char/raw-string literals verbatim) and
-//! normalizes whitespace and blank lines deterministically so comment-only edits and
-//! unrelated sibling edits (including line shifts) do not trigger false drift alerts.
+//! Strips source comments (preserving string/char/raw-string/regex literals verbatim) and
+//! normalizes whitespace and blank lines deterministically so pure comment/whitespace edits
+//! do not trigger false drift alerts. JS/TS files use `tree-sitter` to locate exact
+//! `comment` and literal spans while preserving newlines for ASI safety.
 
 use sha2::{Digest, Sha256};
 use std::path::Path;
+use tree_sitter::{Language, Parser};
 
 /// Returns lowercase hex SHA-256 of `bytes`.
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
@@ -20,8 +22,28 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
-/// Extracts the exact `[start_line..=end_line]` (1-based, inclusive) line span from `source`.
-pub(crate) fn extract_line_span(source: &str, start_line: usize, end_line: usize) -> Option<&str> {
+/// Returns true if `rel_path` uses a JS/TS extension parsed via `tree-sitter`.
+pub(crate) fn is_js_ts_path(rel_path: &str) -> bool {
+    matches!(
+        file_ext(rel_path).as_str(),
+        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx"
+    )
+}
+
+fn file_ext(rel_path: &str) -> String {
+    Path::new(rel_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// Returns the byte range `(start, end)` for 1-based inclusive `[start_line..=end_line]`.
+pub(crate) fn extract_line_span_bytes(
+    source: &str,
+    start_line: usize,
+    end_line: usize,
+) -> Option<(usize, usize)> {
     if start_line == 0 || end_line < start_line {
         return None;
     }
@@ -46,7 +68,275 @@ pub(crate) fn extract_line_span(source: &str, start_line: usize, end_line: usize
         None if line == end_line => source.len(),
         None => return None,
     };
-    source.get(s..e)
+    Some((s, e))
+}
+
+/// Extends a symbol's 1-based `start_line` upward to include contiguous preceding
+/// decorator/attribute lines (Python/JS/TS/Java/Kotlin `@...`, Rust/PHP `#[...]`, C# `[...]`).
+pub(crate) fn extend_decorator_start_line(
+    source: &str,
+    start_line: usize,
+    rel_path: &str,
+) -> usize {
+    if start_line <= 1 {
+        return start_line;
+    }
+    let ext = file_ext(rel_path);
+    let has_decorators = matches!(
+        ext.as_str(),
+        "py" | "pyi"
+            | "rs"
+            | "php"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "ts"
+            | "tsx"
+            | "java"
+            | "kt"
+            | "kts"
+            | "cs"
+    );
+    if !has_decorators {
+        return start_line;
+    }
+    let lines: Vec<&str> = source.split('\n').collect();
+    let mut effective = start_line;
+    let mut cur = start_line - 1;
+    let mut pending_close = 0isize;
+    let mut pending_lines = false;
+
+    while cur >= 1 {
+        let trimmed = lines.get(cur - 1).map(|s| s.trim()).unwrap_or("");
+        if trimmed.is_empty() {
+            break;
+        }
+        if is_comment_line(trimmed, &ext) && !pending_lines {
+            cur -= 1;
+            continue;
+        }
+        if pending_lines {
+            pending_close += delimiter_delta(trimmed);
+            if is_decorator_start(trimmed, &ext) {
+                effective = cur;
+                pending_lines = false;
+                pending_close = 0;
+            } else if pending_close <= 0 {
+                break;
+            }
+            cur -= 1;
+            continue;
+        }
+        if is_decorator_start(trimmed, &ext) {
+            effective = cur;
+            cur -= 1;
+            continue;
+        }
+        let delta = delimiter_delta(trimmed);
+        if delta > 0 && (trimmed.ends_with(')') || trimmed.ends_with(']')) {
+            pending_lines = true;
+            pending_close = delta;
+            cur -= 1;
+            continue;
+        }
+        break;
+    }
+    effective
+}
+
+fn is_comment_line(trimmed: &str, ext: &str) -> bool {
+    match ext {
+        "py" | "pyi" => trimmed.starts_with('#'),
+        "php" => {
+            trimmed.starts_with("//")
+                || trimmed.starts_with("/*")
+                || (trimmed.starts_with('#') && !trimmed.starts_with("#["))
+        }
+        _ => trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*'),
+    }
+}
+
+fn is_decorator_start(trimmed: &str, ext: &str) -> bool {
+    match ext {
+        "rs" | "php" => trimmed.starts_with("#["),
+        "py" | "pyi" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "java" | "kt" | "kts" => {
+            trimmed.starts_with('@') && trimmed.len() > 1
+        }
+        "cs" => trimmed.starts_with('[') && !trimmed.ends_with(';') && !trimmed.ends_with('{'),
+        _ => false,
+    }
+}
+
+fn delimiter_delta(line: &str) -> isize {
+    let mut delta = 0isize;
+    for b in line.bytes() {
+        match b {
+            b')' | b']' => delta += 1,
+            b'(' | b'[' => delta -= 1,
+            _ => {}
+        }
+    }
+    delta
+}
+
+/// Cached `tree-sitter` comment and verbatim-literal byte spans for a JS/TS source file.
+pub(crate) struct JsTsParsed {
+    comments: Vec<(usize, usize)>,
+    verbatim: Vec<(usize, usize)>,
+}
+
+/// Parses a JS/TS source file with `tree-sitter` and collects exact `comment` and verbatim
+/// literal spans. Fails closed to `None` when parsing fails or produces syntax errors.
+pub(crate) fn parse_js_ts(source: &str, rel_path: &str) -> Option<JsTsParsed> {
+    let lang: Language = match file_ext(rel_path).as_str() {
+        "tsx" => tree_sitter_typescript::LANGUAGE_TSX.into(),
+        "ts" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        "js" | "jsx" | "mjs" | "cjs" => tree_sitter_javascript::LANGUAGE.into(),
+        _ => return None,
+    };
+    let mut parser = Parser::new();
+    parser.set_language(&lang).ok()?;
+    let tree = parser.parse(source, None)?;
+    let root = tree.root_node();
+    if root.has_error() {
+        return None;
+    }
+    let mut comments = Vec::new();
+    let mut verbatim = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let kind = node.kind();
+        if kind == "comment" {
+            comments.push((node.start_byte(), node.end_byte()));
+            continue;
+        }
+        if matches!(kind, "string" | "regex" | "string_fragment") {
+            verbatim.push((node.start_byte(), node.end_byte()));
+            continue;
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+    comments.sort_unstable();
+    verbatim.sort_unstable();
+    Some(JsTsParsed { comments, verbatim })
+}
+
+/// Normalizes a byte slice `[slice_start..slice_end]` of a JS/TS file using pre-parsed
+/// `tree-sitter` spans: strips ONLY comment nodes, preserves literal spans verbatim,
+/// collapses horizontal whitespace, preserves newlines (for ASI safety), and drops blank lines.
+pub(crate) fn normalize_js_ts_slice(
+    source: &str,
+    slice_start: usize,
+    slice_end: usize,
+    parsed: &JsTsParsed,
+) -> String {
+    let mut events: Vec<(usize, usize, u8)> = Vec::new();
+    for &(cs, ce) in &parsed.comments {
+        if ce > slice_start && cs < slice_end {
+            events.push((cs.max(slice_start), ce.min(slice_end), 1));
+        }
+    }
+    for &(vs, ve) in &parsed.verbatim {
+        if ve > slice_start && vs < slice_end {
+            events.push((vs.max(slice_start), ve.min(slice_end), 2));
+        }
+    }
+    events.sort_unstable();
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut pending_space = false;
+    let mut has_verbatim = false;
+    let mut pos = slice_start;
+
+    for (es, ee, tag) in events {
+        if es < pos {
+            continue;
+        }
+        if es > pos {
+            push_js_code(
+                source,
+                pos,
+                es,
+                &mut lines,
+                &mut cur,
+                &mut pending_space,
+                &mut has_verbatim,
+            );
+        }
+        if tag == 1 {
+            if source
+                .get(es..ee)
+                .is_some_and(|c| c.as_bytes().contains(&b'\n'))
+            {
+                finish_js_line(&mut lines, &mut cur, &mut pending_space, &mut has_verbatim);
+            } else {
+                pending_space = !cur.is_empty();
+            }
+        } else if let Some(lit) = source.get(es..ee) {
+            if pending_space {
+                cur.push(' ');
+                pending_space = false;
+            }
+            cur.push_str(lit);
+            has_verbatim = true;
+        }
+        pos = ee;
+    }
+    if pos < slice_end {
+        push_js_code(
+            source,
+            pos,
+            slice_end,
+            &mut lines,
+            &mut cur,
+            &mut pending_space,
+            &mut has_verbatim,
+        );
+    }
+    finish_js_line(&mut lines, &mut cur, &mut pending_space, &mut has_verbatim);
+    lines.join("\n")
+}
+
+fn push_js_code(
+    source: &str,
+    start: usize,
+    end: usize,
+    lines: &mut Vec<String>,
+    cur: &mut String,
+    pending_space: &mut bool,
+    has_verbatim: &mut bool,
+) {
+    let Some(slice) = source.get(start..end) else {
+        return;
+    };
+    for ch in slice.chars() {
+        if ch == '\n' {
+            finish_js_line(lines, cur, pending_space, has_verbatim);
+        } else if ch == '\r' || ch.is_whitespace() {
+            *pending_space = !cur.is_empty();
+        } else {
+            flush_space(cur, pending_space);
+            cur.push(ch);
+        }
+    }
+}
+
+fn finish_js_line(
+    lines: &mut Vec<String>,
+    cur: &mut String,
+    pending_space: &mut bool,
+    has_verbatim: &mut bool,
+) {
+    if !cur.is_empty() || *has_verbatim {
+        lines.push(std::mem::take(cur));
+    }
+    *pending_space = false;
+    *has_verbatim = false;
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -57,14 +347,14 @@ enum CommentStyle {
     Hash,
 }
 
-/// Strips comments (preserving string/char/raw-string literals verbatim) and normalizes
-/// whitespace/blank lines deterministically according to the source file extension.
-pub(crate) fn normalize_symbol_source(source: &str, rel_path: &str) -> String {
-    let ext = Path::new(rel_path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .unwrap_or_default();
+/// Strips comments (preserving string/char/raw-string/regex literals verbatim) and normalizes
+/// whitespace/blank lines deterministically. Returns `None` if JS/TS parsing fails.
+pub(crate) fn normalize_symbol_source(source: &str, rel_path: &str) -> Option<String> {
+    if is_js_ts_path(rel_path) {
+        let parsed = parse_js_ts(source, rel_path)?;
+        return Some(normalize_js_ts_slice(source, 0, source.len(), &parsed));
+    }
+    let ext = file_ext(rel_path);
     let style = match ext.as_str() {
         "py" | "pyi" => CommentStyle::Hash,
         "php" => CommentStyle::SlashAndHash,
@@ -72,12 +362,11 @@ pub(crate) fn normalize_symbol_source(source: &str, rel_path: &str) -> String {
         _ => CommentStyle::Slash,
     };
     if style == CommentStyle::Hash {
-        return normalize_python_source(source);
+        return Some(normalize_python_source(source));
     }
     let is_rust = ext == "rs";
     let is_go = ext == "go";
     let is_csharp = ext == "cs";
-    let is_js_ts = matches!(ext.as_str(), "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx");
     let bytes = source.as_bytes();
     let mut out = String::with_capacity(source.len());
     let mut i = 0usize;
@@ -97,7 +386,8 @@ pub(crate) fn normalize_symbol_source(source: &str, rel_path: &str) -> String {
             pending_space = !out.is_empty();
             continue;
         }
-        if style == CommentStyle::SlashAndHash && b == b'#' {
+        // Preserve PHP 8 `#[...]` attributes; only treat bare `#` as a comment.
+        if style == CommentStyle::SlashAndHash && b == b'#' && nxt != Some(b'[') {
             i = skip_to_newline(bytes, i + 1);
             pending_space = !out.is_empty();
             continue;
@@ -121,15 +411,11 @@ pub(crate) fn normalize_symbol_source(source: &str, rel_path: &str) -> String {
             i = end;
             continue;
         }
-        if b == b'`' && (is_go || is_js_ts) {
-            let end = if is_go {
-                bytes[i + 1..]
-                    .iter()
-                    .position(|&c| c == b'`')
-                    .map_or(bytes.len(), |p| i + 1 + p + 1)
-            } else {
-                skip_quoted(bytes, i, b'`')
-            };
+        if b == b'`' && is_go {
+            let end = bytes[i + 1..]
+                .iter()
+                .position(|&c| c == b'`')
+                .map_or(bytes.len(), |p| i + 1 + p + 1);
             push_slice(&mut out, &mut pending_space, source, i, end);
             i = end;
             continue;
@@ -158,7 +444,7 @@ pub(crate) fn normalize_symbol_source(source: &str, rel_path: &str) -> String {
         }
         i += ch.len_utf8();
     }
-    out
+    Some(out)
 }
 
 /// Normalizes Python source by stripping `#` comments and blank lines while preserving
