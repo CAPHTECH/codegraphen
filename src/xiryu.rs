@@ -206,8 +206,11 @@ pub fn collect_xiryu_audit_obstructions(
     prov: &Provenance,
 ) -> Result<Vec<Obstruction>> {
     let indexed_files = db.load_indexed_files()?;
-    let repo_root = db.load_repo_root()?;
     let records = db.list_evidence_records_by_kind(XIRYU_EVIDENCE_KIND)?;
+    if !has_xiryu_presence(&indexed_files, &records) {
+        return Ok(Vec::new());
+    }
+    let repo_root = db.load_repo_root()?;
 
     let mut obstructions = Vec::new();
     let mut covered_cells = BTreeSet::new();
@@ -253,8 +256,11 @@ pub fn collect_xiryu_diff_obstructions(
     prov: &Provenance,
 ) -> Result<Vec<Obstruction>> {
     let indexed_files = db.load_indexed_files()?;
-    let repo_root = db.load_repo_root()?;
     let records = db.list_evidence_records_by_kind(XIRYU_EVIDENCE_KIND)?;
+    if !has_xiryu_presence(&indexed_files, &records) {
+        return Ok(Vec::new());
+    }
+    let repo_root = db.load_repo_root()?;
 
     let mut relevant: BTreeSet<String> = target_ids.iter().cloned().collect();
     for tid in target_ids {
@@ -641,6 +647,23 @@ fn xiryu_confidence(status: &str, scope_kind: &str, kernel_certified: bool) -> f
         (_, "single_trace", _) => 0.20,
         _ => 0.10,
     }
+}
+
+fn is_xiryu_spec_path(rel_path: &str) -> bool {
+    let Some((_, ext)) = rel_path.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "xry" | "dsl" | "aflow" | "sqlm"
+    )
+}
+
+fn has_xiryu_presence(
+    indexed_files: &BTreeMap<String, IndexedFileRecord>,
+    records: &[EvidenceRecord],
+) -> bool {
+    !records.is_empty() || indexed_files.keys().any(|p| is_xiryu_spec_path(p))
 }
 
 pub(crate) fn sanitize_id_part(raw: &str) -> String {

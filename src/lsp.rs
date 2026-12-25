@@ -219,6 +219,9 @@ impl LspClient {
                         "buildScripts": {
                             "enable": false
                         }
+                    },
+                    "procMacro": {
+                        "enable": false
                     }
                 },
                 "capabilities": {

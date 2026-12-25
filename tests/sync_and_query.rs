@@ -1062,3 +1062,55 @@ fn stores_empty_snippets_and_compact_inc_ids_while_hydrating_from_disk() {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn orphan_stub_query_uses_indexed_not_exists_without_table_scan() {
+    let dir = temp_dir("orphan_eqp");
+    let repo = dir.join("repo");
+    let db = dir.join("code.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(&repo, "src/lib.rs", "pub fn a() { missing_fn(); }\n");
+    sync_repository(&repo, &db, &registry).expect("sync");
+
+    let g = CodeGraphDb::open(&db).expect("open db");
+    let conn = g.space_store().connection();
+    let mut stmt = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN
+             SELECT c.cell_id FROM hg_cells c
+             JOIN hg_spaces s ON s.space_pk = c.space_pk
+             JOIN hg_uris u ON u.uri_pk = c.uri_pk
+             WHERE s.space_id = ?1 AND u.uri = ?2
+               AND NOT EXISTS (
+                   SELECT 1 FROM hg_incidences i
+                   WHERE i.space_pk = c.space_pk AND i.from_pk = c.cell_pk
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM hg_incidences i
+                   WHERE i.space_pk = c.space_pk AND i.to_pk = c.cell_pk
+               )",
+        )
+        .expect("prepare eqp");
+    let rows = stmt
+        .query_map(
+            rusqlite::params![
+                codegraphen::CODE_SPACE_ID,
+                codegraphen::UNRESOLVED_SOURCE_URI
+            ],
+            |r| r.get::<_, String>(3),
+        )
+        .expect("query eqp");
+    let details: Vec<String> = rows.map(|r| r.expect("row")).collect();
+    let joined = details.join("\n");
+    assert!(
+        !joined.contains("SCAN i") && !joined.contains("SCAN hg_incidences"),
+        "expected indexed SEARCH for hg_incidences NOT EXISTS, got:\n{joined}"
+    );
+    assert!(
+        joined.contains("SEARCH i"),
+        "expected SEARCH i in query plan, got:\n{joined}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}

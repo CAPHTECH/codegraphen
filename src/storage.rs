@@ -2216,7 +2216,11 @@ fn find_orphan_stubs(
              WHERE s.space_id = ?1 AND u.uri = ?2
                AND NOT EXISTS (
                    SELECT 1 FROM hg_incidences i
-                   WHERE i.space_pk = c.space_pk AND (i.from_pk = c.cell_pk OR i.to_pk = c.cell_pk)
+                   WHERE i.space_pk = c.space_pk AND i.from_pk = c.cell_pk
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM hg_incidences i
+                   WHERE i.space_pk = c.space_pk AND i.to_pk = c.cell_pk
                )",
         )
         .map_err(|err| {
