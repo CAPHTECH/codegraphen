@@ -688,3 +688,451 @@ fn legacy_lcov_kind_records_are_honored_in_diff_impact() {
 
     let _ = fs::remove_dir_all(&repo);
 }
+
+fn sha256_lower_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+#[test]
+fn h5_python_def_import_only_da_lcov_stays_uncovered() {
+    let repo = make_temp_dir("h5_py_def");
+    write_file(
+        &repo,
+        "pkg/mod.py",
+        "def import_only(x):\n    y = x + 1\n    return y\n\ndef one_liner(x): return x\n",
+    );
+    let db_path = repo.join(".codegraphen/index.db");
+    sync_repository(&repo, &db_path, &AnalyzerRegistry::default()).expect("sync repo");
+
+    let lcov_path = repo.join("cov.info");
+    // Line 1 (def) hit at import time; body lines 2 and 3 have 0 hits.
+    // Line 5 (single-line def where start == end) falls back to start..=end.
+    fs::write(
+        &lcov_path,
+        "SF:pkg/mod.py\nDA:1,1\nDA:2,0\nDA:3,0\nDA:5,2\nend_of_record\n",
+    )
+    .expect("write lcov");
+
+    let q = CodeGraphQuery::open(&db_path).expect("open query");
+    q.evidence("ingest", Some("lcov"), Some(&lcov_path), 20)
+        .expect("ingest lcov");
+
+    let db = CodeGraphDb::open(&db_path).expect("open db");
+    let import_only_id = db
+        .resolve_target_cell("import_only")
+        .expect("import_only id");
+    let one_liner_id = db.resolve_target_cell("one_liner").expect("one_liner id");
+    let recs = db
+        .list_evidence_records_by_kind("coverage")
+        .expect("list coverage");
+    let by_subj: std::collections::BTreeMap<_, _> = recs
+        .iter()
+        .map(|r| (r.subject_cell_id.as_str(), r))
+        .collect();
+
+    let r_imp = by_subj
+        .get(import_only_id.as_str())
+        .expect("import_only coverage rec");
+    assert_eq!(r_imp.confidence, 0.0);
+    assert!(r_imp.witness_json.contains("\"hits\":0"));
+    assert!(r_imp.witness_json.contains("\"covered\":false"));
+
+    let r_one = by_subj
+        .get(one_liner_id.as_str())
+        .expect("one_liner coverage rec");
+    assert!(r_one.confidence > 0.0);
+    assert!(r_one.witness_json.contains("\"covered\":true"));
+
+    let diff = q
+        .diff_impact_full(
+            Some(&repo),
+            &["import_only".to_owned()],
+            None,
+            None,
+            3,
+            None,
+            false,
+            &[],
+        )
+        .expect("diff impact");
+    assert!(diff
+        .obstructions
+        .iter()
+        .any(|o| is_obs_type(o, "uncovered_dynamic_target")));
+
+    let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn h6_external_lcov_and_trace_tail_names_are_not_mapped_repo_wide() {
+    let repo = make_temp_dir("h6_no_tail");
+    write_file(
+        &repo,
+        "Cargo.toml",
+        "[package]\nname = \"h6demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &repo,
+        "src/lib.rs",
+        r#"pub struct Q;
+impl Q {
+    pub fn push(&self) -> i32 {
+        1
+    }
+}
+
+pub fn parse_doc() -> i32 {
+    2
+}
+
+pub fn entry_fn() -> i32 {
+    0
+}
+
+#[test]
+fn test_h6() {
+    assert_eq!(entry_fn(), 0);
+}
+"#,
+    );
+    let db_path = repo.join(".codegraphen/index.db");
+    sync_repository(&repo, &db_path, &AnalyzerRegistry::default()).expect("sync repo");
+
+    // External vendor LCOV file defines parse_doc: must NOT map to src/lib.rs::parse_doc.
+    let lcov_path = repo.join("vendor.info");
+    fs::write(
+        &lcov_path,
+        "SF:/usr/lib/vendor/vendor.c\nFN:10,parse_doc\nFNDA:99,parse_doc\nDA:10,99\nend_of_record\n",
+    )
+    .expect("write vendor lcov");
+    let q = CodeGraphQuery::open(&db_path).expect("open query");
+    let rep = q
+        .evidence("ingest", Some("lcov"), Some(&lcov_path), 20)
+        .expect("ingest vendor lcov");
+    assert_eq!(rep.record_count, 0, "external vendor.c should be skipped");
+
+    let db = CodeGraphDb::open(&db_path).expect("open db");
+    let cov_recs = db
+        .list_evidence_records_by_kind("coverage")
+        .expect("list coverage");
+    assert!(
+        cov_recs.is_empty(),
+        "vendor.c parse_doc must not map to repo: {cov_recs:?}"
+    );
+
+    // Trace referencing stdlib alloc::vec::Vec::push: must NOT map to Q::push.
+    let trace_path = repo.join("ext_trace.jsonl");
+    fs::write(
+        &trace_path,
+        r#"{"caller":"entry_fn","callee":"alloc::vec::Vec::push","test":"test_h6"}
+{"test":"test_h6","symbol":"alloc::vec::Vec::push"}
+"#,
+    )
+    .expect("write ext trace");
+    let trep = q
+        .evidence("ingest", Some("trace"), Some(&trace_path), 20)
+        .expect("ingest ext trace");
+    assert_eq!(
+        trep.record_count, 0,
+        "unresolved external trace symbols should be skipped"
+    );
+    let trace_recs = db
+        .list_evidence_records_by_kind("trace")
+        .expect("list trace");
+    assert!(
+        trace_recs.is_empty(),
+        "alloc::vec::Vec::push must not map to Q::push: {trace_recs:?}"
+    );
+
+    let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn m4_latest_coverage_record_wins_and_tie_fails_closed() {
+    let repo = build_multilang_repo("m4_latest");
+    let db_path = repo.join(".codegraphen/index.db");
+    let db = CodeGraphDb::open(&db_path).expect("open db");
+    let cov_id = db
+        .resolve_target_cell("covered_rust")
+        .expect("covered_rust");
+    let uncov_id = db
+        .resolve_target_cell("uncovered_rust")
+        .expect("uncovered_rust");
+    let extra_id = db
+        .resolve_target_cell("uninstrumented_rust")
+        .expect("uninstrumented_rust");
+
+    // Case 1: older legacy "lcov" hits=5 vs newer "coverage" hits=0 -> uncovered fires!
+    db.upsert_evidence_record(&codegraphen::EvidenceRecord {
+        evidence_id: format!("ev:lcov:{cov_id}"),
+        kind: "lcov".to_owned(),
+        subject_cell_id: cov_id.clone(),
+        target_cell_id: None,
+        confidence: 0.85,
+        source_uri: "src/lib.rs".to_owned(),
+        witness_json: r#"{"hits":5}"#.to_owned(),
+        recorded_at: 10,
+    })
+    .expect("legacy lcov");
+    db.upsert_evidence_record(&codegraphen::EvidenceRecord {
+        evidence_id: format!("ev:coverage:{cov_id}"),
+        kind: "coverage".to_owned(),
+        subject_cell_id: cov_id.clone(),
+        target_cell_id: None,
+        confidence: 0.0,
+        source_uri: "src/lib.rs".to_owned(),
+        witness_json: r#"{"hits":0,"covered":false,"source":"lcov","review_status":"unreviewed"}"#
+            .to_owned(),
+        recorded_at: 20,
+    })
+    .expect("newer coverage");
+
+    // Case 2: same timestamp, "coverage" hits=0 beats legacy "lcov" hits=5.
+    db.upsert_evidence_record(&codegraphen::EvidenceRecord {
+        evidence_id: format!("ev:lcov:{uncov_id}"),
+        kind: "lcov".to_owned(),
+        subject_cell_id: uncov_id.clone(),
+        target_cell_id: None,
+        confidence: 0.85,
+        source_uri: "src/lib.rs".to_owned(),
+        witness_json: r#"{"hits":5}"#.to_owned(),
+        recorded_at: 20,
+    })
+    .expect("same-ts legacy");
+    db.upsert_evidence_record(&codegraphen::EvidenceRecord {
+        evidence_id: format!("ev:coverage:{uncov_id}"),
+        kind: "coverage".to_owned(),
+        subject_cell_id: uncov_id.clone(),
+        target_cell_id: None,
+        confidence: 0.0,
+        source_uri: "src/lib.rs".to_owned(),
+        witness_json: r#"{"hits":0,"covered":false,"source":"lcov","review_status":"unreviewed"}"#
+            .to_owned(),
+        recorded_at: 20,
+    })
+    .expect("same-ts coverage");
+
+    // Case 3: same timestamp and same kind -> fail closed on lower hits=0.
+    db.upsert_evidence_record(&codegraphen::EvidenceRecord {
+        evidence_id: format!("ev:coverage:{extra_id}:a"),
+        kind: "coverage".to_owned(),
+        subject_cell_id: extra_id.clone(),
+        target_cell_id: None,
+        confidence: 0.85,
+        source_uri: "src/lib.rs".to_owned(),
+        witness_json: r#"{"hits":4,"covered":true,"source":"lcov","review_status":"unreviewed"}"#
+            .to_owned(),
+        recorded_at: 30,
+    })
+    .expect("tie hits=4");
+    db.upsert_evidence_record(&codegraphen::EvidenceRecord {
+        evidence_id: format!("ev:coverage:{extra_id}:b"),
+        kind: "coverage".to_owned(),
+        subject_cell_id: extra_id.clone(),
+        target_cell_id: None,
+        confidence: 0.0,
+        source_uri: "src/lib.rs".to_owned(),
+        witness_json: r#"{"hits":0,"covered":false,"source":"lcov","review_status":"unreviewed"}"#
+            .to_owned(),
+        recorded_at: 30,
+    })
+    .expect("tie hits=0");
+
+    let q = CodeGraphQuery::open(&db_path).expect("open query");
+    for target in ["covered_rust", "uncovered_rust", "uninstrumented_rust"] {
+        let report = q
+            .diff_impact_full(
+                Some(&repo),
+                &[target.to_owned()],
+                None,
+                None,
+                3,
+                None,
+                false,
+                &[],
+            )
+            .expect("diff impact");
+        assert!(
+            report
+                .obstructions
+                .iter()
+                .any(|o| is_obs_type(o, "uncovered_dynamic_target")),
+            "expected uncovered_dynamic_target for `{target}`, got {:?}",
+            report.obstructions
+        );
+    }
+
+    let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn m5_lcov_2x_unknown_tags_accepted_and_non_lcov_rejected() {
+    let repo = build_multilang_repo("m5_lcov2");
+    let db_path = repo.join(".codegraphen/index.db");
+    let lcov_path = repo.join("lcov2.info");
+    fs::write(
+        &lcov_path,
+        "VER:2.0\n\
+TN:suite\n\
+SF:src/lib.rs\n\
+FNL:0,1,3\n\
+FNA:0,5,demo::covered_rust\n\
+FN:1,demo::covered_rust\n\
+FNDA:5,demo::covered_rust\n\
+DA:2,5\n\
+end_of_record\n",
+    )
+    .expect("write lcov 2.x");
+
+    let q = CodeGraphQuery::open(&db_path).expect("open query");
+    let rep = q
+        .evidence("ingest", Some("lcov"), Some(&lcov_path), 20)
+        .expect("lcov 2.x should be accepted");
+    assert!(rep.record_count >= 1);
+
+    // Unknown tags with zero SF sections and lowercase non-LCOV directives must still fail.
+    for (name, body) in [
+        ("only_tags", "VER:2.0\nFNL:0,1,3\nFNA:0,1,main\n"),
+        (
+            "lowercase_tag",
+            "SF:src/lib.rs\nhello: world\nend_of_record\n",
+        ),
+    ] {
+        let p = repo.join(format!("bad_{name}.info"));
+        fs::write(&p, body).expect("write bad file");
+        assert!(
+            q.evidence("ingest", Some("lcov"), Some(&p), 10).is_err(),
+            "expected rejection for `{name}`"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn m6_mcp_codegraph_evidence_schema_includes_trace() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    let repo = make_temp_dir("m6_mcp_trace");
+    write_file(&repo, "src/lib.rs", "pub fn ok() {}\n");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_codegraphen"))
+        .args(["--repo"])
+        .arg(&repo)
+        .args(["mcp", "--auto-sync"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})
+    )
+    .expect("write tools/list");
+    stdin.flush().expect("flush");
+    let mut line = String::new();
+    stdout.read_line(&mut line).expect("read line");
+    let val: serde_json::Value = serde_json::from_str(&line).expect("parse jsonrpc");
+    let tools = val["result"]["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 20, "MCP tool count must remain 20");
+
+    let ev = tools
+        .iter()
+        .find(|t| t["name"] == "codegraph_evidence")
+        .expect("codegraph_evidence tool");
+    let formats: Vec<&str> = ev["inputSchema"]["properties"]["format"]["enum"]
+        .as_array()
+        .expect("format enum")
+        .iter()
+        .map(|v| v.as_str().expect("str"))
+        .collect();
+    for expected in [
+        "lcov",
+        "trace",
+        "scip",
+        "scip-json",
+        "lsp-calls",
+        "witness",
+        "xiryu",
+    ] {
+        assert!(
+            formats.contains(&expected),
+            "missing format `{expected}` in {formats:?}"
+        );
+    }
+
+    drop(stdin);
+    assert!(child.wait().expect("wait").success());
+    let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn m3_producer_coverage_witness_records_target_code_sha256() {
+    let repo = build_multilang_repo("m3_sha");
+    let db_path = repo.join(".codegraphen/index.db");
+    let lcov_path = repo.join("cov.info");
+    fs::write(
+        &lcov_path,
+        "SF:src/lib.rs\nFN:1,covered_rust\nFNDA:3,covered_rust\nend_of_record\n",
+    )
+    .expect("write lcov");
+
+    let expected_disk_sha = sha256_lower_hex(&fs::read(repo.join("src/lib.rs")).expect("read"));
+    let q = CodeGraphQuery::open(&db_path).expect("open query");
+    q.evidence("ingest", Some("lcov"), Some(&lcov_path), 20)
+        .expect("ingest lcov");
+
+    let db = CodeGraphDb::open(&db_path).expect("open db");
+    let recs = db
+        .list_evidence_records_by_kind("coverage")
+        .expect("list coverage");
+    assert_eq!(recs.len(), 1);
+    let w: serde_json::Value = serde_json::from_str(&recs[0].witness_json).expect("witness json");
+    assert_eq!(
+        w["target_code_sha256"].as_str(),
+        Some(expected_disk_sha.as_str())
+    );
+
+    // Edit file on disk without re-syncing: ingest computes fresh disk SHA (not stale indexed SHA).
+    let edited = fs::read_to_string(repo.join("src/lib.rs")).expect("read") + "// edited\n";
+    fs::write(repo.join("src/lib.rs"), &edited).expect("write edited");
+    let edited_sha = sha256_lower_hex(edited.as_bytes());
+    assert_ne!(edited_sha, expected_disk_sha);
+    q.evidence("ingest", Some("lcov"), Some(&lcov_path), 21)
+        .expect("reingest lcov");
+    let recs2 = db
+        .list_evidence_records_by_kind("coverage")
+        .expect("list coverage 2");
+    let w2: serde_json::Value = serde_json::from_str(&recs2[0].witness_json).expect("witness json");
+    assert_eq!(w2["target_code_sha256"].as_str(), Some(edited_sha.as_str()));
+
+    // Remove file from disk: falls back to indexed_files SHA watermark.
+    let indexed_sha = db.load_indexed_files().expect("indexed")["src/lib.rs"]
+        .sha256
+        .clone();
+    fs::remove_file(repo.join("src/lib.rs")).expect("remove src/lib.rs");
+    q.evidence("ingest", Some("lcov"), Some(&lcov_path), 22)
+        .expect("reingest fallback");
+    let recs3 = db
+        .list_evidence_records_by_kind("coverage")
+        .expect("list coverage 3");
+    let w3: serde_json::Value = serde_json::from_str(&recs3[0].witness_json).expect("witness json");
+    assert_eq!(
+        w3["target_code_sha256"].as_str(),
+        Some(indexed_sha.as_str())
+    );
+
+    let _ = fs::remove_dir_all(&repo);
+}

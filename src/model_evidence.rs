@@ -3,12 +3,12 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// One persisted evidence record ingested from LCOV, SCIP/LSP JSON, or witness JSON.
+/// One persisted evidence record ingested from LCOV, trace JSONL, SCIP/LSP JSON, witness JSON, or xiryu evidence.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct EvidenceRecord {
     /// Stable evidence identifier.
     pub evidence_id: String,
-    /// Kind (`"lcov"`, `"scip"`, `"lsp_call"`, `"witness"`).
+    /// Kind (`"coverage"`, `"lcov"`, `"trace"`, `"scip"`, `"lsp_call"`, `"witness"`, `"xiryu"`).
     pub kind: String,
     /// Primary subject cell ID.
     pub subject_cell_id: String,
