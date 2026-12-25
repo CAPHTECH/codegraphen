@@ -2437,3 +2437,124 @@ fn c2_h2_h3_m8_decorators_context_changed_missing_spec_envelope_and_deleted_file
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn n1_mts_cts_code_only_drift_and_n8_property_violated() {
+    let dir = temp_dir("n1_n8_regressions");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write_file(&repo, "specs/url.dsl", "state U { ok: bool }\n");
+    let mts_before = "export function cleanMts(u: string, ok: boolean): string {\n  const x = u.replace(/\\/*$/, '');\n  if (!ok) { throw new Error('bad'); }\n  return x;\n}\n";
+    let cts_before = "export function cleanCts(u: string, ok: boolean): string {\n  const x = u.replace(/\\/*$/, '');\n  if (!ok) { throw new Error('bad'); }\n  return x;\n}\n";
+    write_file(&repo, "src/a.mts", mts_before);
+    write_file(&repo, "src/b.cts", cts_before);
+    sync_repository(&repo, &db, &registry).unwrap();
+
+    let spec_sha = {
+        let raw_db = CodeGraphDb::open(&db).unwrap();
+        raw_db.load_indexed_files().unwrap()["specs/url.dsl"]
+            .sha256
+            .clone()
+    };
+    let ev = dir.join("n1.json");
+    fs::write(
+        &ev,
+        serde_json::to_string(&json!({
+            "schema": "xiryu-check/v1",
+            "results": [{
+                "spec": "specs/url.dsl",
+                "status": "VERIFIED",
+                "mode": "induction",
+                "evidence": {
+                    "schema": "xiryu-evidence/v1",
+                    "spec_sha256": spec_sha,
+                    "scope_kind": "unbounded_proof",
+                    "kernel_certified": true,
+                    "code_refs": [
+                        { "path": "src/a.mts", "symbol": "cleanMts", "line": 1, "role": "action" },
+                        { "path": "src/b.cts", "symbol": "cleanCts", "line": 1, "role": "action" }
+                    ]
+                }
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let q = CodeGraphQuery::open(&db).unwrap();
+    q.evidence("ingest", Some("xiryu"), Some(&ev), 20).unwrap();
+
+    // Delete guard line after regex literal in both .mts and .cts.
+    write_file(
+        &repo,
+        "src/a.mts",
+        "export function cleanMts(u: string, ok: boolean): string {\n  const x = u.replace(/\\/*$/, '');\n  return x;\n}\n",
+    );
+    write_file(
+        &repo,
+        "src/b.cts",
+        "export function cleanCts(u: string, ok: boolean): string {\n  const x = u.replace(/\\/*$/, '');\n  return x;\n}\n",
+    );
+    sync_repository(&repo, &db, &registry).unwrap();
+    let q1 = CodeGraphQuery::open(&db).unwrap();
+    let di = q1
+        .diff_impact_full(
+            Some(&repo),
+            &["cleanMts".to_owned(), "cleanCts".to_owned()],
+            None,
+            None,
+            4,
+            None,
+            false,
+            &[],
+        )
+        .unwrap();
+    for sym in ["cleanMts", "cleanCts"] {
+        assert!(
+            di.obstructions.iter().any(|o| {
+                is_obs_type(o, "asymmetric_contract_drift")
+                    && o.id.as_str().contains(":code_only:")
+                    && o.id.as_str().contains(sym)
+            }),
+            "expected code_only drift for {sym}, got {:?}",
+            di.obstructions
+        );
+    }
+
+    // N8: PROPERTY_VIOLATED in contract envelope normalizes to VIOLATION.
+    let env = dir.join("n8_env.json");
+    fs::write(
+        &env,
+        serde_json::to_string(&json!({
+            "schema": "xiryu-contract-evidence/v1",
+            "records": [{
+                "contract": "prop_vio",
+                "spec": "specs/url.dsl",
+                "status": "PROPERTY_VIOLATED",
+                "evidence": {
+                    "schema": "xiryu-evidence/v1",
+                    "status": "VERIFIED",
+                    "scope_kind": "unbounded_proof",
+                    "kernel_certified": true,
+                    "code_refs": []
+                }
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    q1.evidence("ingest", Some("xiryu"), Some(&env), 20)
+        .unwrap();
+    let raw_db = CodeGraphDb::open(&db).unwrap();
+    let w: XiryuWitness = raw_db
+        .list_evidence_records_by_kind("xiryu")
+        .unwrap()
+        .into_iter()
+        .filter_map(|r| serde_json::from_str::<XiryuWitness>(&r.witness_json).ok())
+        .find(|w| w.contract.as_deref() == Some("prop_vio"))
+        .unwrap();
+    assert_eq!(w.status, "VIOLATION");
+
+    let _ = fs::remove_dir_all(dir);
+}

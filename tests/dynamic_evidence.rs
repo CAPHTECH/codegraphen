@@ -1177,3 +1177,46 @@ fn m3_integration_lcov_producer_to_assurance_freshness() {
 
     let _ = fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn n4_lcov_ignores_external_registry_and_vendor_paths() {
+    let repo = build_multilang_repo("n4_vendor_paths");
+    write_file(
+        &repo,
+        "index.js",
+        "export function vendorFn() { return 1; }\n",
+    );
+    write_file(&repo, "pkg/mod.py", "def py_vendor():\n    return 1\n");
+    let db_path = repo.join(".codegraphen/index.db");
+    sync_repository(&repo, &db_path, &AnalyzerRegistry::default()).expect("sync");
+
+    let lcov_path = repo.join("vendor.info");
+    fs::write(
+        &lcov_path,
+        "\
+SF:/home/ci/.cargo/registry/src/index.crates.io-xxx/serde-1.0/src/lib.rs\n\
+FN:1,covered_rust\n\
+FNDA:99,covered_rust\n\
+end_of_record\n\
+SF:/proj/node_modules/pkg/index.js\n\
+FN:1,vendorFn\n\
+FNDA:99,vendorFn\n\
+end_of_record\n\
+SF:/proj/.venv/lib/python3.11/site-packages/pkg/mod.py\n\
+FN:1,py_vendor\n\
+FNDA:99,py_vendor\n\
+end_of_record\n",
+    )
+    .expect("write vendor lcov");
+
+    let q = CodeGraphQuery::open(&db_path).expect("open query");
+    let rep = q
+        .evidence("ingest", Some("lcov"), Some(&lcov_path), 20)
+        .expect("ingest lcov");
+    assert_eq!(
+        rep.record_count, 0,
+        "vendor/registry paths must not match repo files"
+    );
+
+    let _ = fs::remove_dir_all(&repo);
+}

@@ -57,8 +57,11 @@ are exercised via mock stdio LSP tests and command/family discovery checks.
 
 - **Symbol-scoped drift hashing (`target_symbol_sha256`)**: `xiryu` evidence
   records a normalized symbol-body hash alongside the file-level
-  `target_code_sha256`, reducing false drift alerts from unrelated edits while
-  still detecting real changes to anchored symbols.
+  `target_code_sha256` — stripping `tree-sitter` comments across code languages
+  while keeping non-comment leaf tokens verbatim, and failing closed to
+  whole-file `target_code_sha256` on parse errors or extensions without a
+  `tree-sitter` grammar — reducing false drift alerts from unrelated edits
+  while still detecting real changes to anchored symbols.
 - **SQL & Config boundary extraction**: Static extraction indexes database table
   and configuration/environment boundary contracts (`boundary:db:*`,
   `boundary:config:*`) to surface cross-boundary dependencies in impact and
