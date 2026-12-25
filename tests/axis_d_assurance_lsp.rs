@@ -481,7 +481,7 @@ fn d2_multi_lang_explicit_server_filtering_and_dep_path_refutation() {
     assert_eq!(server_family_for_name("pyright-langserver"), Some("python"));
 
     // Verify mock LSP sees workspaceFolders + language-specific initializationOptions
-    // and refutes unindexed `.venv/...` dependency path inside repo_root.
+    // and does NOT refute unindexed `.venv/...` paths located under repo_root (H7).
     let init_log = dir.join("init_log.json");
     let venv_uri = format!(
         "file://{}",
@@ -552,9 +552,9 @@ while True:
             .any(|p| p["initializationOptions"] == json!({})),
         "expected empty init options for non-rust server: {lines:?}"
     );
-    assert!(
-        report.cleared_possible_edges >= 1,
-        "expected .venv dependency call to be refuted: {report:?}"
+    assert_eq!(
+        report.cleared_possible_edges, 0,
+        "H7: .venv path under repo_root must not auto-refute in-repo possible_calls: {report:?}"
     );
 
     let _ = fs::remove_dir_all(dir);
