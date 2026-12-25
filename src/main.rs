@@ -844,6 +844,9 @@ fn run() -> Result<()> {
             } else {
                 println!("{}", format::format_evidence(&report));
             }
+            if action == "lsp-resolve" && codegraphen::lsp::has_lsp_startup_failure(&report) {
+                std::process::exit(1);
+            }
         }
         Command::Resolve {
             from,

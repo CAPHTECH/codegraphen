@@ -9,6 +9,7 @@ pub mod format;
 pub mod hg_advanced;
 pub mod hg_math_cmd;
 pub mod lsp;
+pub(crate) mod lsp_util;
 pub mod mcp;
 pub mod model;
 pub mod query;

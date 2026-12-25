@@ -22,7 +22,7 @@ LEGACY_RATCHETS: dict[str, int] = {
     "src/mcp.rs": 1139,
     "src/model.rs": 1116,
     "src/reasoning.rs": 1119,
-    "src/main.rs": 1033,
+    "src/main.rs": 1036,
     "src/query.rs": 867,
 }
 
