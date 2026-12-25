@@ -450,6 +450,7 @@ while True:
     let init_opts: Value = serde_json::from_str(init_line).expect("parse init_opts");
     assert_eq!(init_opts["checkOnSave"], false);
     assert_eq!(init_opts["cargo"]["buildScripts"]["enable"], false);
+    assert_eq!(init_opts["procMacro"]["enable"], false);
 
     // Verify DB invariants: custom:lsp, Unreviewed (NEVER Accepted), possible_calls cleared for A only.
     let conn = Connection::open(&db_path).expect("conn");

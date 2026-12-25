@@ -988,3 +988,56 @@ fn live_xiryu_diff_binary_end_to_end_contract_drift() {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn non_xiryu_repo_emits_zero_unmodeled_boundary_obstructions() {
+    let dir = temp_dir("non_xiryu_gate");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write_file(
+        &repo,
+        ".codegraphen.toml",
+        "[spec]\nextensions = [\"md\", \"fsl\"]\n",
+    );
+    write_file(
+        &repo,
+        "src/io.rs",
+        "pub fn write_disk() {\n    let _ = std::fs::write(\"out\", \"data\");\n}\n",
+    );
+    write_file(&repo, "README.md", "# Demo\nNo xiryu specs here.\n");
+    write_file(&repo, "specs/rules.fsl", "rule SampleRule\n  allow ok\n");
+    sync_repository(&repo, &db, &registry).unwrap();
+
+    let q = CodeGraphQuery::open(&db).unwrap();
+    let audit = q.audit(false).unwrap();
+    assert!(
+        !audit.obstructions.iter().any(|o| {
+            is_obs_type(o, "unmodeled_code_boundary") || is_obs_type(o, "asymmetric_contract_drift")
+        }),
+        "non-xiryu repo audit should not emit xiryu boundary warnings: {:?}",
+        audit.obstructions
+    );
+
+    let diff = q
+        .diff_impact_full(
+            Some(&repo),
+            &["write_disk".to_owned()],
+            None,
+            None,
+            4,
+            None,
+            false,
+            &[],
+        )
+        .unwrap();
+    assert!(
+        diff.obstructions.is_empty(),
+        "non-xiryu repo diff-impact should not emit xiryu boundary warnings: {:?}",
+        diff.obstructions
+    );
+    assert!(diff.completion_candidates.is_empty());
+
+    let _ = fs::remove_dir_all(dir);
+}
