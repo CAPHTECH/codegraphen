@@ -737,6 +737,9 @@ pub struct AuditReport {
     /// Mathematical health summary (Hodge, FCA, Sheaf H^1, Pullback, order monotonicity).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub math_summary: Option<AuditMathSummary>,
+    /// Compact assurance tier counts when `evidence_records` is non-empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assurance: Option<crate::assurance::AssuranceCounts>,
 }
 
 /// Top value-of-information observation recommended to resolve uncertainty fastest.
@@ -1091,26 +1094,4 @@ pub struct EvidenceRecord {
     /// Unix epoch seconds when recorded.
     pub recorded_at: i64,
 }
-
-/// Summary returned by `codegraphen evidence`.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct EvidenceSummaryReport {
-    /// Action (`"ingest"` or `"summary"`).
-    pub action: String,
-    /// Count of records ingested or currently stored.
-    pub record_count: usize,
-    /// Count of distinct covered symbols.
-    pub distinct_symbols: usize,
-    /// Breakdown by evidence kind.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub by_kind: BTreeMap<String, usize>,
-    /// Top causal/evidence hotspot lines.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub hotspots: Vec<String>,
-    /// Count of verified SCIP edges promoted into primary `hg_incidences`.
-    #[serde(default)]
-    pub promoted_edges: usize,
-    /// Count of ambiguous `possible_calls` edges cleared by SCIP promotion.
-    #[serde(default)]
-    pub cleared_possible_edges: usize,
-}
+pub use crate::assurance::EvidenceSummaryReport;

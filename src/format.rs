@@ -1158,20 +1158,13 @@ pub fn format_audit(report: &AuditReport) -> String {
         }
     }
     if let Some(ref math) = report.math_summary {
-        let _ = write!(
-            out,
-            "\nmath: hodge(grad={:.0}%, curl={:.0}%) | sheaf_h1={} | fca_groups={} | layer_violations={} | spec_links={} | evidence={}",
-            math.hodge_gradient_ratio * 100.0,
-            math.hodge_curl_ratio * 100.0,
-            math.sheaf_h1_dimension,
-            math.fca_clusters.len(),
-            math.layer_order_violations,
-            math.spec_pullback_matched,
-            math.evidence_count
-        );
+        let _ = write!(out, "\nmath: hodge(grad={:.0}%, curl={:.0}%) | sheaf_h1={} | fca_groups={} | layer_violations={} | spec_links={} | evidence={}", math.hodge_gradient_ratio * 100.0, math.hodge_curl_ratio * 100.0, math.sheaf_h1_dimension, math.fca_clusters.len(), math.layer_order_violations, math.spec_pullback_matched, math.evidence_count);
         for c in math.fca_clusters.iter().take(3) {
             let _ = write!(out, "\n  {c}");
         }
+    }
+    if let Some(ref a) = report.assurance {
+        let _ = write!(out, "\n{}", a.compact_line());
     }
     out
 }
@@ -1254,6 +1247,9 @@ pub fn format_evidence(report: &crate::model::EvidenceSummaryReport) -> String {
             " | promoted={} cleared_possible={}",
             report.promoted_edges, report.cleared_possible_edges
         );
+    }
+    if let Some(ref a) = report.assurance {
+        let _ = write!(out, "\n{}", a.counts.compact_line());
     }
     for h in report.hotspots.iter().take(15) {
         let _ = write!(out, "\n  {h}");

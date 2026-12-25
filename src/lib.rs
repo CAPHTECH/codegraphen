@@ -2,6 +2,7 @@
 //! built on HigherGraphen.
 
 pub mod analyzer;
+pub mod assurance;
 pub mod config;
 pub mod error;
 pub mod federation;

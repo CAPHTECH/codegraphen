@@ -3,10 +3,13 @@
 //! strictly `ReviewStatus::Unreviewed`).
 
 use crate::error::{CodeGraphenError, Result};
-pub use crate::lsp_util::default_lsp_command;
+pub use crate::lsp_util::{
+    default_lsp_command, detect_installed_lsp_servers, server_family_for_name,
+};
 use crate::lsp_util::{
-    extract_definition_locations, file_uri_to_rel_path, find_call_positions, lsp_install_hint,
-    lsp_language_id, parse_cmd_override, path_to_file_uri, read_lsp_message, write_lsp_message,
+    extract_definition_locations, file_uri_to_rel_path, find_call_positions,
+    is_external_dep_rel_path, lsp_init_options, lsp_install_hint, lsp_language_id,
+    path_to_file_uri, read_lsp_message, resolve_lsp_override, short_callee_name, write_lsp_message,
 };
 use crate::model::{EvidenceRecord, EvidenceSummaryReport};
 use crate::storage::CodeGraphDb;
@@ -206,24 +209,20 @@ impl LspClient {
         }
     }
 
-    fn initialize(&mut self, repo_root: &Path) -> Result<()> {
+    fn initialize(&mut self, repo_root: &Path, server_name: &str, family: &str) -> Result<()> {
         let root_uri = path_to_file_uri(repo_root);
+        let root_name = repo_root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("workspace");
+        let init_opts = lsp_init_options(server_name, family);
         let _ = self.request(
             "initialize",
             json!({
                 "processId": std::process::id(),
                 "rootUri": root_uri,
-                "initializationOptions": {
-                    "checkOnSave": false,
-                    "cargo": {
-                        "buildScripts": {
-                            "enable": false
-                        }
-                    },
-                    "procMacro": {
-                        "enable": false
-                    }
-                },
+                "workspaceFolders": [{ "uri": root_uri, "name": root_name }],
+                "initializationOptions": init_opts,
                 "capabilities": {
                     "window": { "workDoneProgress": true },
                     "experimental": { "serverStatusNotification": true },
@@ -352,12 +351,7 @@ fn group_query_sites(
     let mut grouped: BTreeMap<String, BTreeMap<String, Vec<QuerySite>>> = BTreeMap::new();
     let mut index_by_key: BTreeMap<(String, String), (String, String, usize)> = BTreeMap::new();
     for (caller_id, callee_id, callee_label) in pairs {
-        let short_name = callee_label
-            .rsplit("::")
-            .next()
-            .unwrap_or(callee_label)
-            .trim()
-            .to_owned();
+        let short_name = short_callee_name(callee_label);
         if short_name.is_empty() {
             continue;
         }
@@ -423,7 +417,7 @@ fn query_family_with_lsp(
             return (Vec::new(), Vec::new());
         }
     };
-    if let Err(err) = client.initialize(repo_root) {
+    if let Err(err) = client.initialize(repo_root, &server_name, family) {
         let stderr = client.stderr_summary();
         if stderr.is_empty() {
             notes.push(format!(
@@ -488,13 +482,14 @@ fn query_family_with_lsp(
                     let Some(def_rel) = file_uri_to_rel_path(&uri, repo_root) else {
                         continue;
                     };
-                    all_external = false;
                     let def_line1 = def_line0 + 1;
-                    let Ok(targets) =
-                        db.load_symbols_in_line_ranges(&def_rel, &[(def_line1, def_line1)])
-                    else {
+                    let targets = db
+                        .load_symbols_in_line_ranges(&def_rel, &[(def_line1, def_line1)])
+                        .unwrap_or_default();
+                    if is_external_dep_rel_path(&def_rel) && targets.is_empty() {
                         continue;
-                    };
+                    }
+                    all_external = false;
                     let target_id = targets.iter().find(|cid| {
                         matches!(db.load_payload(cid), Ok(Some(p)) if p.start_line <= def_line1 && def_line1 <= p.end_line)
                     });
@@ -573,6 +568,7 @@ pub fn run_lsp_disambiguation(
             hotspots: vec!["no ambiguous possible_calls matched filter".to_owned()],
             promoted_edges: 0,
             cleared_possible_edges: 0,
+            assurance: None,
         });
     }
 
@@ -580,10 +576,24 @@ pub fn run_lsp_disambiguation(
     let mut notes = Vec::new();
     let mut all_records = Vec::new();
     let mut all_refuted = Vec::new();
+    let explicit_override = lsp_cmd
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(resolve_lsp_override);
+    let mut matched_explicit = false;
     for (family, files) in &grouped {
-        let cmd_opt = match lsp_cmd {
-            Some(raw) if !raw.trim().is_empty() => Some(parse_cmd_override(raw)),
-            _ => default_lsp_command(family),
+        let cmd_opt = match explicit_override.as_ref() {
+            Some((argv, Some(only_fam))) if *only_fam != family.as_str() => {
+                notes.push(format!(
+                    "lsp_skipped_family:{family}: explicit server targets {only_fam}"
+                ));
+                continue;
+            }
+            Some((argv, _)) => {
+                matched_explicit = true;
+                Some(argv.clone())
+            }
+            None => default_lsp_command(family),
         };
         let Some(cmd_argv) = cmd_opt else {
             notes.push(format!(
@@ -596,6 +606,16 @@ pub fn run_lsp_disambiguation(
             query_family_with_lsp(db, repo_root, family, &cmd_argv, files, now, &mut notes);
         all_records.extend(recs);
         all_refuted.extend(refuted);
+    }
+    if let Some((argv, Some(only_fam))) = explicit_override.as_ref() {
+        if !matched_explicit && !argv.is_empty() {
+            let fams: Vec<&str> = grouped.keys().map(String::as_str).collect();
+            notes.push(format!(
+                "lsp_unavailable:{only_fam}: explicit `{}` found no matching calls (repo has: {})",
+                argv[0],
+                fams.join(", ")
+            ));
+        }
     }
 
     for rec in &all_records {
@@ -639,5 +659,6 @@ pub fn run_lsp_disambiguation(
         hotspots,
         promoted_edges: promoted,
         cleared_possible_edges: cleared,
+        assurance: None,
     })
 }
