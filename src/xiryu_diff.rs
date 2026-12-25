@@ -490,6 +490,76 @@ fn get_str(val: &Value, key: &str) -> Option<String> {
     val.get(key).and_then(Value::as_str).map(str::to_owned)
 }
 
+/// Flags unmodeled production callers of core symbols referenced by `xiryu` `code_refs`.
+pub(crate) fn collect_unmodeled_caller_entry_obstructions(
+    db: &CodeGraphDb,
+    space_id: &Id,
+    records: &[EvidenceRecord],
+    prov: &Provenance,
+) -> Result<Vec<Obstruction>> {
+    let mut modeled_cells = BTreeSet::new();
+    for rec in records {
+        let has_ref = serde_json::from_str::<XiryuWitness>(&rec.witness_json)
+            .is_ok_and(|w| w.matched_ref.is_some())
+            || serde_json::from_str::<XiryuDiffWitness>(&rec.witness_json)
+                .is_ok_and(|dw| dw.matched_ref.is_some());
+        if has_ref {
+            modeled_cells.insert(rec.subject_cell_id.clone());
+        }
+    }
+    if modeled_cells.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ctx_code = Id::new("context:code")?;
+    let mut seen_callers = BTreeSet::new();
+    let mut obstructions = Vec::new();
+    for target_id in &modeled_cells {
+        let prod_callers: BTreeMap<String, String> = db
+            .load_typed_incoming(target_id, &["calls"])?
+            .into_iter()
+            .filter(|(_, _, _, _, _, _, _, is_test, ctx)| !*is_test && ctx != "context:spec")
+            .map(|(caller_id, _, label, _, _, _, _, _, _)| (caller_id, label))
+            .collect();
+        if prod_callers.len() < 2 || !prod_callers.keys().any(|c| modeled_cells.contains(c)) {
+            continue;
+        }
+        let target_label = cell_label(db, target_id);
+        for (caller_id, caller_label) in prod_callers {
+            if modeled_cells.contains(&caller_id) || !seen_callers.insert(caller_id.clone()) {
+                continue;
+            }
+            let has_spec_link = db
+                .load_typed_incoming(&caller_id, &["corresponds_to"])?
+                .into_iter()
+                .any(|(_, _, _, _, _, _, _, _, ctx)| ctx == "context:spec");
+            if has_spec_link {
+                continue;
+            }
+            let summary = format!(
+                "Unmodeled caller entry `{caller_label}` calls modeled core symbol `{target_label}`, which already has modeled caller entry point(s)"
+            );
+            obstructions.push(
+                Obstruction::new(
+                    Id::new(format!(
+                        "obs:xiryu:unmodeled_caller:{}",
+                        sanitize_id_part(&caller_id)
+                    ))?,
+                    space_id.clone(),
+                    ObstructionType::custom("unmodeled_caller_entry")?,
+                    ObstructionExplanation::new(summary)?,
+                    Severity::High,
+                    prov.clone(),
+                )
+                .with_location_context(ctx_code.clone())
+                .with_required_resolution(RequiredResolution::new(
+                    "Model this caller entry in a xiryu spec (`#: src: ...`), add a `corresponds_to` link, or route it through the canonical modeled path.",
+                )?),
+            );
+        }
+    }
+    Ok(obstructions)
+}
+
 /// Builds `ReviewStatus::Unreviewed` completion candidates for custom `xiryu` obstructions.
 pub fn build_xiryu_completion_candidates(
     space_id: &Id,
@@ -520,6 +590,11 @@ pub fn build_xiryu_completion_candidates(
                 MissingType::Morphism,
                 "contract_alignment_and_reverify",
                 "Align code and spec changes and re-run xiryu diff/check",
+            ),
+            "unmodeled_caller_entry" => (
+                MissingType::Morphism,
+                "caller_entry_verification",
+                "Model this caller entry in xiryu spec or consolidate into the canonical path",
             ),
             _ => continue,
         };

@@ -575,3 +575,145 @@ fn incremental_sync_prunes_stale_module_face() {
     assert!(!inc_snap.0.contains("face:mod:src/lib.rs"));
     assert_eq!(inc_snap.0, fresh_snap.0);
 }
+
+fn write_method_alias_repo(
+    root: &Path,
+    has_helpers: bool,
+    extra_comment: &str,
+    use_extra_method: bool,
+) {
+    let src_dir = root.join("src");
+    fs::create_dir_all(&src_dir).expect("create src");
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"method_alias_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write Cargo.toml");
+    let mut lib = String::from("pub mod compose;\n#[cfg(test)]\nmod test_helpers;\n");
+    if has_helpers {
+        lib.push_str("pub mod helpers;\n");
+        fs::write(src_dir.join("helpers.rs"), "pub fn target() {}\n").expect("write helpers");
+    } else {
+        let _ = fs::remove_file(src_dir.join("helpers.rs"));
+    }
+    fs::write(src_dir.join("lib.rs"), lib).expect("write lib.rs");
+    fs::write(
+        src_dir.join("test_helpers.rs"),
+        "pub fn expect() {}\npub fn position() {}\n",
+    )
+    .expect("write test_helpers.rs");
+    let extra = if use_extra_method {
+        "    let _ = opt.expect(\"second\");\n"
+    } else {
+        ""
+    };
+    let compose = format!(
+        "use crate::helpers::target as aliased_target;\n\
+         pub fn run(opt: Option<i32>, xs: &[i32]) -> Option<usize> {{\n\
+             let _ = opt.expect(\"err\");\n\
+         {extra}\
+             aliased_target();\n\
+             xs.iter().position(|x| *x == 0)\n\
+         }}\n\
+         {extra_comment}"
+    );
+    fs::write(src_dir.join("compose.rs"), compose).expect("write compose.rs");
+}
+
+fn assert_no_false_method_to_free_fn(snap: &DbSnapshot) {
+    for (from, to, rel) in &snap.1 {
+        if from.contains("src/compose.rs") && rel == "calls" {
+            assert!(
+                !to.ends_with(":function:expect") && !to.ends_with(":function:position"),
+                "false method->free-fn edge detected: {from} --{rel}--> {to}"
+            );
+        }
+    }
+}
+
+#[test]
+fn incremental_sync_preserves_method_calls_aliases_and_comment_edits() {
+    let dir = make_temp_dir("method_alias_reg");
+    let _guard = TempGuard(dir.clone());
+    let inc_db = dir.join(".codegraphen").join("inc.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    // Step 1: initial sync
+    write_method_alias_repo(&dir, true, "", false);
+    sync_repository(&dir, &inc_db, &registry).expect("initial sync");
+    let s1 = snapshot_db(&inc_db);
+    assert_no_false_method_to_free_fn(&s1);
+    assert!(s1.1.iter().any(|(f, t, r)| {
+        f.contains("compose.rs") && t.contains("helpers.rs:function:target") && r == "calls"
+    }));
+
+    // Step 2: single-line comment edit in compose.rs
+    let fresh2 = dir.join(".codegraphen").join("fresh2.db");
+    write_method_alias_repo(&dir, true, "// comment\n", false);
+    sync_repository(&dir, &inc_db, &registry).expect("comment inc sync");
+    sync_repository(&dir, &fresh2, &registry).expect("comment fresh sync");
+    let s2 = snapshot_db(&inc_db);
+    assert_no_false_method_to_free_fn(&s2);
+    assert_eq!(s2, snapshot_db(&fresh2));
+
+    // Step 3: delete helpers.rs -> aliased_target becomes unresolved stub, zero false edges
+    let fresh3 = dir.join(".codegraphen").join("fresh3.db");
+    write_method_alias_repo(&dir, false, "// comment\n", false);
+    sync_repository(&dir, &inc_db, &registry).expect("delete inc sync");
+    sync_repository(&dir, &fresh3, &registry).expect("delete fresh sync");
+    let s3 = snapshot_db(&inc_db);
+    assert_no_false_method_to_free_fn(&s3);
+    assert!(s3
+        .1
+        .iter()
+        .any(|(f, t, r)| f.contains("compose.rs") && t.starts_with("unresolved:") && r == "calls"));
+    assert_eq!(s3, snapshot_db(&fresh3));
+
+    // Step 4: restore helpers.rs -> aliased_target rebinds cleanly, zero false edges
+    let fresh4 = dir.join(".codegraphen").join("fresh4.db");
+    write_method_alias_repo(&dir, true, "// comment\n", false);
+    sync_repository(&dir, &inc_db, &registry).expect("restore inc sync");
+    sync_repository(&dir, &fresh4, &registry).expect("restore fresh sync");
+    let s4 = snapshot_db(&inc_db);
+    assert_no_false_method_to_free_fn(&s4);
+    assert!(s4.1.iter().any(|(f, t, r)| {
+        f.contains("compose.rs") && t.contains("helpers.rs:function:target") && r == "calls"
+    }));
+    assert!(!s4
+        .1
+        .iter()
+        .any(|(_, t, _)| t.contains("aliased_target") && t.starts_with("unresolved:")));
+    assert_eq!(s4, snapshot_db(&fresh4));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    #[test]
+    fn incremental_sync_matches_fresh_with_methods_and_aliases(
+        steps in prop::collection::vec((any::<bool>(), 0usize..4, any::<bool>()), 1..6),
+    ) {
+        let dir = make_temp_dir("method_alias_pbt");
+        let _guard = TempGuard(dir.clone());
+        let inc_db = dir.join(".codegraphen").join("inc.db");
+        let registry = AnalyzerRegistry::with_defaults();
+
+        for (step_idx, (has_helpers, comment_n, extra_method)) in steps.into_iter().enumerate() {
+            let comment = if comment_n == 0 {
+                String::new()
+            } else {
+                format!("// rev {comment_n}\n")
+            };
+            write_method_alias_repo(&dir, has_helpers, &comment, extra_method);
+            sync_repository(&dir, &inc_db, &registry).expect("inc sync");
+
+            let fresh_db = dir.join(".codegraphen").join(format!("fresh_{step_idx}.db"));
+            sync_repository(&dir, &fresh_db, &registry).expect("fresh sync");
+
+            let inc_snap = snapshot_db(&inc_db);
+            let fresh_snap = snapshot_db(&fresh_db);
+            assert_no_false_method_to_free_fn(&inc_snap);
+            prop_assert_eq!(inc_snap, fresh_snap);
+        }
+    }
+}

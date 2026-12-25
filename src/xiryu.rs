@@ -244,6 +244,11 @@ pub fn collect_xiryu_audit_obstructions(
         )?);
         emitted += 1;
     }
+    obstructions.extend(
+        crate::xiryu_diff::collect_unmodeled_caller_entry_obstructions(
+            db, space_id, &records, prov,
+        )?,
+    );
     Ok(obstructions)
 }
 

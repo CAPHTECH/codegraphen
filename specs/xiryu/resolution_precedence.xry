@@ -6,6 +6,9 @@
 mode bmc
 steps 0
 
+#: src: src/sync.rs#SymbolIndex::resolve
+#: src: src/sync.rs#resolve_relation
+
 var is_self_call
 var has_self_method
 var has_recv_method

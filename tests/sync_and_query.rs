@@ -1075,41 +1075,96 @@ fn orphan_stub_query_uses_indexed_not_exists_without_table_scan() {
 
     let g = CodeGraphDb::open(&db).expect("open db");
     let conn = g.space_store().connection();
-    let mut stmt = conn
-        .prepare(
-            "EXPLAIN QUERY PLAN
-             SELECT c.cell_id FROM hg_cells c
-             JOIN hg_spaces s ON s.space_pk = c.space_pk
-             JOIN hg_uris u ON u.uri_pk = c.uri_pk
-             WHERE s.space_id = ?1 AND u.uri = ?2
-               AND NOT EXISTS (
-                   SELECT 1 FROM hg_incidences i
-                   WHERE i.space_pk = c.space_pk AND i.from_pk = c.cell_pk
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM hg_incidences i
-                   WHERE i.space_pk = c.space_pk AND i.to_pk = c.cell_pk
-               )",
+    let assert_indexed = |label: &str, sql: &str, params: &[&dyn rusqlite::ToSql]| {
+        let eqp_sql = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut stmt = conn.prepare(&eqp_sql).expect("prepare eqp");
+        let rows = stmt
+            .query_map(params, |r| r.get::<_, String>(3))
+            .expect("query eqp");
+        let details: Vec<String> = rows.map(|r| r.expect("row")).collect();
+        let joined = details.join("\n");
+        assert!(
+            !joined.contains("SCAN i") && !joined.contains("SCAN hg_incidences"),
+            "{label}: expected indexed SEARCH for hg_incidences, got:\n{joined}"
+        );
+        assert!(
+            joined.contains("SEARCH i"),
+            "{label}: expected SEARCH i in query plan, got:\n{joined}"
+        );
+    };
+
+    let sp = codegraphen::CODE_SPACE_ID;
+    let unresolved = codegraphen::UNRESOLVED_SOURCE_URI;
+    let sp_pk: i64 = conn
+        .query_row(
+            "SELECT space_pk FROM hg_spaces WHERE space_id = ?1",
+            [sp],
+            |r| r.get(0),
         )
-        .expect("prepare eqp");
-    let rows = stmt
-        .query_map(
-            rusqlite::params![
-                codegraphen::CODE_SPACE_ID,
-                codegraphen::UNRESOLVED_SOURCE_URI
-            ],
-            |r| r.get::<_, String>(3),
+        .expect("space_pk");
+    let cell_id = "sym:src/lib.rs:function:a";
+    let cell_pk: i64 = conn
+        .query_row(
+            "SELECT cell_pk FROM hg_cells WHERE cell_id = ?1",
+            [cell_id],
+            |r| r.get(0),
         )
-        .expect("query eqp");
-    let details: Vec<String> = rows.map(|r| r.expect("row")).collect();
-    let joined = details.join("\n");
-    assert!(
-        !joined.contains("SCAN i") && !joined.contains("SCAN hg_incidences"),
-        "expected indexed SEARCH for hg_incidences NOT EXISTS, got:\n{joined}"
+        .expect("cell_pk");
+
+    // 1. find_orphan_stubs
+    assert_indexed(
+        "find_orphan_stubs",
+        "SELECT c.cell_id FROM hg_cells c
+         JOIN hg_spaces s ON s.space_pk = c.space_pk
+         JOIN hg_uris u ON u.uri_pk = c.uri_pk
+         WHERE s.space_id = ?1 AND u.uri = ?2
+           AND NOT EXISTS (
+               SELECT 1 FROM hg_incidences i
+               WHERE i.space_pk = c.space_pk AND i.from_pk = c.cell_pk
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM hg_incidences i
+               WHERE i.space_pk = c.space_pk AND i.to_pk = c.cell_pk
+           )",
+        &[&sp, &unresolved],
     );
-    assert!(
-        joined.contains("SEARCH i"),
-        "expected SEARCH i in query plan, got:\n{joined}"
+
+    // 2. load_possible_calls_between
+    assert_indexed(
+        "load_possible_calls_between",
+        "SELECT i.inc_id
+         FROM hg_incidences i
+         JOIN hg_spaces s ON s.space_pk = i.space_pk
+         JOIN hg_cells cf ON cf.cell_pk = i.from_pk
+         JOIN hg_cells ct ON ct.cell_pk = i.to_pk
+         WHERE s.space_id = ?1 AND cf.cell_id = ?2 AND ct.cell_id = ?3 AND i.relation_type = 'possible_calls'
+         ORDER BY i.inc_id",
+        &[&sp, &cell_id, &cell_id],
+    );
+
+    // 3. load_typed_incoming
+    assert_indexed(
+        "load_typed_incoming",
+        "SELECT c.cell_id
+         FROM hg_incidences i
+         JOIN hg_cells c ON c.cell_pk = i.from_pk
+         WHERE i.space_pk = ?1 AND i.to_pk = ?2 AND i.relation_type IN ('calls')",
+        &[&sp_pk, &cell_pk],
+    );
+
+    // 4. load_unresolved_incoming_incidences
+    assert_indexed(
+        "load_unresolved_incoming_incidences",
+        "SELECT i.inc_id
+         FROM hg_incidences i
+         JOIN hg_spaces s ON s.space_pk = i.space_pk
+         JOIN hg_cells cf ON cf.cell_pk = i.from_pk
+         JOIN hg_cells ct ON ct.cell_pk = i.to_pk
+         JOIN hg_uris ut ON ut.uri_pk = ct.uri_pk
+         LEFT JOIN hg_uris ui ON ui.uri_pk = i.uri_pk
+         WHERE i.space_pk = ?1 AND ut.uri = ?2
+         ORDER BY i.inc_id",
+        &[&sp_pk, &unresolved],
     );
 
     let _ = fs::remove_dir_all(dir);

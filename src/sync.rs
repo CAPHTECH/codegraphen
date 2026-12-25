@@ -15,7 +15,7 @@ use crate::storage::{
 use higher_graphen_core::{Confidence, Id, Provenance, SourceKind, SourceRef};
 use higher_graphen_structure::space::{
     Cell, CellQuery, DanglingPolicy, Incidence, IncidenceOrientation, IncidenceQuery, SpacePatch,
-    SpaceReader, TraversalDirection,
+    SpaceReader,
 };
 use ignore::{DirEntry, WalkBuilder};
 use sha2::{Digest, Sha256};
@@ -247,6 +247,11 @@ pub fn sync_repository_with_options(
             }
         }
     }
+    let existing_mod_alias_set: BTreeSet<&(String, String, String)> =
+        existing_mod_aliases.iter().collect();
+    let has_new_mod_path_alias = new_mod_path_aliases
+        .iter()
+        .any(|a| !existing_mod_alias_set.contains(a));
     let symbol_index = if needs_full_reindex {
         build_symbol_index(
             &[],
@@ -292,6 +297,10 @@ pub fn sync_repository_with_options(
         }
     }
 
+    let existing_changed_ids: BTreeSet<Id> = existing_changed_cells
+        .iter()
+        .map(|c| c.id.clone())
+        .collect();
     let mut keep_cell_ids = BTreeSet::new();
     let mut new_defined_cells = Vec::new();
     let mut new_payloads = Vec::new();
@@ -417,42 +426,31 @@ pub fn sync_repository_with_options(
         }
     }
 
-    if !needs_full_reindex {
-        let mut candidate_rebinds: BTreeMap<Id, Incidence> = BTreeMap::new();
-        for doomed_id in &doomed_cell_ids {
-            for inc in db.space_store().incident_edges(
-                &space_id,
-                doomed_id,
-                TraversalDirection::Incoming,
-                &[],
-            )? {
-                if !drop_inc_ids.contains(&inc.id) {
-                    candidate_rebinds.insert(inc.id.clone(), inc);
-                }
-            }
-        }
-        if !parsed_files.is_empty() {
-            for inc in db.load_unresolved_incoming_incidences(&space_id, UNRESOLVED_SOURCE_URI)? {
-                if !drop_inc_ids.contains(&inc.id) {
-                    candidate_rebinds.insert(inc.id.clone(), inc);
-                }
-            }
-        }
-        for inc in candidate_rebinds.values() {
-            if let Some(rebound) = maybe_rebind_incidence(
-                db.space_store(),
-                &space_id,
-                inc,
-                &doomed_cell_ids,
-                &existing_files,
-                effective_registry,
-                &symbol_index,
-                &mut needed_stubs,
-            )? {
-                new_incidences.insert(rebound.id.clone(), rebound);
-            }
-        }
-    }
+    let rebound_uris = if !needs_full_reindex {
+        let rebind_ctx = crate::sync_rebind::RebindContext {
+            db: &db,
+            space_id: &space_id,
+            repo_root,
+            registry: effective_registry,
+            index: &symbol_index,
+            existing_files: &existing_files,
+            existing_changed_ids: &existing_changed_ids,
+            deleted_set: &deleted_set,
+            replaced_uris: &replaced_uris,
+            parsed_files: &parsed_files,
+            doomed_cell_ids: &doomed_cell_ids,
+            accepted_pairs: &accepted_pairs,
+            has_new_mod_path_alias,
+        };
+        crate::sync_rebind::rebind_incremental_callers(
+            &rebind_ctx,
+            &mut drop_inc_ids,
+            &mut needed_stubs,
+            &mut new_incidences,
+        )?
+    } else {
+        BTreeSet::new()
+    };
 
     // Reconcile Dimension(2) crate/group container cells and aggregated file/crate `depends_on` edges.
     let mut live_files: BTreeSet<String> = existing_files
@@ -549,7 +547,8 @@ pub fn sync_repository_with_options(
     if !needs_full_reindex {
         for (from_s, to_s, _, _) in db.load_typed_edges_by_types(&["calls"])? {
             if let Some(f_src) = cell_to_file.get(&from_s) {
-                if !replaced_uris.contains(f_src.as_str()) {
+                if !replaced_uris.contains(f_src.as_str()) && !rebound_uris.contains(f_src.as_str())
+                {
                     record_call_dep(&from_s, &to_s);
                 }
             }
@@ -1020,7 +1019,7 @@ impl SymbolEntry {
     }
 }
 
-struct SymbolIndex {
+pub(crate) struct SymbolIndex {
     by_short_name: BTreeMap<String, Vec<SymbolEntry>>,
     by_qualified: BTreeMap<String, Vec<SymbolEntry>>,
     workspace_crates: BTreeMap<String, Vec<String>>,
@@ -2744,7 +2743,7 @@ fn crate_group_for_file(index: &SymbolIndex, rel_path: &str) -> String {
     }
 }
 
-fn resolve_relation(
+pub(crate) fn resolve_relation(
     space_id: &Id,
     extracted: &ExtractedFile,
     rel: &ExtractedRelation,
@@ -2944,83 +2943,11 @@ fn hint_key(target: &SymbolRefTarget) -> String {
     target.name.clone()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn maybe_rebind_incidence<S: SpaceReader + ?Sized>(
-    store: &S,
+pub(crate) fn make_unresolved_cell(
     space_id: &Id,
-    inc: &Incidence,
-    doomed_cells: &BTreeSet<Id>,
-    existing_files: &BTreeMap<String, IndexedFileRecord>,
-    registry: &AnalyzerRegistry,
-    index: &SymbolIndex,
-    needed_stubs: &mut BTreeMap<Id, Cell>,
-) -> Result<Option<Incidence>> {
-    if matches!(inc.relation_type.as_str(), "depends_on" | "contains") {
-        return Ok(None);
-    }
-    let target_cell = store.get_cell(&inc.to_cell_id)?;
-    let target_is_doomed = doomed_cells.contains(&inc.to_cell_id);
-    let target_is_stub = target_cell
-        .as_ref()
-        .is_some_and(|cell| cell.cell_type == "code.unresolved");
-    if !target_is_doomed && !target_is_stub {
-        return Ok(None);
-    }
-    let caller_uri = inc_source_uri(inc);
-    let caller_fam = existing_files
-        .get(caller_uri)
-        .map(|r| language_family(&r.language))
-        .or_else(|| {
-            registry
-                .analyzer_for_path(Path::new(caller_uri))
-                .map(|a| language_family(a.language_id()))
-        })
-        .unwrap_or("other");
-    let target_symbol = inc
-        .provenance
-        .as_ref()
-        .and_then(|p| p.source.source_local_id.as_deref())
-        .filter(|s| !s.is_empty())
-        .or_else(|| target_cell.as_ref().and_then(|cell| cell.label.as_deref()))
-        .unwrap_or(inc.to_cell_id.as_str());
-    let mut ref_target = SymbolRefTarget::plain(target_symbol);
-    if let Some((prefix, _)) = target_symbol.rsplit_once("::") {
-        let ty = prefix.rsplit("::").next().unwrap_or(prefix).trim();
-        if ty.chars().next().is_some_and(|ch| ch.is_ascii_uppercase()) {
-            ref_target.receiver_type_hint = Some(ty.to_owned());
-        }
-    }
-    let empty_aliases = BTreeMap::new();
-    let caller_is_test = store.get_cell(&inc.from_cell_id)?.is_some_and(|cell| {
-        cell.context_ids
-            .iter()
-            .any(|c| c.as_str() == "context:test")
-    }) || is_test_rel_path(caller_uri);
-    let desired_to = match index.resolve(
-        &inc.relation_type,
-        caller_uri,
-        caller_fam,
-        caller_is_test,
-        &ref_target,
-        &empty_aliases,
-    ) {
-        ResolveOutcome::Unique(resolved) => resolved,
-        ResolveOutcome::Ambiguous(_) | ResolveOutcome::Unresolved => {
-            let stub = make_unresolved_cell(space_id, &inc.relation_type, target_symbol)?;
-            let stub_id = stub.id.clone();
-            needed_stubs.entry(stub_id.clone()).or_insert(stub);
-            stub_id
-        }
-    };
-    if desired_to == inc.to_cell_id {
-        return Ok(None);
-    }
-    let mut updated = inc.clone();
-    updated.to_cell_id = desired_to;
-    Ok(Some(updated))
-}
-
-fn make_unresolved_cell(space_id: &Id, relation_type: &str, symbol_name: &str) -> Result<Cell> {
+    relation_type: &str,
+    symbol_name: &str,
+) -> Result<Cell> {
     let cell_id = Id::new(format!("unresolved:{relation_type}:{symbol_name}"))?;
     let prov = Provenance::new(
         SourceRef::new(SourceKind::Code)
@@ -3061,7 +2988,7 @@ fn cell_source_uri(cell: &Cell) -> &str {
         .unwrap_or("")
 }
 
-fn inc_source_uri(inc: &Incidence) -> &str {
+pub(crate) fn inc_source_uri(inc: &Incidence) -> &str {
     inc.provenance
         .as_ref()
         .and_then(|p| p.source.uri.as_deref())
