@@ -67,9 +67,19 @@ are exercised via mock stdio LSP tests and command/family discovery checks.
   and configuration/environment boundary contracts (`boundary:db:*`,
   `boundary:config:*`) to surface cross-boundary dependencies in impact and
   contract queries.
-- **Dynamic evidence (`lcov` & JSONL `trace`)**: Ingest runtime coverage and
-  execution traces via `codegraphen evidence --action ingest --format lcov|trace
-  --path <FILE>` (keeping all ingested records `ReviewStatus::Unreviewed`).
+- **Dynamic evidence & zero-config auto-discovery**: Ingest runtime coverage
+  and formal witnesses via `codegraphen evidence --action ingest --format
+  lcov|trace|xiryu|scip --path <FILE>`, or simply place `.codegraphen/index.scip`,
+  `.codegraphen/evidence/*.json`, `lcov.info`, or `.codegraphen/trace.jsonl` in
+  the repository and run `codegraphen sync` (`ReviewStatus::Unreviewed` is always
+  preserved; disable via `[sync]\nauto_discover = false` in `.codegraphen.toml`).
+- **CI / gate flags**: `verify --fail-on-unsafe` (exits non-zero on `unsafe`,
+  `violated`, or `unknown`), `cycles --fail-on-cycles`, and
+  `audit --fail-on-layer-violation` (while `sync --repo <PATH>` matches global
+  `--repo` conventions). `verify` accepts multi-cell selectors (`crate:<name>`,
+  `context:*`, path prefixes, `boundary:config:`, `boundary:db:`, `unresolved:*`,
+  and canonicalized stdlib side-effect sinks like `std::fs::`, `std::env::var`,
+  `std::time::SystemTime::now`, `Command::new`).
 - **Assurance tier summary**: `codegraphen evidence --action summary` (and
   `codegraphen audit` when evidence records exist) reports per-symbol
   assurance tiers across formal proofs, bounded checks, dynamic/coverage hits,
@@ -270,7 +280,7 @@ cargo install --git https://github.com/CAPHTECH/codegraphen --tag v0.13.0
    index and version until the broken file is fixed. (Git worktrees skip
    seeding from a stale main-worktree DB and rebuild cleanly.)
 
-   > **Upgrading from extractor `v14` → `v16`:** The automatic rebuild
+   > **Upgrading from extractor `v14` → `v18`:** The automatic rebuild
    > resets LSP-promoted `calls` edges back to `possible_calls`. Re-run
    > `codegraphen evidence --action lsp-resolve` after upgrading if you rely on
    > LSP-disambiguated call edges.
@@ -455,9 +465,17 @@ reading entire files:
 | Blast radius of a commit / diff | `codegraph_diff_impact` (`commit: "<SHA>"` or `git_diff: ""`) — returns `file deltas`, `impacted crates`, `contract deltas`, `run: cargo test ...` |
 | Confirm ambiguous edge / check invariants | `codegraph_resolve` (`action: "accept"`) / `codegraph_verify` / `codegraph_audit` |
 
-- **Git worktrees & linked repos**: pass `repo: "<path>"` for another repo/worktree, or configure `[federation] linked_repos = ["../other"]` in `.codegraphen.toml` (or pass `linked_repos` on `codegraph_impact` / `codegraph_diff_impact`).
+- **Git worktrees & linked repos**: sibling/path-dependency repos with an initialized `.codegraphen/index.db` are auto-discovered (git worktrees of the same repo are excluded; disable via `[federation]\nauto_discover = false` in `.codegraphen.toml`). You can also pass `repo: "<path>"`, configure `[federation] linked_repos = ["../other"]`, or pass `linked_repos` on `codegraph_impact` / `codegraph_diff_impact`.
 - **Fallback**: when `codegraph_impact` reports `open_with_obstructions`, inspect the listed candidates/obstructions (or use targeted `rg` for unindexed extensions); read files directly only for non-code files or exact surrounding edit context.
 ````
+
+## Known Limitations (CI Gates)
+
+- **Parameter-typed stdlib handles**: method calls on a `File` (or similar I/O handle) received via function parameter (e.g. `f.write_all(...)`) may not carry a receiver type hint in tree-sitter-only mode and are not guaranteed to be flagged as `std::fs::` / `std::io::` sinks.
+- **Function-pointer references**: higher-order calls passing a sink function as a value (e.g. `.map(std::fs::read)`) are not followed by call-graph `verify` (unresolved `references` edges are discarded for stdlib targets).
+- **Third-party HTTP/I/O clients**: non-stdlib crates such as `reqwest` (e.g. `use reqwest::Client;` / `reqwest::get`) are not canonicalized into the built-in stdlib sink allowlist; target them explicitly (e.g. `reqwest::get` or `unresolved:calls:...`).
+- **Custom types shadowing stdlib names**: when a repository defines a type with the same name as a pure stdlib type (e.g. `Path::new`, `HashMap::new`) behind a glob import or in the same file and adds its method later, incremental `sync` may miss the newly added edge until a fresh rebuild.
+- **Stale index detection**: read-only gate commands (`verify`, `cycles`, `audit`) check that the index DB exists, not whether source files have changed since the last `codegraphen sync`. Always run `codegraphen sync` before gates in CI.
 
 ## License
 

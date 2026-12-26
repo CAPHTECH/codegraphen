@@ -6,7 +6,7 @@ use crate::error::Result;
 use crate::hg_advanced;
 use crate::model::{
     AuditReport, CandidateCaller, HopNode, ImpactReport, OverviewEntry, OverviewLossMetrics,
-    OverviewReport, VerifyReport,
+    OverviewReport,
 };
 use crate::storage::CodeGraphDb;
 use higher_graphen_core::{Confidence, Id, Provenance, Severity, SourceKind, SourceRef};
@@ -17,10 +17,6 @@ use higher_graphen_reasoning::completion::{
 use higher_graphen_reasoning::incidence::{
     IncidenceCell, IncidenceConsistencyEngine, IncidenceConsistencyInput, IncidenceRelation,
     RequiredRegion,
-};
-use higher_graphen_reasoning::model_checking::{
-    AlwaysBeforeQuery, ModelChecker, ModelCheckingOptions, ModelCheckingQuery, SafetyStatus,
-    TemporalCheckStatus,
 };
 use higher_graphen_reasoning::obstruction::{
     Counterexample, Obstruction, ObstructionExplanation, ObstructionType, RelatedMorphism,
@@ -468,7 +464,12 @@ pub fn compute_impact_full(
         .map(std::path::PathBuf::from);
     let mut all_linked = Vec::new();
     if let Some(ref root) = repo_root_buf {
-        all_linked.extend(crate::config::RepoConfig::load(root, &[]).linked_repos);
+        let cfg = crate::config::RepoConfig::load(root, &[]);
+        all_linked = crate::federation::resolve_effective_linked_repos(
+            root,
+            &cfg.linked_repos,
+            cfg.auto_discover_federation,
+        );
     }
     let crate_hints: Vec<String> = target_path
         .as_deref()
@@ -714,108 +715,7 @@ pub fn compute_overview_with_level(
     })
 }
 
-/// Verifies a reachability (`forbidden`) or ordering (`always_before`) property over
-/// the indexed call graph using HigherGraphen's [`ModelChecker`].
-pub fn verify_property(
-    db: &CodeGraphDb,
-    space_id: &Id,
-    from: &str,
-    before: Option<&str>,
-    target: &str,
-    max_depth: usize,
-    include_possible: bool,
-) -> Result<VerifyReport> {
-    let from_id_str = db.resolve_target_cell(from)?;
-    let target_id_str = db.resolve_target_cell(target)?;
-    let from_id = Id::new(from_id_str.clone())?;
-    let target_id = Id::new(target_id_str.clone())?;
-
-    let mut options = ModelCheckingOptions::default()
-        .with_max_depth(max_depth)
-        .with_relation_type("calls");
-    if include_possible {
-        options = options.with_relation_type("possible_calls");
-    }
-    let checker = ModelChecker::new(db.space_store());
-
-    if let Some(guard_query) = before {
-        let guard_id_str = db.resolve_target_cell(guard_query)?;
-        let guard_id = Id::new(guard_id_str.clone())?;
-        let query = AlwaysBeforeQuery::new(space_id.clone(), [from_id], [guard_id], [target_id])
-            .with_options(options);
-        let report = checker.check_always_before(&query)?;
-        let status = match report.status {
-            TemporalCheckStatus::Satisfied => "satisfied",
-            TemporalCheckStatus::Violated => "violated",
-            TemporalCheckStatus::Unknown => "unknown",
-        }
-        .to_owned();
-        let witness_ids: Vec<String> = report
-            .witness
-            .as_ref()
-            .map(graph_path_cell_ids)
-            .unwrap_or_default();
-        let witness_nodes = if witness_ids.is_empty() {
-            Vec::new()
-        } else {
-            db.load_path_nodes(&witness_ids)?
-        };
-        let message = report
-            .obstructions
-            .first()
-            .map(|o| o.reason.clone())
-            .unwrap_or_else(|| "All explored paths satisfy the ordering invariant.".to_owned());
-        Ok(VerifyReport {
-            mode: "always_before".to_owned(),
-            status,
-            from_id: from_id_str,
-            checked_target_ids: vec![target_id_str],
-            guard_ids: vec![guard_id_str],
-            witness_nodes,
-            explored_states: report.visited_cell_ids.len(),
-            explored_edges: report.witness.as_ref().map_or(0, |w| w.steps.len()),
-            message,
-        })
-    } else {
-        let query =
-            ModelCheckingQuery::new(space_id.clone(), [from_id], [target_id]).with_options(options);
-        let report = checker.check(&query)?;
-        let status = match report.status {
-            SafetyStatus::Safe => "safe",
-            SafetyStatus::Unsafe => "unsafe",
-            SafetyStatus::Unknown => "unknown",
-        }
-        .to_owned();
-        let witness_ids: Vec<String> = report
-            .witness
-            .as_ref()
-            .map(|w| graph_path_cell_ids(&w.path))
-            .unwrap_or_default();
-        let witness_nodes = if witness_ids.is_empty() {
-            Vec::new()
-        } else {
-            db.load_path_nodes(&witness_ids)?
-        };
-        let message = match report.status {
-            SafetyStatus::Safe => "Target is unreachable within the explored graph.".to_owned(),
-            SafetyStatus::Unsafe => "Found a call path reaching the forbidden target.".to_owned(),
-            SafetyStatus::Unknown => report.unknown_reason.clone().unwrap_or_else(|| {
-                "Depth bound exhausted before proving unreachability.".to_owned()
-            }),
-        };
-        Ok(VerifyReport {
-            mode: "forbidden".to_owned(),
-            status,
-            from_id: from_id_str,
-            checked_target_ids: vec![target_id_str],
-            guard_ids: Vec::new(),
-            witness_nodes,
-            explored_states: report.visited_cell_ids.len(),
-            explored_edges: report.witness.as_ref().map_or(0, |w| w.path.steps.len()),
-            message,
-        })
-    }
-}
+pub use crate::verify::verify_property;
 
 /// Audits repository structure using HigherGraphen's [`IncidenceConsistencyEngine`],
 /// surfacing context mismatches (`code -> test`), ambiguous calls, skipped files,
@@ -1094,7 +994,9 @@ fn derive_completions(
     Ok(res.candidates().to_vec())
 }
 
-fn graph_path_cell_ids(path: &higher_graphen_structure::space::GraphPath) -> Vec<String> {
+pub(crate) fn graph_path_cell_ids(
+    path: &higher_graphen_structure::space::GraphPath,
+) -> Vec<String> {
     let mut ids = vec![path.start_cell_id.as_str().to_owned()];
     for step in &path.steps {
         ids.push(step.to_cell_id.as_str().to_owned());

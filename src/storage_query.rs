@@ -128,6 +128,55 @@ impl CodeGraphDb {
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(Into::into);
         }
+        if let Some(crate_name) = trimmed.strip_prefix("crate:") {
+            let Some(sp_pk) = self.code_space_pk()? else {
+                return Ok(Vec::new());
+            };
+            let crate_id = format!("crate:{crate_name}");
+            let mut stmt = self.store.connection().prepare(
+                "SELECT DISTINCT p.cell_id FROM hg_incidences i_cf
+                 JOIN hg_cells c_crate ON c_crate.cell_pk = i_cf.from_pk
+                 JOIN hg_cells c_file ON c_file.cell_pk = i_cf.to_pk
+                 JOIN symbol_payloads p ON ('file:' || p.rel_path) = c_file.cell_id
+                 WHERE i_cf.space_pk = ?1 AND (c_crate.cell_id = ?2 OR c_crate.label = ?3)
+                   AND i_cf.relation_type = 'contains' AND p.kind IN ('function', 'method', 'static', 'const')
+                   AND p.is_test = 0 AND p.rel_path NOT LIKE 'tests/%' AND p.rel_path NOT LIKE '%/tests/%'
+                 ORDER BY p.cell_id",
+            )?;
+            let mut found = stmt
+                .query_map(params![sp_pk, crate_id, crate_name], |r| {
+                    r.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if found.is_empty() {
+                if let Ok(Some(root)) = self.store.get_meta("repo_root") {
+                    let norm = crate::federation_manifest::norm_crate_ident(crate_name);
+                    let map = crate::federation_manifest::discover_upstream_crate_map(
+                        std::path::Path::new(&root),
+                    );
+                    if let Some((pref, _)) = map
+                        .iter()
+                        .find(|(_, pkg)| crate::federation_manifest::norm_crate_ident(pkg) == norm)
+                    {
+                        let lp = if pref.is_empty() {
+                            "%".to_owned()
+                        } else {
+                            format!("{pref}/%")
+                        };
+                        let mut s2 = self.store.connection().prepare(
+                            "SELECT DISTINCT cell_id FROM symbol_payloads
+                             WHERE rel_path LIKE ?1 AND kind IN ('function', 'method', 'static', 'const')
+                               AND is_test = 0 AND rel_path NOT LIKE 'tests/%' AND rel_path NOT LIKE '%/tests/%'
+                             ORDER BY cell_id",
+                        )?;
+                        found = s2
+                            .query_map(params![lp], |r| r.get::<_, String>(0))?
+                            .collect::<rusqlite::Result<Vec<_>>>()?;
+                    }
+                }
+            }
+            return Ok(found);
+        }
         if self.load_cell_info(trimmed)?.is_some() {
             return Ok(vec![trimmed.to_owned()]);
         }
@@ -147,30 +196,6 @@ impl CodeGraphDb {
             if !found.is_empty() {
                 return Ok(found);
             }
-        }
-        if let Some(crate_name) = trimmed.strip_prefix("crate:") {
-            let Some(sp_pk) = self.code_space_pk()? else {
-                return Ok(Vec::new());
-            };
-            let crate_id = format!("crate:{crate_name}");
-            let mut stmt = self.store.connection().prepare(
-                "SELECT DISTINCT p.cell_id
-                 FROM hg_incidences i_cf
-                 JOIN hg_cells c_crate ON c_crate.cell_pk = i_cf.from_pk
-                 JOIN hg_incidences i_fs ON i_fs.from_pk = i_cf.to_pk
-                 JOIN hg_cells c_sym ON c_sym.cell_pk = i_fs.to_pk
-                 JOIN symbol_payloads p ON p.cell_id = c_sym.cell_id
-                 WHERE i_cf.space_pk = ?1
-                   AND c_crate.cell_id = ?2
-                   AND i_cf.relation_type = 'contains'
-                   AND i_fs.relation_type = 'contains'
-                   AND p.kind IN ('function', 'method')
-                 ORDER BY p.cell_id",
-            )?;
-            let rows = stmt.query_map(params![sp_pk, crate_id], |r| r.get::<_, String>(0))?;
-            return rows
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(Into::into);
         }
         if let Ok(resolved) = self.resolve_target_cell(trimmed) {
             return Ok(vec![resolved]);

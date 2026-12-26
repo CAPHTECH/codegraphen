@@ -5,9 +5,11 @@ use crate::error::Result;
 use crate::storage::CodeGraphDb;
 use higher_graphen_core::Id;
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 const AUTO_EVIDENCE_FP_KEY: &str = "auto_evidence_fingerprint";
+const AUTO_EVIDENCE_IDS_KEY: &str = "auto_evidence_ids";
 
 struct DiscoveredEvidence {
     rel_path: String,
@@ -106,26 +108,36 @@ fn discover_evidence_files(repo_root: &Path) -> Vec<DiscoveredEvidence> {
     out
 }
 
-fn compute_fingerprint(items: &[DiscoveredEvidence]) -> String {
+fn compute_fingerprint(db: &CodeGraphDb, items: &[DiscoveredEvidence]) -> String {
     if items.is_empty() {
         return String::new();
     }
-    items
-        .iter()
-        .map(|i| i.fingerprint_part.as_str())
-        .collect::<Vec<_>>()
-        .join("|")
+    let payload_cnt = db.count_payloads().unwrap_or(0);
+    let inc_cnt = db.count_incidences().unwrap_or(0);
+    let mut parts = Vec::with_capacity(items.len() + 2);
+    parts.push(format!("p:{payload_cnt}:i:{inc_cnt}"));
+    parts.extend(items.iter().map(|i| i.fingerprint_part.as_str().to_owned()));
+    parts.join("|")
+}
+
+fn load_tracked_ids(db: &CodeGraphDb) -> Vec<String> {
+    db.space_store()
+        .get_meta(AUTO_EVIDENCE_IDS_KEY)
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_default()
 }
 
 /// Read-only check verifying auto-discovered evidence artifacts match the persisted fingerprint.
 pub(crate) fn auto_evidence_in_sync(db: &CodeGraphDb, repo_root: &Path, enabled: bool) -> bool {
     if !enabled {
-        return true;
+        return load_tracked_ids(db).is_empty();
     }
     let items = discover_evidence_files(repo_root);
-    let expected = compute_fingerprint(&items);
+    let expected = compute_fingerprint(db, &items);
     if expected.is_empty() {
-        return true;
+        return load_tracked_ids(db).is_empty();
     }
     db.space_store()
         .get_meta(AUTO_EVIDENCE_FP_KEY)
@@ -135,23 +147,35 @@ pub(crate) fn auto_evidence_in_sync(db: &CodeGraphDb, repo_root: &Path, enabled:
         == Some(expected.as_str())
 }
 
-/// Discovers and ingests local evidence artifacts when their fingerprint has changed.
-/// Malformed individual files are skipped gracefully so `sync` never fails on stray JSON.
+/// Discovers and ingests local evidence artifacts when their fingerprint or graph size changes.
+/// Tracks exact inserted `evidence_id`s so stale rows (including `lcov` whose `source_uri` is
+/// the covered source path) are pruned on update, file removal, or opt-out (M1).
 pub(crate) fn sync_auto_evidence(
     db: &mut CodeGraphDb,
     space_id: &Id,
     repo_root: &Path,
     enabled: bool,
 ) -> Result<usize> {
+    let prev_ids = load_tracked_ids(db);
     if !enabled {
+        if !prev_ids.is_empty() {
+            let _ = db.delete_evidence_by_ids(&prev_ids);
+            db.space_store_mut().set_meta(AUTO_EVIDENCE_IDS_KEY, "[]")?;
+            db.space_store_mut().set_meta(AUTO_EVIDENCE_FP_KEY, "")?;
+            crate::storage_sync::try_nonblocking_wal_checkpoint(db.space_store().connection());
+        }
         return Ok(0);
     }
+
     let items = discover_evidence_files(repo_root);
-    let fp = compute_fingerprint(&items);
+    let fp = compute_fingerprint(db, &items);
     let stored = db.space_store().get_meta(AUTO_EVIDENCE_FP_KEY)?;
     if fp.is_empty() {
-        if stored.as_deref().is_some_and(|v| !v.is_empty()) {
+        if !prev_ids.is_empty() || stored.as_deref().is_some_and(|v| !v.is_empty()) {
+            let _ = db.delete_evidence_by_ids(&prev_ids);
+            db.space_store_mut().set_meta(AUTO_EVIDENCE_IDS_KEY, "[]")?;
             db.space_store_mut().set_meta(AUTO_EVIDENCE_FP_KEY, "")?;
+            crate::storage_sync::try_nonblocking_wal_checkpoint(db.space_store().connection());
         }
         return Ok(0);
     }
@@ -159,10 +183,14 @@ pub(crate) fn sync_auto_evidence(
         return Ok(0);
     }
 
+    // Clear previously auto-ingested evidence rows by exact ID before re-ingesting.
+    let _ = db.delete_evidence_by_ids(&prev_ids);
+    let before_ids = db.list_evidence_ids().unwrap_or_default();
+    let mut had_error = false;
     let mut ingested = 0usize;
+
     for item in &items {
-        let _ = &item.rel_path;
-        if let Ok(rep) = crate::hg_math_cmd::run_evidence_mut(
+        match crate::hg_math_cmd::run_evidence_mut(
             db,
             space_id,
             "ingest",
@@ -170,13 +198,26 @@ pub(crate) fn sync_auto_evidence(
             Some(&item.abs_path),
             20,
         ) {
-            ingested += rep.record_count;
+            Ok(rep) => ingested += rep.record_count,
+            Err(err) => {
+                had_error = true;
+                eprintln!(
+                    "codegraphen auto-evidence warning ({}): {err}",
+                    item.rel_path
+                );
+            }
         }
     }
-    db.space_store_mut().set_meta(AUTO_EVIDENCE_FP_KEY, &fp)?;
-    let _ = db
-        .space_store()
-        .connection()
-        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    let after_ids = db.list_evidence_ids().unwrap_or_default();
+    let added_ids: BTreeSet<String> = after_ids.difference(&before_ids).cloned().collect();
+    let ids_json = serde_json::to_string(&added_ids).unwrap_or_else(|_| "[]".to_owned());
+    db.space_store_mut()
+        .set_meta(AUTO_EVIDENCE_IDS_KEY, &ids_json)?;
+    if !had_error {
+        db.space_store_mut().set_meta(AUTO_EVIDENCE_FP_KEY, &fp)?;
+    } else {
+        db.space_store_mut().set_meta(AUTO_EVIDENCE_FP_KEY, "")?;
+    }
+    crate::storage_sync::try_nonblocking_wal_checkpoint(db.space_store().connection());
     Ok(ingested)
 }

@@ -7,9 +7,7 @@ use crate::storage::is_test_rel_path;
 use crate::sync::{
     code_provenance, code_provenance_uri_only, compact_inc_id, UNRESOLVED_SOURCE_URI,
 };
-use crate::sync_qualified::{
-    expand_leading_module_alias, is_external_stdlib_path, is_stdlib_concrete_type,
-};
+use crate::sync_qualified::{expand_leading_module_alias, is_external_stdlib_path};
 use crate::sync_resolve::{ResolveOutcome, SymbolIndex};
 use higher_graphen_core::{Confidence, Id, Provenance, SourceKind, SourceRef};
 use higher_graphen_structure::space::{Cell, Incidence, IncidenceOrientation};
@@ -428,14 +426,20 @@ pub(crate) fn resolve_relation(
                     {
                         return Ok(Vec::new());
                     }
-                    let stub = make_unresolved_cell(space_id, &rel.relation_type, &local_hint)?;
+                    let stub_label = if rel.relation_type == "calls" {
+                        canonical_unresolved_label(target, &extracted.import_aliases)
+                            .unwrap_or_else(|| local_hint.clone())
+                    } else {
+                        local_hint.clone()
+                    };
+                    let stub = make_unresolved_cell(space_id, &rel.relation_type, &stub_label)?;
                     let stub_id = stub.id.clone();
                     needed_stubs.entry(stub_id.clone()).or_insert(stub);
                     let inc_id = compact_inc_id(&format!(
                         "inc:{}:{}:{}->{}",
-                        extracted.rel_path, rel.relation_type, rel.from_id, local_hint
+                        extracted.rel_path, rel.relation_type, rel.from_id, stub_label
                     ))?;
-                    let prov = code_provenance(&extracted.rel_path, &local_hint)?;
+                    let prov = code_provenance(&extracted.rel_path, &stub_label)?;
                     Ok(vec![Incidence::new(
                         inc_id,
                         space_id.clone(),
@@ -449,6 +453,43 @@ pub(crate) fn resolve_relation(
             }
         }
     }
+}
+
+pub(crate) use crate::sync_sinks::{canonical_unresolved_label, is_stdlib_side_effect_sink};
+
+fn is_known_stdlib_assoc_call(
+    target_name: &str,
+    import_aliases: &BTreeMap<String, String>,
+) -> bool {
+    let Some((ty, meth)) = target_name.split_once("::") else {
+        return false;
+    };
+    if let Some(aliased) = import_aliases.get(ty) {
+        if !is_external_stdlib_path(aliased) {
+            return false;
+        }
+    }
+    matches!(
+        (ty, meth),
+        ("String", "new" | "from" | "with_capacity")
+            | ("Vec", "new" | "from" | "with_capacity")
+            | ("VecDeque", "new" | "with_capacity")
+            | ("BTreeMap", "new" | "from")
+            | ("BTreeSet", "new" | "from")
+            | ("HashMap", "new" | "from" | "with_capacity")
+            | ("HashSet", "new" | "from" | "with_capacity")
+            | ("Path", "new")
+            | ("PathBuf", "new" | "from")
+            | ("Arc", "new")
+            | ("Rc", "new")
+            | ("Box", "new")
+            | ("Mutex", "new")
+            | ("RwLock", "new")
+            | (
+                "Duration",
+                "new" | "from_secs" | "from_millis" | "from_micros" | "from_nanos" | "ZERO"
+            )
+    )
 }
 
 pub(crate) fn should_suppress_unresolved_stub(
@@ -468,25 +509,27 @@ pub(crate) fn should_suppress_unresolved_stub(
     } else {
         expand_leading_module_alias(&target.name, import_aliases)
     };
+    if relation_type == "calls"
+        && is_stdlib_side_effect_sink(
+            &expanded,
+            &target.name,
+            target.receiver_type_hint.as_deref(),
+        )
+    {
+        return false;
+    }
     if is_external_stdlib_path(&expanded) {
         return true;
     }
     if relation_type != "calls" {
         return false;
     }
-    if target
-        .receiver_type_hint
-        .as_deref()
-        .is_some_and(is_stdlib_concrete_type)
-        || target
-            .name
-            .split_once("::")
-            .is_some_and(|(ty, _)| is_stdlib_concrete_type(ty))
-    {
+    if is_known_stdlib_assoc_call(&target.name, import_aliases) {
         return true;
     }
     if caller_fam == "rust"
         && !target.name.contains("::")
+        && !import_aliases.contains_key(&target.name)
         && matches!(
             target.name.as_str(),
             "Ok" | "Err" | "Some" | "None" | "drop"
@@ -494,6 +537,8 @@ pub(crate) fn should_suppress_unresolved_stub(
     {
         return true;
     }
+    // Untyped method calls cannot bind in `resolve_call` for generic names, so suppressing
+    // them guarantees 100% incremental-vs-fresh parity (R1).
     if target.is_method_call
         && target.receiver_type_hint.is_none()
         && !target.is_self_call
@@ -502,29 +547,30 @@ pub(crate) fn should_suppress_unresolved_stub(
     {
         return true;
     }
-    if target.is_method_call && target.receiver_type_hint.is_some() {
-        let short = target.name.rsplit("::").next().unwrap_or(&target.name);
-        if matches!(
-            short,
-            "unwrap"
-                | "expect"
-                | "unwrap_or"
-                | "unwrap_or_else"
-                | "unwrap_or_default"
-                | "ok"
-                | "err"
-                | "is_ok"
-                | "is_err"
-                | "is_some"
-                | "is_none"
-                | "map_err"
-                | "and_then"
-                | "or_else"
-                | "clone"
-                | "to_owned"
-                | "to_string"
-        ) {
-            return true;
+    // Suppress generic stdlib/prelude methods on explicitly known pure stdlib
+    // receivers when not shadowed by a local import alias (R1).
+    if target.is_method_call && !target.name.contains("::") {
+        if let Some(recv) = target.receiver_type_hint.as_deref() {
+            let shadowed = import_aliases
+                .get(recv)
+                .is_some_and(|a| !is_external_stdlib_path(a));
+            if !shadowed
+                && matches!(
+                    recv,
+                    "Option"
+                        | "Result"
+                        | "String"
+                        | "Vec"
+                        | "VecDeque"
+                        | "BTreeMap"
+                        | "BTreeSet"
+                        | "HashMap"
+                        | "HashSet"
+                )
+                && is_generic_method_name(&target.name)
+            {
+                return true;
+            }
         }
     }
     false

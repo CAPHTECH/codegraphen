@@ -252,10 +252,10 @@ impl CodeGraphDb {
 
             Ok(receipt)
         })?;
-        // Reclaim freed pages and truncate WAL best-effort; ignore BUSY under concurrent readers.
+        // Reclaim freed pages and truncate WAL non-blockingly so concurrent readers never stall (H6).
         let conn = self.store.connection();
         if commit.reset_all {
-            let _ = conn.execute_batch("VACUUM;");
+            try_nonblocking_vacuum(conn);
         } else {
             let freelist: i64 = conn
                 .query_row("PRAGMA freelist_count;", [], |r| r.get(0))
@@ -264,10 +264,10 @@ impl CodeGraphDb {
                 .query_row("PRAGMA page_count;", [], |r| r.get(0))
                 .unwrap_or(0);
             if freelist >= 256 && freelist * 4 >= pages {
-                let _ = conn.execute_batch("VACUUM;");
+                try_nonblocking_vacuum(conn);
             }
         }
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        try_nonblocking_wal_checkpoint(conn);
         Ok(receipt)
     }
 
@@ -446,6 +446,25 @@ pub(crate) fn apply_sidecar_updates(
         }
     }
     Ok(())
+}
+
+/// Runs `PRAGMA wal_checkpoint(TRUNCATE)` with `busy_timeout = 0` so active readers
+/// never stall `sync` for 15+ seconds (H6). Restores the previous `busy_timeout`.
+pub(crate) fn try_nonblocking_wal_checkpoint(conn: &rusqlite::Connection) {
+    let prev: i64 = conn
+        .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+        .unwrap_or(15_000);
+    let _ = conn.execute_batch("PRAGMA busy_timeout = 0; PRAGMA wal_checkpoint(TRUNCATE);");
+    let _ = conn.execute_batch(&format!("PRAGMA busy_timeout = {prev};"));
+}
+
+/// Runs `VACUUM` with `busy_timeout = 0` so concurrent readers never block `sync` (H6).
+pub(crate) fn try_nonblocking_vacuum(conn: &rusqlite::Connection) {
+    let prev: i64 = conn
+        .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+        .unwrap_or(15_000);
+    let _ = conn.execute_batch("PRAGMA busy_timeout = 0; VACUUM;");
+    let _ = conn.execute_batch(&format!("PRAGMA busy_timeout = {prev};"));
 }
 
 pub(crate) fn ensure_self_gitignore(parent: &Path) -> Result<()> {

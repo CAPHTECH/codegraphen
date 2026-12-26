@@ -309,6 +309,41 @@ impl CodeGraphDb {
         Ok(records.into_iter().map(ledger_to_evidence_record).collect())
     }
 
+    /// Lists all `evidence_id` values currently stored in `hg_evidence` for `codegraphen`.
+    pub fn list_evidence_ids(&self) -> Result<BTreeSet<String>> {
+        let mut stmt = self
+            .store
+            .connection()
+            .prepare("SELECT evidence_id FROM hg_evidence WHERE space_id = ?1")?;
+        let rows = stmt.query_map(params![crate::sync::CODE_SPACE_ID], |r| {
+            r.get::<_, String>(0)
+        })?;
+        rows.collect::<rusqlite::Result<BTreeSet<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// Deletes specific evidence rows by exact `evidence_id` in `hg_evidence`.
+    pub fn delete_evidence_by_ids(&self, ids: &[String]) -> Result<usize> {
+        let mut deleted = 0usize;
+        let mut stmt = self
+            .store
+            .connection()
+            .prepare("DELETE FROM hg_evidence WHERE space_id = ?1 AND evidence_id = ?2")?;
+        for id in ids {
+            deleted += stmt.execute(params![crate::sync::CODE_SPACE_ID, id])?;
+        }
+        Ok(deleted)
+    }
+
+    /// Deletes all evidence rows associated with `source_uri` in `hg_evidence`.
+    pub fn delete_evidence_by_source_uri(&self, source_uri: &str) -> Result<usize> {
+        let count = self.store.connection().execute(
+            "DELETE FROM hg_evidence WHERE space_id = ?1 AND source_uri = ?2",
+            params![crate::sync::CODE_SPACE_ID, source_uri],
+        )?;
+        Ok(count)
+    }
+
     /// Promotes high-confidence SCIP evidence records into `hg_incidences`
     /// (`source_kind: custom:scip`, `ReviewStatus::Unreviewed`).
     pub fn promote_scip_edges(
