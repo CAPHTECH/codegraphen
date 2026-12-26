@@ -457,6 +457,139 @@ fn federation_morphism_discovers_downstream_linked_repo_callers() {
 }
 
 #[test]
+fn federation_persists_hg_morphisms_and_detects_functorial_drift_in_diff_impact() {
+    use higher_graphen_core::{Id, ReviewStatus};
+    use higher_graphen_reasoning::obstruction::ObstructionType;
+
+    let dir = temp_dir("federation_drift");
+    let upstream = dir.join("upstream");
+    let downstream = dir.join("downstream");
+    let reg = AnalyzerRegistry::with_defaults();
+
+    write_file(
+        &upstream,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/mycore\"]\n",
+    );
+    write_file(
+        &upstream,
+        "crates/mycore/Cargo.toml",
+        "[package]\nname = \"mycore\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &upstream,
+        "crates/mycore/src/lib.rs",
+        "pub fn special_patch_api() -> i32 { 1 }\n",
+    );
+    write_file(
+        &upstream,
+        ".codegraphen.toml",
+        "[federation]\nlinked_repos = [\"../downstream\"]\n",
+    );
+    write_file(
+        &downstream,
+        "src/main.rs",
+        "use mycore::special_patch_api;\npub fn consumer() -> i32 { special_patch_api() }\n",
+    );
+
+    // Sync downstream first so upstream sync persists `morph:fed:downstream`.
+    sync_repository(&downstream, &downstream.join(".codegraphen/index.db"), &reg).unwrap();
+    let up_db_path = upstream.join(".codegraphen/index.db");
+    sync_repository(&upstream, &up_db_path, &reg).unwrap();
+
+    let sp = Id::new(codegraphen::sync::CODE_SPACE_ID).unwrap();
+    let up_db = CodeGraphDb::open(&up_db_path).unwrap();
+    let stored = up_db.space_store().list_morphisms(Some(&sp), None).unwrap();
+    let fed = stored
+        .iter()
+        .find(|m| m.id.as_str() == "morph:fed:downstream")
+        .expect("expected persisted morph:fed:downstream");
+    assert_eq!(fed.provenance.review_status, ReviewStatus::Unreviewed);
+    assert!(
+        fed.cell_mapping
+            .keys()
+            .any(|k| k.as_str().contains("special_patch_api")),
+        "expected upstream cell mapping, got {:?}",
+        fed.cell_mapping
+    );
+
+    let q = CodeGraphQuery::open(&up_db_path).unwrap();
+    let diff = q
+        .diff_impact_full(
+            Some(&upstream),
+            &["special_patch_api".to_owned()],
+            None,
+            None,
+            2,
+            None,
+            false,
+            &[],
+        )
+        .unwrap();
+    assert!(
+        diff.obstructions.iter().any(|o| {
+            o.obstruction_type == ObstructionType::Custom("functorial_asymmetric_drift".to_owned())
+                && o.id.as_str().contains(":source_only:")
+                && o.provenance.review_status == ReviewStatus::Unreviewed
+        }),
+        "expected unreviewed functorial_asymmetric_drift obstruction, got {:?}",
+        diff.obstructions
+    );
+    assert!(
+        diff.completion_candidates.iter().any(|c| {
+            c.suggested_structure.structure_type == "federated_downstream_update"
+                && c.review_status == ReviewStatus::Unreviewed
+        }),
+        "expected unreviewed federated_downstream_update candidate, got {:?}",
+        diff.completion_candidates
+    );
+
+    // Removing `[federation]` and re-syncing cleans up stale `morph:fed:downstream`.
+    write_file(&upstream, ".codegraphen.toml", "");
+    sync_repository(&upstream, &up_db_path, &reg).unwrap();
+    let up_db2 = CodeGraphDb::open(&up_db_path).unwrap();
+    assert!(
+        up_db2
+            .space_store()
+            .list_morphisms(Some(&sp), None)
+            .unwrap()
+            .iter()
+            .all(|m| m.id.as_str() != "morph:fed:downstream"),
+        "expected stale federated morphism removed"
+    );
+
+    // Ad-hoc `--link-repo` still emits drift obstruction read-only without mutating `hg_morphisms`.
+    let q2 = CodeGraphQuery::open(&up_db_path).unwrap();
+    let diff2 = q2
+        .diff_impact_full(
+            Some(&upstream),
+            &["special_patch_api".to_owned()],
+            None,
+            None,
+            2,
+            None,
+            false,
+            &["../downstream".to_owned()],
+        )
+        .unwrap();
+    assert!(diff2.obstructions.iter().any(|o| {
+        o.obstruction_type == ObstructionType::Custom("functorial_asymmetric_drift".to_owned())
+            && o.id.as_str().contains(":source_only:")
+            && o.provenance.review_status == ReviewStatus::Unreviewed
+    }));
+    assert!(
+        up_db2
+            .space_store()
+            .list_morphisms(Some(&sp), None)
+            .unwrap()
+            .is_empty(),
+        "read-only diff-impact must not mutate hg_morphisms"
+    );
+
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
 fn mcp_keeps_20_tools_and_exposes_v090_fields() {
     let bin = env!("CARGO_BIN_EXE_codegraphen");
     let root = temp_dir("mcp_v090");

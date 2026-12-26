@@ -1944,8 +1944,19 @@ pub fn compute_diff_impact_full(
         &impacted_crates,
     );
 
-    let (obstructions, completion_candidates) =
+    let (mut obstructions, mut completion_candidates) =
         collect_diff_xiryu_findings(db, space_id, &target_ids)?;
+    let (fed_obs, fed_cands) = crate::federation::detect_federated_drift_obstructions(
+        db,
+        space_id,
+        &target_ids,
+        &target_labels,
+        repo_root,
+        linked_repos,
+        &impacted_crates,
+    )?;
+    obstructions.extend(fed_obs);
+    completion_candidates.extend(fed_cands);
 
     Ok(DiffImpactReport {
         targets,

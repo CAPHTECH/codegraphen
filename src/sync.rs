@@ -136,6 +136,9 @@ pub fn sync_repository_with_options(
             if added.is_empty()
                 && modified.is_empty()
                 && deleted.is_empty()
+                && repo_config.linked_repos.is_empty()
+                && !Id::new(CODE_SPACE_ID)
+                    .is_ok_and(|sp| crate::federation::has_federated_morphisms(&db, &sp))
                 && db.sync_metadata_matches(&unindexed_initial, &[])?
                 && db.load_repo_root()?.as_deref() == Some(repo_root_str.as_str())
             {
@@ -174,6 +177,14 @@ pub fn sync_repository_with_options(
     {
         db.save_sync_metadata(&unindexed_extensions, &[])?;
         db.save_repo_root(&repo_root_str)?;
+        if let Ok(space_id) = Id::new(CODE_SPACE_ID) {
+            let _ = crate::federation::sync_federated_morphisms(
+                &mut db,
+                &space_id,
+                repo_root,
+                &repo_config.linked_repos,
+            );
+        }
         let (_, unresolved_cells) = db.count_cells()?;
         return Ok(SyncReport {
             files_unchanged: unchanged,
@@ -204,6 +215,14 @@ pub fn sync_repository_with_options(
     {
         db.save_sync_metadata(&unindexed_extensions, &skipped_files)?;
         db.save_repo_root(&repo_root_str)?;
+        if let Ok(space_id) = Id::new(CODE_SPACE_ID) {
+            let _ = crate::federation::sync_federated_morphisms(
+                &mut db,
+                &space_id,
+                repo_root,
+                &repo_config.linked_repos,
+            );
+        }
         let (_, unresolved_cells) = db.count_cells()?;
         return Ok(SyncReport {
             files_unchanged: unchanged,
@@ -720,6 +739,13 @@ pub fn sync_repository_with_options(
             20,
         );
     }
+
+    let _ = crate::federation::sync_federated_morphisms(
+        &mut db,
+        &space_id,
+        repo_root,
+        &repo_config.linked_repos,
+    );
 
     let (_, unresolved_cells) = db.count_cells()?;
 
