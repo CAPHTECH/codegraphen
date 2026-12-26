@@ -592,6 +592,38 @@ fn canonicalize_cycle(
     }
 }
 
+/// Filters cross-crate file evidences under `(in_scope_files, mode)` into a
+/// deduplicated, lexicographically sorted list of `(from_crate, to_crate)` edges
+/// without running full `FiniteOrderRelationSet` order analysis.
+pub(crate) fn filter_scoped_crate_edges(
+    evidences: &[crate::scope_spec::CrateDepEvidence],
+    in_scope_files: &BTreeSet<String>,
+    mode: CycleScopeMode,
+) -> Vec<(String, String)> {
+    let normalized_scope: BTreeSet<String> = in_scope_files
+        .iter()
+        .map(|p| normalize_rel_path(p))
+        .collect();
+
+    let mut scoped_edges_set: BTreeSet<(String, String)> = BTreeSet::new();
+    for ev in evidences {
+        if ev.from_crate == ev.to_crate || ev.from_crate.is_empty() || ev.to_crate.is_empty() {
+            continue;
+        }
+        let from_in = normalized_scope.contains(&normalize_rel_path(&ev.from_file));
+        let to_in = normalized_scope.contains(&normalize_rel_path(&ev.to_file));
+        let keep = match mode {
+            CycleScopeMode::Intersecting => from_in || to_in,
+            CycleScopeMode::ClosedSubgraph => from_in && to_in,
+        };
+        if keep {
+            scoped_edges_set.insert((ev.from_crate.clone(), ev.to_crate.clone()));
+        }
+    }
+
+    scoped_edges_set.into_iter().collect()
+}
+
 /// Default scoped crate-layer order violation engine (Phase B volatile implementation).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DefaultScopedLayerOrderEngine;
@@ -601,29 +633,8 @@ impl ScopedLayerOrderEngine for DefaultScopedLayerOrderEngine {
         &self,
         input: &ScopedLayerOrderInput,
     ) -> ScopedLayerOrderResult {
-        let normalized_scope: BTreeSet<String> = input
-            .in_scope_files
-            .iter()
-            .map(|p| normalize_rel_path(p))
-            .collect();
-
-        let mut scoped_edges_set: BTreeSet<(String, String)> = BTreeSet::new();
-        for ev in &input.evidences {
-            if ev.from_crate == ev.to_crate || ev.from_crate.is_empty() || ev.to_crate.is_empty() {
-                continue;
-            }
-            let from_in = normalized_scope.contains(&normalize_rel_path(&ev.from_file));
-            let to_in = normalized_scope.contains(&normalize_rel_path(&ev.to_file));
-            let keep = match input.mode {
-                CycleScopeMode::Intersecting => from_in || to_in,
-                CycleScopeMode::ClosedSubgraph => from_in && to_in,
-            };
-            if keep {
-                scoped_edges_set.insert((ev.from_crate.clone(), ev.to_crate.clone()));
-            }
-        }
-
-        let scoped_crate_edges: Vec<(String, String)> = scoped_edges_set.into_iter().collect();
+        let scoped_crate_edges =
+            filter_scoped_crate_edges(&input.evidences, &input.in_scope_files, input.mode);
         let violation_count = evaluate_finite_order_violations(&scoped_crate_edges);
 
         ScopedLayerOrderResult {

@@ -602,3 +602,485 @@ fn mcp_full_and_core_presets_support_scoped_cycles_and_audit() {
         assert!(status.success());
     }
 }
+
+#[test]
+fn scoped_depends_on_cycles_derive_crate_edges_from_supporting_files() {
+    let fumi = temp_dir("depends_on_fumizuki");
+    let _guard = TempGuard(fumi.clone());
+    let fumi_str = fumi.to_str().expect("utf8");
+
+    // `Sources/Dict/` and `Sources/Legacy/` both map to `crate:Sources`.
+    // `App/DictWiring/` and `App/LegacyHost/` both map to `crate:App`.
+    // Only the legacy files create `crate:Sources -> crate:App`.
+    write_file(
+        &fumi,
+        "Sources/Dict/Policy.swift",
+        "public func evaluatePolicy() -> Int { return 1 }\n",
+    );
+    write_file(
+        &fumi,
+        "App/DictWiring/Wiring.swift",
+        "public func wirePolicy() -> Int { return evaluatePolicy() }\n",
+    );
+    write_file(
+        &fumi,
+        "Sources/Legacy/OldController.swift",
+        "public func legacyRun() { legacyHostBridge() }\n",
+    );
+    write_file(
+        &fumi,
+        "App/LegacyHost/HostBridge.swift",
+        "public func legacyHostBridge() {}\n",
+    );
+    assert!(run_cg(&["sync", "--repo", fumi_str]).status.success());
+
+    // Unscoped `cycles --relation depends_on` sees the repo-wide `crate:App <-> crate:Sources` cycle.
+    let unscoped = run_cg(&[
+        "cycles",
+        "--repo",
+        fumi_str,
+        "--relation",
+        "depends_on",
+        "--fail-on-cycles",
+        "--json",
+    ]);
+    assert!(
+        !unscoped.status.success(),
+        "unscoped depends_on cycles must detect crate:App <-> crate:Sources"
+    );
+
+    // Scoped `cycles --relation depends_on --path Sources/Dict/` MUST pass because
+    // `Sources/Dict/Policy.swift` has no outgoing edge supporting `crate:Sources -> crate:App`.
+    let scoped_clean = run_cg(&[
+        "cycles",
+        "--repo",
+        fumi_str,
+        "--relation",
+        "depends_on",
+        "--path",
+        "Sources/Dict/",
+        "--fail-on-cycles",
+        "--json",
+    ]);
+    assert!(
+        scoped_clean.status.success(),
+        "clean slice must not inherit unrelated crate cycle, stdout={}, stderr={}",
+        String::from_utf8_lossy(&scoped_clean.stdout),
+        String::from_utf8_lossy(&scoped_clean.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&scoped_clean.stdout).trim(), "[]");
+
+    // Once `Sources/Dict/Policy.swift` actually depends back on `App/DictWiring/Wiring.swift`,
+    // `intersecting` catches the cycle while `closed` excludes the cross-boundary cycle.
+    write_file(
+        &fumi,
+        "Sources/Dict/Policy.swift",
+        "public func evaluatePolicy() -> Int { return wirePolicy() }\n",
+    );
+    assert!(run_cg(&["sync", "--repo", fumi_str]).status.success());
+
+    let scoped_inter = run_cg(&[
+        "cycles",
+        "--repo",
+        fumi_str,
+        "--relation",
+        "depends_on",
+        "--path",
+        "Sources/Dict/",
+        "--scope-mode",
+        "intersecting",
+        "--fail-on-cycles",
+        "--json",
+    ]);
+    assert!(
+        !scoped_inter.status.success(),
+        "intersecting depends_on must catch slice-supported cycle"
+    );
+
+    let scoped_closed = run_cg(&[
+        "cycles",
+        "--repo",
+        fumi_str,
+        "--relation",
+        "depends_on",
+        "--path",
+        "Sources/Dict/",
+        "--scope-mode",
+        "closed",
+        "--fail-on-cycles",
+        "--json",
+    ]);
+    assert!(
+        scoped_closed.status.success(),
+        "closed depends_on must exclude cross-boundary cycle, stdout={}",
+        String::from_utf8_lossy(&scoped_closed.stdout)
+    );
+    assert_eq!(String::from_utf8_lossy(&scoped_closed.stdout).trim(), "[]");
+
+    // Part B: 3-crate intersecting cycle `crate_a -> crate_b -> crate_c -> crate_a` where
+    // selected files in `crate_a` support `A -> B` and `C -> A`, while `B -> C` is supported
+    // solely by unselected files. `intersecting` MUST detect the crate cycle; `closed` excludes it.
+    let tri = temp_dir("depends_on_three_crate");
+    let _tri_guard = TempGuard(tri.clone());
+    let tri_str = tri.to_str().expect("utf8");
+
+    write_file(
+        &tri,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/crate_a\", \"crates/crate_b\", \"crates/crate_c\"]\nresolver = \"2\"\n",
+    );
+    write_file(
+        &tri,
+        "crates/crate_a/Cargo.toml",
+        "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncrate_b = { path = \"../crate_b\" }\n",
+    );
+    write_file(
+        &tri,
+        "crates/crate_a/src/out.rs",
+        "pub fn call_b() { crate_b::from_b(); }\n",
+    );
+    write_file(
+        &tri,
+        "crates/crate_a/src/in_entry.rs",
+        "pub fn entry_from_c() {}\n",
+    );
+    write_file(
+        &tri,
+        "crates/crate_a/src/lib.rs",
+        "pub mod out;\npub mod in_entry;\n",
+    );
+    write_file(
+        &tri,
+        "crates/crate_b/Cargo.toml",
+        "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncrate_c = { path = \"../crate_c\" }\n",
+    );
+    write_file(
+        &tri,
+        "crates/crate_b/src/lib.rs",
+        "pub mod clean;\npub fn from_b() { crate_c::from_c(); }\n",
+    );
+    write_file(
+        &tri,
+        "crates/crate_b/src/clean.rs",
+        "pub fn unrelated_clean_helper() -> i32 { 7 }\n",
+    );
+    write_file(
+        &tri,
+        "crates/crate_c/Cargo.toml",
+        "[package]\nname = \"crate_c\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\n",
+    );
+    write_file(
+        &tri,
+        "crates/crate_c/src/lib.rs",
+        "pub fn from_c() { crate_a::in_entry::entry_from_c(); }\n",
+    );
+    assert!(run_cg(&["sync", "--repo", tri_str]).status.success());
+
+    // Notice there is NO file-level cycle (out.rs -> crate_b -> crate_c -> in_entry.rs),
+    // ONLY the 3-crate cycle `crate_a -> crate_b -> crate_c -> crate_a`!
+    let tri_inter = run_cg(&[
+        "cycles",
+        "--repo",
+        tri_str,
+        "--relation",
+        "depends_on",
+        "--path",
+        "crates/crate_a/src/out.rs",
+        "--path",
+        "crates/crate_a/src/in_entry.rs",
+        "--scope-mode",
+        "intersecting",
+        "--fail-on-cycles",
+        "--json",
+    ]);
+    assert!(
+        !tri_inter.status.success(),
+        "intersecting depends_on must detect 3-crate cycle A -> B -> C -> A via intermediate B -> C, stdout={}",
+        String::from_utf8_lossy(&tri_inter.stdout)
+    );
+    let tri_cycles: Vec<Value> =
+        serde_json::from_slice(&tri_inter.stdout).expect("tri cycles json");
+    assert!(
+        tri_cycles.iter().any(|c| {
+            c["vertex_cell_ids"]
+                .as_array()
+                .is_some_and(|v| v.len() == 3 && v.iter().any(|x| x == "crate:crate_a"))
+        }),
+        "expected 3-crate cycle containing crate:crate_a, got: {tri_cycles:?}"
+    );
+
+    // Expanding the scope with an unrelated clean file in `crate_b` MUST preserve the
+    // intersecting 3-crate cycle (monotonicity).
+    let tri_expanded = run_cg(&[
+        "cycles",
+        "--repo",
+        tri_str,
+        "--relation",
+        "depends_on",
+        "--path",
+        "crates/crate_a/src/out.rs",
+        "--path",
+        "crates/crate_a/src/in_entry.rs",
+        "--path",
+        "crates/crate_b/src/clean.rs",
+        "--scope-mode",
+        "intersecting",
+        "--fail-on-cycles",
+        "--json",
+    ]);
+    assert!(
+        !tri_expanded.status.success(),
+        "expanding scope with unrelated crate_b/src/clean.rs must still detect A -> B -> C -> A, stdout={}",
+        String::from_utf8_lossy(&tri_expanded.stdout)
+    );
+    let tri_exp_cycles: Vec<Value> =
+        serde_json::from_slice(&tri_expanded.stdout).expect("tri expanded cycles json");
+    assert!(
+        tri_exp_cycles.iter().any(|c| {
+            c["vertex_cell_ids"]
+                .as_array()
+                .is_some_and(|v| v.len() == 3 && v.iter().any(|x| x == "crate:crate_a"))
+        }),
+        "expected 3-crate cycle after scope expansion, got: {tri_exp_cycles:?}"
+    );
+
+    let tri_closed = run_cg(&[
+        "cycles",
+        "--repo",
+        tri_str,
+        "--relation",
+        "depends_on",
+        "--path",
+        "crates/crate_a/src/out.rs",
+        "--path",
+        "crates/crate_a/src/in_entry.rs",
+        "--scope-mode",
+        "closed",
+        "--fail-on-cycles",
+        "--json",
+    ]);
+    assert!(
+        tri_closed.status.success(),
+        "closed depends_on must exclude 3-crate cross-boundary cycle, stdout={}",
+        String::from_utf8_lossy(&tri_closed.stdout)
+    );
+    assert_eq!(String::from_utf8_lossy(&tri_closed.stdout).trim(), "[]");
+}
+
+#[test]
+fn scoped_audit_invariants_honor_dual_scopes_closed_mode_and_direct_witnesses() {
+    let dir = temp_dir("scoped_invariants");
+    let _guard = TempGuard(dir.clone());
+    let dir_str = dir.to_str().expect("utf8");
+
+    write_file(
+        &dir,
+        ".codegraphen.toml",
+        r#"
+[[invariants]]
+id = "no-domain-cycles"
+kind = "acyclic"
+scope = "src/domain"
+severity = "high"
+
+[[invariants]]
+id = "no-api-to-db"
+kind = "forbidden"
+from = "src/api"
+to = "src/db"
+severity = "high"
+max_depth = 6
+
+[[invariants]]
+id = "must-auth-before-db"
+kind = "always_before"
+from = "src/api"
+guard = "require_auth"
+to = "src/db"
+severity = "critical"
+max_depth = 6
+"#,
+    );
+
+    // 55 pure-legacy cycles inside `src/domain/aaa_legacy.rs` (exceeding any fixed 50-cycle cap)
+    // plus one cross-scope cycle `src/domain/zzz_bridge.rs::dom_bridge <-> src/slice/cycle.rs::slice_cycle`
+    // where DIFFERENT vertices satisfy `rule.scope = "src/domain"` vs `--path src/slice/`.
+    let mut legacy_cycles = String::new();
+    for i in 0..55 {
+        legacy_cycles.push_str(&format!(
+            "pub fn leg_{i:02}_a() {{ leg_{i:02}_b(); }}\npub fn leg_{i:02}_b() {{ leg_{i:02}_a(); }}\n"
+        ));
+    }
+    write_file(&dir, "src/domain/aaa_legacy.rs", &legacy_cycles);
+    write_file(
+        &dir,
+        "src/domain/zzz_bridge.rs",
+        "pub fn dom_bridge() { crate::slice::cycle::slice_cycle(); }\n",
+    );
+    write_file(
+        &dir,
+        "src/slice/cycle.rs",
+        "pub fn slice_cycle() { crate::domain::zzz_bridge::dom_bridge(); }\n",
+    );
+
+    // Legacy `forbidden` & `always_before` violation sorting lexicographically BEFORE slice,
+    // plus an internal slice violation AND a cross-boundary slice violation through `src/mid/outside.rs`.
+    write_file(
+        &dir,
+        "src/api/aaa_legacy.rs",
+        "pub fn aaa_legacy_api() { crate::db::aaa_legacy::aaa_legacy_db(); }\n",
+    );
+    write_file(
+        &dir,
+        "src/db/aaa_legacy.rs",
+        "pub fn aaa_legacy_db() {}\n",
+    );
+    write_file(
+        &dir,
+        "src/auth/guard.rs",
+        "pub fn require_auth() {}\n",
+    );
+    write_file(
+        &dir,
+        "src/api/zzz_slice.rs",
+        "pub fn zzz_slice_api() { crate::db::zzz_slice::zzz_slice_db(); }\n",
+    );
+    write_file(
+        &dir,
+        "src/db/zzz_slice.rs",
+        "pub fn zzz_slice_db() {}\n",
+    );
+    write_file(
+        &dir,
+        "src/api/cross_slice.rs",
+        "pub fn cross_api() { crate::mid::outside::relay(); }\n",
+    );
+    write_file(
+        &dir,
+        "src/mid/outside.rs",
+        "pub fn relay() { crate::db::cross_slice::cross_db(); }\n",
+    );
+    write_file(
+        &dir,
+        "src/db/cross_slice.rs",
+        "pub fn cross_db() {}\n",
+    );
+
+    assert!(run_cg(&["sync", "--repo", dir_str]).status.success());
+
+    let violation_rule_ids = |v: &Value| -> Vec<String> {
+        v.get("invariant_violations")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item["rule_id"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    // 1. Dual-scope acyclic rule: `src/slice/` must detect `dom_bridge <-> slice_cycle`
+    // in `intersecting` mode even behind 55 legacy cycles in `src/domain/`, and exclude it in `closed` mode.
+    let slice_inter = run_cg(&[
+        "audit",
+        "--repo",
+        dir_str,
+        "--path",
+        "src/slice/",
+        "--scope-mode",
+        "intersecting",
+        "--json",
+    ]);
+    assert!(slice_inter.status.success());
+    let sj_inter: Value = serde_json::from_slice(&slice_inter.stdout).expect("slice inter json");
+    let inter_rules = violation_rule_ids(&sj_inter);
+    assert!(
+        inter_rules.iter().any(|r| r == "no-domain-cycles"),
+        "intersecting audit must find dual-scope cycle past 55 legacy cycles: {inter_rules:?}"
+    );
+
+    let slice_closed = run_cg(&[
+        "audit",
+        "--repo",
+        dir_str,
+        "--path",
+        "src/slice/",
+        "--scope-mode",
+        "closed",
+        "--json",
+    ]);
+    assert!(slice_closed.status.success());
+    let sj_closed: Value = serde_json::from_slice(&slice_closed.stdout).expect("slice closed json");
+    let closed_rules = violation_rule_ids(&sj_closed);
+    assert!(
+        !closed_rules.iter().any(|r| r == "no-domain-cycles"),
+        "closed audit must exclude cross-boundary cycle through src/domain: {closed_rules:?}"
+    );
+
+    // 2. Direct scoped witness search: `zzz_slice` must detect BOTH `forbidden` and `always_before`
+    // violations despite the lexicographically earlier `aaa_legacy` violation.
+    let zzz_audit = run_cg(&[
+        "audit",
+        "--repo",
+        dir_str,
+        "--path",
+        "src/api/zzz_slice.rs",
+        "--path",
+        "src/db/zzz_slice.rs",
+        "--scope-mode",
+        "closed",
+        "--json",
+    ]);
+    assert!(zzz_audit.status.success());
+    let zj: Value = serde_json::from_slice(&zzz_audit.stdout).expect("zzz json");
+    let z_rules = violation_rule_ids(&zj);
+    assert!(
+        z_rules.iter().any(|r| r == "no-api-to-db")
+            && z_rules.iter().any(|r| r == "must-auth-before-db"),
+        "direct scoped search must not be masked by legacy violation: {z_rules:?}"
+    );
+
+    // 3. Closed scope mode on `forbidden` / `always_before`: path `cross_api -> relay -> cross_db`
+    // goes through out-of-scope `src/mid/outside.rs`, so `intersecting` catches it while `closed` excludes it.
+    let cross_inter = run_cg(&[
+        "audit",
+        "--repo",
+        dir_str,
+        "--path",
+        "src/api/cross_slice.rs",
+        "--path",
+        "src/db/cross_slice.rs",
+        "--scope-mode",
+        "intersecting",
+        "--json",
+    ]);
+    assert!(cross_inter.status.success());
+    let ci: Value = serde_json::from_slice(&cross_inter.stdout).expect("cross inter json");
+    let ci_rules = violation_rule_ids(&ci);
+    assert!(
+        ci_rules.iter().any(|r| r == "no-api-to-db")
+            && ci_rules.iter().any(|r| r == "must-auth-before-db"),
+        "intersecting audit must detect cross-boundary forbidden/always_before: {ci_rules:?}"
+    );
+
+    let cross_closed = run_cg(&[
+        "audit",
+        "--repo",
+        dir_str,
+        "--path",
+        "src/api/cross_slice.rs",
+        "--path",
+        "src/db/cross_slice.rs",
+        "--scope-mode",
+        "closed",
+        "--json",
+    ]);
+    assert!(cross_closed.status.success());
+    let cc: Value = serde_json::from_slice(&cross_closed.stdout).expect("cross closed json");
+    let cc_rules = violation_rule_ids(&cc);
+    assert!(
+        !cc_rules.iter().any(|r| r == "no-api-to-db")
+            && !cc_rules.iter().any(|r| r == "must-auth-before-db"),
+        "closed audit must exclude path traversing out-of-scope src/mid/outside.rs: {cc_rules:?}"
+    );
+}

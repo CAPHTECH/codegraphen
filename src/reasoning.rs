@@ -1033,11 +1033,12 @@ pub fn audit_repository_scoped(
         space_id,
         &obstructions,
     )?);
-    let invariant_violations = hg_advanced::evaluate_repo_invariants(
+    let invariant_violations = hg_advanced::evaluate_repo_invariants_with_scope_mode(
         db,
         space_id,
         invariants,
         Some(&filtered.in_scope_cell_ids),
+        scope_mode,
     )?;
     let spec_targets: Vec<String> = prod_callables.iter().take(20).cloned().collect();
     let spec_correspondences = hg_advanced::compute_spec_correspondences(db, &spec_targets)?;

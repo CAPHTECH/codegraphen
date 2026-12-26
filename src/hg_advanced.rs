@@ -635,6 +635,7 @@ pub fn compute_behavioral_equiv_class(
 
 pub use crate::hg_cut_invariants::{
     compute_cut, compute_cut_with_options, compute_spec_correspondences, evaluate_repo_invariants,
+    evaluate_repo_invariants_with_scope_mode,
 };
 pub use crate::hg_diff_git::resolve_git_diff_symbols;
 pub use crate::hg_diff_impact::{compute_diff_impact, compute_diff_impact_full};
