@@ -21,8 +21,8 @@ use std::path::Path;
 
 /// Read-only query handle using indexed SQLite tables without eager full-graph loading.
 pub struct CodeGraphQuery {
-    db: CodeGraphDb,
-    space_id: Id,
+    pub(crate) db: CodeGraphDb,
+    pub(crate) space_id: Id,
 }
 
 impl CodeGraphQuery {

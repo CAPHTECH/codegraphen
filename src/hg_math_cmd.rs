@@ -13,10 +13,11 @@
 //! - Evidence ingestion & Bayesian summary (`evidence`)
 
 use crate::error::{CodeGraphenError, Result};
+pub use crate::hg_math_evidence::{run_evidence, run_evidence_mut};
 use crate::hg_math_extract::{build_dbsp_report, extract_call_edges, CallExtractSpec};
 use crate::model::{
-    AuditMathSummary, EvidenceRecord, EvidenceSummaryReport, MdlOverviewReport, ScenarioReport,
-    TopologyDriftSummary, TopologyReport, WhyChain,
+    AuditMathSummary, MdlOverviewReport, ScenarioReport, TopologyDriftSummary, TopologyReport,
+    WhyChain,
 };
 use crate::storage::CodeGraphDb;
 use higher_graphen_core::Id;
@@ -45,11 +46,9 @@ use higher_graphen_structure::topology::{
     analyze_dowker_complex, persistence_distance, summarize_filtration, DowkerInput,
     FiltrationStage, PersistenceDistanceRequest,
 };
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Computes Local PPR scores anchored at `seed_ids` (incoming callers), scaled to `u64`
 /// micro-units (`1_000_000 = 1.0`) for injection into `BudgetedProjectionInput::custom_scores`.
@@ -339,15 +338,25 @@ fn build_crate_hodge(
 ) -> Result<(f64, f64, Vec<String>, usize, usize, usize)> {
     let edges = db.load_typed_edges_by_types(&["depends_on"])?;
     let mut crate_edges = Vec::new();
-    let mut vertices = BTreeSet::new();
     for (from, to, _, _) in edges {
         if from.starts_with("crate:") && to.starts_with("crate:") && from != to {
-            vertices.insert(from.clone());
-            vertices.insert(to.clone());
             crate_edges.push((from, to));
         }
     }
     let _ = space_id;
+    build_crate_hodge_from_edges(&crate_edges)
+}
+
+fn build_crate_hodge_from_edges(
+    crate_edges: &[(String, String)],
+) -> Result<(f64, f64, Vec<String>, usize, usize, usize)> {
+    let mut vertices = BTreeSet::new();
+    for (from, to) in crate_edges {
+        if from != to {
+            vertices.insert(from.clone());
+            vertices.insert(to.clone());
+        }
+    }
     if crate_edges.is_empty() {
         return Ok((1.0, 0.0, Vec::new(), vertices.len(), 0, 0));
     }
@@ -431,18 +440,32 @@ fn build_crate_hodge(
 }
 
 fn build_crate_sheaf(db: &CodeGraphDb, space_id: &Id) -> Result<(usize, Vec<String>)> {
-    let edges = db.load_typed_edges_by_types(&["depends_on"])?;
+    let crate_edges: Vec<(String, String)> = db
+        .load_typed_edges_by_types(&["depends_on"])?
+        .into_iter()
+        .filter(|(from, to, _, _)| {
+            from.starts_with("crate:") && to.starts_with("crate:") && from != to
+        })
+        .map(|(from, to, _, _)| (from, to))
+        .collect();
+    build_crate_sheaf_from_edges(space_id, &crate_edges)
+}
+
+fn build_crate_sheaf_from_edges(
+    space_id: &Id,
+    crate_edges: &[(String, String)],
+) -> Result<(usize, Vec<String>)> {
     let mut vdims = BTreeMap::new();
     let mut edims = BTreeMap::new();
     let mut restrictions = Vec::new();
-    for (idx, (from, to, _, _)) in edges.into_iter().enumerate() {
-        if !(from.starts_with("crate:") && to.starts_with("crate:") && from != to) {
+    for (idx, (from, to)) in crate_edges.iter().enumerate() {
+        if from == to {
             continue;
         }
         if restrictions.len() >= 64 {
             break;
         }
-        let (Ok(fv), Ok(tv)) = (Id::new(from), Id::new(to)) else {
+        let (Ok(fv), Ok(tv)) = (Id::new(from.clone()), Id::new(to.clone())) else {
             continue;
         };
         let eid = Id::new(format!("sheaf:e:{idx}"))?;
@@ -564,6 +587,126 @@ pub fn compute_audit_math_summary(db: &CodeGraphDb, space_id: &Id) -> Result<Aud
         sheaf_h1_dimension: sheaf_h1,
         spec_pullback_matched,
         layer_order_violations,
+        evidence_count,
+    })
+}
+
+fn build_fca_clusters_scoped(
+    db: &CodeGraphDb,
+    limit: usize,
+    in_scope_cells: &BTreeSet<String>,
+) -> Result<Vec<String>> {
+    if in_scope_cells.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut scoped_top: BTreeSet<String> = db
+        .load_top_symbol_metrics(256)?
+        .into_iter()
+        .map(|r| r.0)
+        .filter(|cid| in_scope_cells.contains(cid))
+        .take(24)
+        .collect();
+    if scoped_top.is_empty() {
+        scoped_top = in_scope_cells.iter().take(24).cloned().collect();
+    }
+    let mut map: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
+    for (from, to, _, _) in db.load_typed_edges_by_types(&["calls"])? {
+        if scoped_top.contains(&from) && !to.starts_with("unresolved:") && from != to {
+            if let (Ok(f), Ok(t)) = (Id::new(from), Id::new(to)) {
+                map.entry(f).or_default().insert(t);
+            }
+        }
+    }
+    if map.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ctx = FormalContext::new(map);
+    let rep = compute_concept_lattice(&ctx, 64)?;
+    let mut out = Vec::new();
+    for grp in rep.object_equivalence_groups.into_iter().take(limit) {
+        let names: Vec<String> = grp
+            .members
+            .iter()
+            .map(|id| {
+                db.load_hop_node_meta(id.as_str(), 0, "fca".into())
+                    .map(|n| n.label)
+                    .unwrap_or_else(|_| id.as_str().to_owned())
+            })
+            .collect();
+        out.push(format!(
+            "equiv[{}] ({} shared callees)",
+            names.join(", "),
+            grp.shared_signature.len()
+        ));
+    }
+    Ok(out)
+}
+
+/// Computes compact mathematical health metrics scoped to `in_scope_files` / `in_scope_cells`
+/// using [`crate::scope_impl::DefaultScopedLayerOrderEngine`] (`[Q4]` Option A1).
+pub fn compute_audit_math_summary_scoped(
+    db: &CodeGraphDb,
+    space_id: &Id,
+    in_scope_files: &BTreeSet<String>,
+    in_scope_cells: &BTreeSet<String>,
+    mode: crate::scope_spec::CycleScopeMode,
+) -> Result<AuditMathSummary> {
+    use crate::scope_impl::DefaultScopedLayerOrderEngine;
+    use crate::scope_spec::{CrateDepEvidence, ScopedLayerOrderEngine, ScopedLayerOrderInput};
+
+    let mut file_to_crate: BTreeMap<String, String> = BTreeMap::new();
+    for (crate_id, rel_path) in db.load_crate_file_memberships()? {
+        file_to_crate.insert(rel_path, crate_id);
+    }
+
+    let mut evidences = Vec::new();
+    for (from, to, _, _) in db.load_typed_edges_by_types(&["depends_on"])? {
+        let (Some(from_file), Some(to_file)) =
+            (from.strip_prefix("file:"), to.strip_prefix("file:"))
+        else {
+            continue;
+        };
+        if let (Some(from_crate), Some(to_crate)) =
+            (file_to_crate.get(from_file), file_to_crate.get(to_file))
+        {
+            if from_crate != to_crate {
+                evidences.push(CrateDepEvidence {
+                    from_file: from_file.to_owned(),
+                    to_file: to_file.to_owned(),
+                    from_crate: from_crate.clone(),
+                    to_crate: to_crate.clone(),
+                });
+            }
+        }
+    }
+
+    let layer_res =
+        DefaultScopedLayerOrderEngine.compute_scoped_layer_violations(&ScopedLayerOrderInput {
+            evidences,
+            in_scope_files: in_scope_files.clone(),
+            mode,
+        });
+    let (grad_r, curl_r, top_curl, _, _, _) =
+        build_crate_hodge_from_edges(&layer_res.scoped_crate_edges)?;
+    let (sheaf_h1, _) = build_crate_sheaf_from_edges(space_id, &layer_res.scoped_crate_edges)?;
+    let fca_clusters = build_fca_clusters_scoped(db, 5, in_scope_cells)?;
+    let spec_cells = db.load_spec_cell_ids()?;
+    let spec_pullback_matched = db
+        .load_typed_edges_by_types(&["corresponds_to", "references"])?
+        .into_iter()
+        .filter(|(f, t, _, _)| {
+            spec_cells.contains(f) && (in_scope_cells.contains(f) || in_scope_cells.contains(t))
+        })
+        .count();
+    let evidence_count = db.count_evidence_records_for_cells(in_scope_cells)?;
+    Ok(AuditMathSummary {
+        hodge_gradient_ratio: grad_r,
+        hodge_curl_ratio: curl_r,
+        top_curl_edges: top_curl,
+        fca_clusters,
+        sheaf_h1_dimension: sheaf_h1,
+        spec_pullback_matched,
+        layer_order_violations: layer_res.violation_count,
         evidence_count,
     })
 }
@@ -1537,150 +1680,3 @@ fn build_cochange_report(db: &CodeGraphDb, max_pairs: usize) -> Result<CochangeS
         rep.truncated,
     ))
 }
-
-/// Ingests LCOV, SCIP/LSP JSON, binary SCIP (`index.scip`), or generic witness JSON into
-/// `evidence_records`, promoting high-confidence SCIP edges into primary `hg_incidences`.
-pub fn run_evidence(
-    db: &CodeGraphDb,
-    action: &str,
-    format: Option<&str>,
-    file_path: Option<&Path>,
-    limit: usize,
-) -> Result<EvidenceSummaryReport> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    if action == "ingest" {
-        let records = load_and_store_evidence(db, format, file_path, now)?;
-        return build_evidence_summary(db, "ingest", records.len(), limit, 0, 0);
-    }
-    if action == "summary" {
-        let count = db.count_evidence_records()?;
-        return build_evidence_summary(db, "summary", count, limit, 0, 0);
-    }
-    Err(CodeGraphenError::InvalidInput(format!(
-        "unknown evidence action {action:?}: expected ingest|summary"
-    )))
-}
-
-/// Mutable variant of [`run_evidence`] that also promotes high-confidence SCIP edges into
-/// primary `hg_incidences` (clearing redundant `possible_calls` while keeping `Unreviewed`).
-pub fn run_evidence_mut(
-    db: &mut CodeGraphDb,
-    space_id: &Id,
-    action: &str,
-    format: Option<&str>,
-    file_path: Option<&Path>,
-    limit: usize,
-) -> Result<EvidenceSummaryReport> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    if action == "ingest" {
-        let records = load_and_store_evidence(db, format, file_path, now)?;
-        let (promoted, cleared) = if format == Some("scip") {
-            db.promote_scip_edges(space_id, &records)?
-        } else {
-            (0, 0)
-        };
-        return build_evidence_summary(db, "ingest", records.len(), limit, promoted, cleared);
-    }
-    run_evidence(db, action, format, file_path, limit)
-}
-
-fn load_and_store_evidence(
-    db: &CodeGraphDb,
-    format: Option<&str>,
-    file_path: Option<&Path>,
-    now: i64,
-) -> Result<Vec<EvidenceRecord>> {
-    let path = file_path.ok_or_else(|| {
-        CodeGraphenError::InvalidInput("`path` is required for evidence ingest".to_owned())
-    })?;
-    let fmt = format.unwrap_or("witness");
-    let uri = path.to_string_lossy().to_string();
-    let records = if fmt == "scip" {
-        let bytes = std::fs::read(path)?;
-        let index = crate::scip::decode_scip_index(&bytes)?;
-        crate::scip::scip_index_to_evidence(db, &index, &uri, now)?
-    } else {
-        let raw = std::fs::read_to_string(path)?;
-        match fmt {
-            "lcov" => crate::dynamic_evidence::parse_lcov_evidence(db, &raw, &uri, now)?,
-            "trace" => crate::dynamic_evidence::parse_trace_evidence(db, &raw, &uri, now)?,
-            "scip-json" | "lsp-calls" | "witness" => parse_json_evidence(db, &raw, fmt, &uri, now)?,
-            "xiryu" => crate::xiryu::parse_xiryu_evidence(db, &raw, &uri, now)?,
-            other => {
-                return Err(CodeGraphenError::InvalidInput(format!(
-                    "unsupported evidence format {other:?}: expected lcov|trace|scip|scip-json|lsp-calls|witness|xiryu"
-                )));
-            }
-        }
-    };
-    for rec in &records {
-        db.upsert_evidence_record(rec)?;
-    }
-    Ok(records)
-}
-
-fn parse_json_evidence(
-    db: &CodeGraphDb,
-    raw: &str,
-    fmt: &str,
-    uri: &str,
-    now: i64,
-) -> Result<Vec<EvidenceRecord>> {
-    let val: Value = serde_json::from_str(raw)
-        .map_err(|e| CodeGraphenError::InvalidInput(format!("invalid evidence JSON: {e}")))?;
-    let items = val
-        .as_array()
-        .cloned()
-        .or_else(|| val.get("records").and_then(Value::as_array).cloned())
-        .unwrap_or_default();
-    let mut out = Vec::new();
-    let uri_hash = {
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(uri.as_bytes());
-        format!(
-            "{:02x}{:02x}{:02x}{:02x}",
-            digest[0], digest[1], digest[2], digest[3]
-        )
-    };
-    for (idx, item) in items.iter().enumerate() {
-        let Some(subj_raw) = item
-            .get("subject")
-            .or_else(|| item.get("from"))
-            .and_then(Value::as_str)
-        else {
-            continue;
-        };
-        let subject_cell_id = db
-            .resolve_target_cell(subj_raw)
-            .unwrap_or_else(|_| subj_raw.to_owned());
-        let target_cell_id = item
-            .get("target")
-            .or_else(|| item.get("to"))
-            .and_then(Value::as_str)
-            .map(|t| db.resolve_target_cell(t).unwrap_or_else(|_| t.to_owned()));
-        let confidence = item
-            .get("confidence")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.85)
-            .clamp(0.0, 1.0);
-        out.push(EvidenceRecord {
-            evidence_id: format!("ev:{fmt}:{uri_hash}:{idx}:{subject_cell_id}"),
-            kind: fmt.to_owned(),
-            subject_cell_id,
-            target_cell_id,
-            confidence,
-            source_uri: uri.to_owned(),
-            witness_json: serde_json::to_string(item).unwrap_or_else(|_| "{}".to_owned()),
-            recorded_at: now,
-        });
-    }
-    Ok(out)
-}
-
-use crate::assurance::build_evidence_summary;

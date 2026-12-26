@@ -2,9 +2,11 @@
 
 use crate::config::InvariantRuleConfig;
 use crate::error::Result;
-use crate::hg_advanced::load_call_site_line;
-use crate::hg_min_tests::build_soundness_certificate;
-use crate::model::{CandidateCaller, CorrespondenceFinding, CutReport, InvariantViolation};
+pub use crate::hg_cut::{compute_cut, compute_cut_with_options};
+use crate::hg_dual_cycles::find_dual_scoped_cycle;
+use crate::model::{CorrespondenceFinding, InvariantViolation};
+use crate::scope_impl::DefaultScopedCycleEngine;
+use crate::scope_spec::{CycleScopeMode, GraphEdge, ScopedCycleEngine, ScopedCycleInput};
 use crate::storage::CodeGraphDb;
 use higher_graphen_core::{Id, ParticipantRef};
 use higher_graphen_reasoning::correspondence::{
@@ -15,27 +17,50 @@ use higher_graphen_reasoning::model_checking::{
     AlwaysBeforeQuery, ModelChecker, ModelCheckingOptions, ModelCheckingQuery, SafetyStatus,
     TemporalCheckStatus,
 };
-use higher_graphen_structure::space::{
-    analyze_subgraph_in, find_simple_cycles_in, reachable_in, CycleSearchOptions, GraphPath,
-    ReachabilityQuery, SubgraphAnalyticsInput, TraversalDirection, TraversalOptions,
-};
+use higher_graphen_structure::space::{find_simple_cycles_in, CycleSearchOptions, GraphPath};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-const CUT_MAX_CELLS: usize = 64;
-const CUT_MAX_DEPTH: usize = 8;
-
 /// Evaluates `.codegraphen.toml` `[[invariants]]` rules using HigherGraphen's
-/// `ModelChecker` and `find_simple_cycles_in`.
+/// `ModelChecker` and scoped graph/cycle search (defaulting to
+/// [`CycleScopeMode::Intersecting`] when `focus_ids` is supplied).
 pub fn evaluate_repo_invariants(
     db: &CodeGraphDb,
     space_id: &Id,
     rules: &[InvariantRuleConfig],
     focus_ids: Option<&BTreeSet<String>>,
 ) -> Result<Vec<InvariantViolation>> {
+    evaluate_repo_invariants_with_scope_mode(
+        db,
+        space_id,
+        rules,
+        focus_ids,
+        CycleScopeMode::Intersecting,
+    )
+}
+
+/// Evaluates `.codegraphen.toml` `[[invariants]]` rules while honoring both
+/// optional path/change focus (`focus_ids`) and [`CycleScopeMode`].
+///
+/// When `focus_ids` is `Some`:
+/// - `forbidden` and `always_before` search directly for a qualifying witness
+///   instead of filtering a single repo-wide counterexample, and restrict
+///   traversal strictly to the induced subgraph in [`CycleScopeMode::ClosedSubgraph`].
+/// - `acyclic` applies both rule `scope` and `focus_ids` predicates during
+///   enumeration without fixed-budget truncation from unrelated cycles, and
+///   restricts cycle traversal to `focus_ids` in [`CycleScopeMode::ClosedSubgraph`].
+pub fn evaluate_repo_invariants_with_scope_mode(
+    db: &CodeGraphDb,
+    space_id: &Id,
+    rules: &[InvariantRuleConfig],
+    focus_ids: Option<&BTreeSet<String>>,
+    scope_mode: CycleScopeMode,
+) -> Result<Vec<InvariantViolation>> {
     if rules.is_empty() {
         return Ok(Vec::new());
     }
     let checker = ModelChecker::new(db.space_store());
+    let mut cached_call_edges: Option<Vec<GraphEdge>> = None;
+    let mut cached_call_adj: Option<BTreeMap<String, Vec<String>>> = None;
     let mut violations = Vec::new();
     for rule in rules {
         match rule.kind.as_str() {
@@ -43,36 +68,59 @@ pub fn evaluate_repo_invariants(
                 let (Some(from_sel), Some(to_sel)) = (&rule.from, &rule.to) else {
                     continue;
                 };
-                let from_ids: Vec<Id> = db
-                    .resolve_selector_cells(from_sel)?
-                    .into_iter()
-                    .filter_map(|s| Id::new(s).ok())
-                    .collect();
-                let to_ids: Vec<Id> = db
-                    .resolve_selector_cells(to_sel)?
-                    .into_iter()
-                    .filter_map(|s| Id::new(s).ok())
-                    .collect();
-                if from_ids.is_empty() || to_ids.is_empty() {
+                let from_raw = db.resolve_selector_cells(from_sel)?;
+                let to_raw = db.resolve_selector_cells(to_sel)?;
+                if from_raw.is_empty() || to_raw.is_empty() {
                     continue;
                 }
-                let opts = ModelCheckingOptions::default()
-                    .with_max_depth(rule.max_depth)
-                    .with_relation_type("calls");
-                let query =
-                    ModelCheckingQuery::new(space_id.clone(), from_ids, to_ids).with_options(opts);
-                let report = checker.check(&query)?;
-                if report.status == SafetyStatus::Unsafe {
-                    let witness_ids: Vec<String> = report
-                        .witness
-                        .as_ref()
-                        .map(|w| graph_path_ids(&w.path))
-                        .unwrap_or_default();
-                    if let Some(focus) = focus_ids {
-                        if !witness_ids.iter().any(|id| focus.contains(id)) {
-                            continue;
-                        }
+                let witness_ids: Option<Vec<String>> = if let Some(focus) = focus_ids {
+                    if cached_call_edges.is_none() {
+                        cached_call_edges = Some(db.load_edges_with_ids_by_type("calls")?);
                     }
+                    let adj = cached_call_adj.get_or_insert_with(|| {
+                        build_call_adjacency(cached_call_edges.as_deref().unwrap_or(&[]))
+                    });
+                    let to_set: BTreeSet<String> = to_raw.into_iter().collect();
+                    let empty_guards = BTreeSet::new();
+                    find_scoped_path_witness(
+                        adj,
+                        &from_raw,
+                        &to_set,
+                        &empty_guards,
+                        rule.max_depth,
+                        focus,
+                        scope_mode,
+                    )
+                } else {
+                    let from_ids: Vec<Id> = from_raw
+                        .into_iter()
+                        .filter_map(|s| Id::new(s).ok())
+                        .collect();
+                    let to_ids: Vec<Id> =
+                        to_raw.into_iter().filter_map(|s| Id::new(s).ok()).collect();
+                    if from_ids.is_empty() || to_ids.is_empty() {
+                        continue;
+                    }
+                    let opts = ModelCheckingOptions::default()
+                        .with_max_depth(rule.max_depth)
+                        .with_relation_type("calls");
+                    let query = ModelCheckingQuery::new(space_id.clone(), from_ids, to_ids)
+                        .with_options(opts);
+                    let report = checker.check(&query)?;
+                    if report.status == SafetyStatus::Unsafe {
+                        Some(
+                            report
+                                .witness
+                                .as_ref()
+                                .map(|w| graph_path_ids(&w.path))
+                                .unwrap_or_default(),
+                        )
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some(witness_ids) = witness_ids {
                     let witness_nodes = if witness_ids.is_empty() {
                         Vec::new()
                     } else {
@@ -95,41 +143,65 @@ pub fn evaluate_repo_invariants(
                 else {
                     continue;
                 };
-                let from_ids: Vec<Id> = db
-                    .resolve_selector_cells(from_sel)?
-                    .into_iter()
-                    .filter_map(|s| Id::new(s).ok())
-                    .collect();
-                let guard_ids: Vec<Id> = db
-                    .resolve_selector_cells(guard_sel)?
-                    .into_iter()
-                    .filter_map(|s| Id::new(s).ok())
-                    .collect();
-                let to_ids: Vec<Id> = db
-                    .resolve_selector_cells(to_sel)?
-                    .into_iter()
-                    .filter_map(|s| Id::new(s).ok())
-                    .collect();
-                if from_ids.is_empty() || guard_ids.is_empty() || to_ids.is_empty() {
+                let from_raw = db.resolve_selector_cells(from_sel)?;
+                let guard_raw = db.resolve_selector_cells(guard_sel)?;
+                let to_raw = db.resolve_selector_cells(to_sel)?;
+                if from_raw.is_empty() || guard_raw.is_empty() || to_raw.is_empty() {
                     continue;
                 }
-                let opts = ModelCheckingOptions::default()
-                    .with_max_depth(rule.max_depth)
-                    .with_relation_type("calls");
-                let query = AlwaysBeforeQuery::new(space_id.clone(), from_ids, guard_ids, to_ids)
-                    .with_options(opts);
-                let report = checker.check_always_before(&query)?;
-                if report.status == TemporalCheckStatus::Violated {
-                    let witness_ids: Vec<String> = report
-                        .witness
-                        .as_ref()
-                        .map(graph_path_ids)
-                        .unwrap_or_default();
-                    if let Some(focus) = focus_ids {
-                        if !witness_ids.iter().any(|id| focus.contains(id)) {
-                            continue;
-                        }
+                let witness_ids: Option<Vec<String>> = if let Some(focus) = focus_ids {
+                    if cached_call_edges.is_none() {
+                        cached_call_edges = Some(db.load_edges_with_ids_by_type("calls")?);
                     }
+                    let adj = cached_call_adj.get_or_insert_with(|| {
+                        build_call_adjacency(cached_call_edges.as_deref().unwrap_or(&[]))
+                    });
+                    let guard_set: BTreeSet<String> = guard_raw.into_iter().collect();
+                    let to_set: BTreeSet<String> = to_raw.into_iter().collect();
+                    find_scoped_path_witness(
+                        adj,
+                        &from_raw,
+                        &to_set,
+                        &guard_set,
+                        rule.max_depth,
+                        focus,
+                        scope_mode,
+                    )
+                } else {
+                    let from_ids: Vec<Id> = from_raw
+                        .into_iter()
+                        .filter_map(|s| Id::new(s).ok())
+                        .collect();
+                    let guard_ids: Vec<Id> = guard_raw
+                        .into_iter()
+                        .filter_map(|s| Id::new(s).ok())
+                        .collect();
+                    let to_ids: Vec<Id> =
+                        to_raw.into_iter().filter_map(|s| Id::new(s).ok()).collect();
+                    if from_ids.is_empty() || guard_ids.is_empty() || to_ids.is_empty() {
+                        continue;
+                    }
+                    let opts = ModelCheckingOptions::default()
+                        .with_max_depth(rule.max_depth)
+                        .with_relation_type("calls");
+                    let query =
+                        AlwaysBeforeQuery::new(space_id.clone(), from_ids, guard_ids, to_ids)
+                            .with_options(opts);
+                    let report = checker.check_always_before(&query)?;
+                    if report.status == TemporalCheckStatus::Violated {
+                        Some(
+                            report
+                                .witness
+                                .as_ref()
+                                .map(graph_path_ids)
+                                .unwrap_or_default(),
+                        )
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some(witness_ids) = witness_ids {
                     let witness_nodes = if witness_ids.is_empty() {
                         Vec::new()
                     } else {
@@ -148,33 +220,106 @@ pub fn evaluate_repo_invariants(
             }
             "acyclic" => {
                 let scope_filter = rule.scope.as_deref();
-                let mut opts = CycleSearchOptions::new()
-                    .with_relation_type("calls")
-                    .with_max_cycles(20);
-                if scope_filter.is_some() {
-                    opts = opts.with_max_cycles(50);
-                }
-                let cycles = find_simple_cycles_in(db.space_store(), space_id, &opts)?;
                 let allowed_scope: Option<BTreeSet<String>> = match scope_filter {
                     Some(sel) => Some(db.resolve_selector_cells(sel)?.into_iter().collect()),
                     None => None,
                 };
-                for cycle in cycles {
-                    let ids: Vec<String> = cycle
-                        .vertex_cell_ids
-                        .iter()
-                        .map(|id| id.as_str().to_owned())
-                        .collect();
-                    if let Some(ref scope) = allowed_scope {
-                        if !ids.iter().any(|id| scope.contains(id)) {
-                            continue;
+                let witness_cycle: Option<Vec<String>> = match (allowed_scope.as_ref(), focus_ids) {
+                    (None, None) => {
+                        let opts = CycleSearchOptions::new()
+                            .with_relation_type("calls")
+                            .with_max_cycles(20);
+                        find_simple_cycles_in(db.space_store(), space_id, &opts)?
+                            .into_iter()
+                            .next()
+                            .map(|c| {
+                                c.vertex_cell_ids
+                                    .iter()
+                                    .map(|id| id.as_str().to_owned())
+                                    .collect()
+                            })
+                    }
+                    (Some(scope_set), None) => {
+                        if cached_call_edges.is_none() {
+                            cached_call_edges = Some(db.load_edges_with_ids_by_type("calls")?);
+                        }
+                        let edges = cached_call_edges.as_deref().unwrap_or(&[]);
+                        DefaultScopedCycleEngine
+                            .find_scoped_cycles(&ScopedCycleInput {
+                                edges: edges.to_vec(),
+                                in_scope_vertices: scope_set.clone(),
+                                mode: CycleScopeMode::Intersecting,
+                                max_cycles: 1,
+                            })
+                            .into_iter()
+                            .next()
+                            .map(|c| c.vertex_cell_ids)
+                    }
+                    (None, Some(focus)) => {
+                        if cached_call_edges.is_none() {
+                            cached_call_edges = Some(db.load_edges_with_ids_by_type("calls")?);
+                        }
+                        let edges = cached_call_edges.as_deref().unwrap_or(&[]);
+                        DefaultScopedCycleEngine
+                            .find_scoped_cycles(&ScopedCycleInput {
+                                edges: edges.to_vec(),
+                                in_scope_vertices: focus.clone(),
+                                mode: scope_mode,
+                                max_cycles: 1,
+                            })
+                            .into_iter()
+                            .next()
+                            .map(|c| c.vertex_cell_ids)
+                    }
+                    (Some(scope_set), Some(focus)) => {
+                        if cached_call_edges.is_none() {
+                            cached_call_edges = Some(db.load_edges_with_ids_by_type("calls")?);
+                        }
+                        let edges = cached_call_edges.as_deref().unwrap_or(&[]);
+                        match scope_mode {
+                            CycleScopeMode::ClosedSubgraph => {
+                                let closed_edges: Vec<GraphEdge> = edges
+                                    .iter()
+                                    .filter(|e| focus.contains(&e.from) && focus.contains(&e.to))
+                                    .cloned()
+                                    .collect();
+                                let overlap: BTreeSet<String> =
+                                    scope_set.intersection(focus).cloned().collect();
+                                DefaultScopedCycleEngine
+                                    .find_scoped_cycles(&ScopedCycleInput {
+                                        edges: closed_edges,
+                                        in_scope_vertices: overlap,
+                                        mode: CycleScopeMode::Intersecting,
+                                        max_cycles: 1,
+                                    })
+                                    .into_iter()
+                                    .next()
+                                    .map(|c| c.vertex_cell_ids)
+                            }
+                            CycleScopeMode::Intersecting => {
+                                let overlap: BTreeSet<String> =
+                                    scope_set.intersection(focus).cloned().collect();
+                                let direct = if overlap.is_empty() {
+                                    None
+                                } else {
+                                    DefaultScopedCycleEngine
+                                        .find_scoped_cycles(&ScopedCycleInput {
+                                            edges: edges.to_vec(),
+                                            in_scope_vertices: overlap,
+                                            mode: CycleScopeMode::Intersecting,
+                                            max_cycles: 1,
+                                        })
+                                        .into_iter()
+                                        .next()
+                                        .map(|c| c.vertex_cell_ids)
+                                };
+                                direct.or_else(|| find_dual_scoped_cycle(edges, scope_set, focus))
+                            }
                         }
                     }
-                    if let Some(focus) = focus_ids {
-                        if !ids.iter().any(|id| focus.contains(id)) {
-                            continue;
-                        }
-                    }
+                };
+
+                if let Some(ids) = witness_cycle {
                     let witness_nodes = db.load_path_nodes(&ids)?;
                     violations.push(InvariantViolation {
                         rule_id: rule.id.clone(),
@@ -183,13 +328,106 @@ pub fn evaluate_repo_invariants(
                         message: "Detected disallowed call cycle".to_owned(),
                         witness_nodes,
                     });
-                    break;
                 }
             }
             _ => {}
         }
     }
     Ok(violations)
+}
+
+/// Builds a deterministic directed adjacency list from `GraphEdge` records.
+fn build_call_adjacency(edges: &[GraphEdge]) -> BTreeMap<String, Vec<String>> {
+    let mut sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for e in edges {
+        sets.entry(e.from.clone()).or_default().insert(e.to.clone());
+    }
+    sets.into_iter()
+        .map(|(k, vs)| (k, vs.into_iter().collect()))
+        .collect()
+}
+
+/// Searches directly for a `from -> to` witness path (avoiding `guard_ids` and
+/// bounded by `max_depth` edges) that qualifies under `(focus, scope_mode)`.
+///
+/// - In [`CycleScopeMode::ClosedSubgraph`], only vertices inside `focus` are traversed.
+/// - In [`CycleScopeMode::Intersecting`], a 2-state BFS over `(vertex, touched_focus)`
+///   locates a qualifying path touching `focus` directly, even if unrelated
+///   out-of-scope violations exist.
+fn find_scoped_path_witness(
+    adj: &BTreeMap<String, Vec<String>>,
+    from_ids: &[String],
+    to_ids: &BTreeSet<String>,
+    guard_ids: &BTreeSet<String>,
+    max_depth: usize,
+    focus: &BTreeSet<String>,
+    scope_mode: CycleScopeMode,
+) -> Option<Vec<String>> {
+    if focus.is_empty() || from_ids.is_empty() || to_ids.is_empty() {
+        return None;
+    }
+
+    let mut starts: Vec<&str> = from_ids.iter().map(String::as_str).collect();
+    starts.sort_unstable();
+    starts.dedup();
+
+    let mut visited: BTreeSet<(String, bool)> = BTreeSet::new();
+    let mut parent: BTreeMap<(String, bool), Option<(String, bool)>> = BTreeMap::new();
+    let mut queue: VecDeque<(String, bool, usize)> = VecDeque::new();
+
+    for start in starts {
+        if guard_ids.contains(start) {
+            continue;
+        }
+        let in_focus = focus.contains(start);
+        if scope_mode == CycleScopeMode::ClosedSubgraph && !in_focus {
+            continue;
+        }
+        if in_focus && to_ids.contains(start) {
+            return Some(vec![start.to_owned()]);
+        }
+        let state = (start.to_owned(), in_focus);
+        if visited.insert(state.clone()) {
+            parent.insert(state.clone(), None);
+            queue.push_back((state.0, state.1, 0));
+        }
+    }
+
+    while let Some((cur, seen_focus, depth)) = queue.pop_front() {
+        if depth >= max_depth {
+            continue;
+        }
+        let Some(nexts) = adj.get(&cur) else {
+            continue;
+        };
+        for nxt in nexts {
+            if guard_ids.contains(nxt) {
+                continue;
+            }
+            let nxt_in_focus = focus.contains(nxt);
+            if scope_mode == CycleScopeMode::ClosedSubgraph && !nxt_in_focus {
+                continue;
+            }
+            let next_seen = seen_focus || nxt_in_focus;
+            if next_seen && to_ids.contains(nxt) {
+                let mut path = vec![nxt.clone()];
+                let mut trace = Some((cur.clone(), seen_focus));
+                while let Some(state) = trace {
+                    path.push(state.0.clone());
+                    trace = parent.get(&state).cloned().flatten();
+                }
+                path.reverse();
+                return Some(path);
+            }
+            let next_state = (nxt.clone(), next_seen);
+            if visited.insert(next_state.clone()) {
+                parent.insert(next_state.clone(), Some((cur.clone(), seen_focus)));
+                queue.push_back((next_state.0, next_state.1, depth + 1));
+            }
+        }
+    }
+
+    None
 }
 
 /// Computes structural code ↔ spec ↔ test correspondence findings using HigherGraphen's
@@ -349,283 +587,6 @@ pub fn compute_spec_correspondences(
         }
     }
     Ok(findings)
-}
-
-/// Computes bounded minimum vertex-cut sets and articulation points separating `from` and `to`.
-pub fn compute_cut(
-    db: &CodeGraphDb,
-    space_id: &Id,
-    from: &str,
-    to: &str,
-    max_depth: usize,
-) -> Result<CutReport> {
-    compute_cut_with_options(db, space_id, from, to, max_depth, false)
-}
-
-/// Computes bounded minimum vertex-cut sets with optional indirect dispatch edges
-/// (`possible_calls`, `implements_method`) and a closure/soundness certificate.
-pub fn compute_cut_with_options(
-    db: &CodeGraphDb,
-    space_id: &Id,
-    from: &str,
-    to: &str,
-    max_depth: usize,
-    include_indirect: bool,
-) -> Result<CutReport> {
-    let from_id_str = db.resolve_target_cell(from)?;
-    let to_id_str = db.resolve_target_cell(to)?;
-    let from_id = Id::new(from_id_str.clone())?;
-    let to_id = Id::new(to_id_str.clone())?;
-
-    let mut reach_opts = TraversalOptions::new()
-        .with_relation_type("calls")
-        .with_max_depth(max_depth.max(CUT_MAX_DEPTH));
-    if include_indirect {
-        reach_opts = reach_opts
-            .with_relation_type("possible_calls")
-            .with_relation_type("implements_method");
-    }
-    let reach_query = ReachabilityQuery::new(space_id.clone(), from_id.clone(), to_id.clone())
-        .with_options(reach_opts);
-    let reachable = reachable_in(db.space_store(), &reach_query)?
-        .shortest_path
-        .is_some();
-
-    let mut subgraph_input = SubgraphAnalyticsInput::new(space_id.clone())
-        .with_seed_cell_ids([from_id, to_id])
-        .with_relation_type("calls")?
-        .in_direction(TraversalDirection::Outgoing)
-        .with_excluded_cell_type("code.unresolved")?
-        .with_max_depth(max_depth.max(CUT_MAX_DEPTH))
-        .with_max_cells(CUT_MAX_CELLS)
-        .with_between_seeds_only(true);
-    if include_indirect {
-        subgraph_input = subgraph_input
-            .with_relation_type("possible_calls")?
-            .with_relation_type("implements_method")?;
-    }
-    let subgraph = analyze_subgraph_in(db.space_store(), &subgraph_input)?;
-
-    let mut min_cut_sets = Vec::new();
-    for cut_set in &subgraph.min_cut_cell_sets {
-        if cut_set.is_empty() {
-            continue;
-        }
-        let mut nodes = Vec::with_capacity(cut_set.len());
-        for cid in cut_set {
-            nodes.push(db.load_hop_node_meta(cid.as_str(), 1, "min_cut".to_owned())?);
-        }
-        min_cut_sets.push(nodes);
-    }
-
-    let mut articulation_points = Vec::new();
-    for aid in &subgraph.articulation_cell_ids {
-        if aid.as_str() != from_id_str && aid.as_str() != to_id_str {
-            articulation_points.push(db.load_hop_node_meta(
-                aid.as_str(),
-                1,
-                "articulation".to_owned(),
-            )?);
-        }
-    }
-
-    let mut indirect_candidates = Vec::new();
-    let mut seen_cand = BTreeSet::new();
-    let mut cone_ids: BTreeSet<String> = subgraph
-        .impact_cone_cell_ids
-        .iter()
-        .map(|id| id.as_str().to_owned())
-        .collect();
-    cone_ids.insert(from_id_str.clone());
-    cone_ids.insert(to_id_str.clone());
-
-    for node_id in &cone_ids {
-        for (cid, _kind, label, rel, rel_path, start_line, conf, is_test, _ctx) in db
-            .load_typed_incoming(
-                node_id,
-                &["possible_calls", "references", "implements_method"],
-            )?
-        {
-            if seen_cand.insert((cid.clone(), rel.clone())) {
-                indirect_candidates.push(CandidateCaller {
-                    id: cid,
-                    label,
-                    rel_path,
-                    start_line,
-                    relation_type: rel,
-                    confidence_pct: (conf.clamp(0.0, 1.0) * 100.0).round() as u8,
-                    is_test,
-                });
-            }
-        }
-    }
-    let indirect_cone_summary = if indirect_candidates.is_empty() {
-        Some("indirect_in_cone: 0".to_owned())
-    } else {
-        let preview: Vec<String> = indirect_candidates
-            .iter()
-            .take(3)
-            .map(|c| match (&c.rel_path, c.start_line) {
-                (Some(p), Some(l)) => {
-                    let b = p.rsplit('/').next().unwrap_or(p);
-                    format!("{b}:{l}")
-                }
-                _ => c.label.clone(),
-            })
-            .collect();
-        Some(format!(
-            "indirect_in_cone: {} ({})",
-            indirect_candidates.len(),
-            preview.join(", ")
-        ))
-    };
-    let soundness_certificate = if indirect_candidates.is_empty() {
-        None
-    } else {
-        Some(build_soundness_certificate(db, &indirect_candidates, false))
-    };
-    let condensed_dag =
-        build_condensed_st_dag(db, &from_id_str, &to_id_str, &cone_ids, include_indirect);
-
-    let mut direct_to_callers_in_cone = Vec::new();
-    let mut seen_to = BTreeSet::new();
-    for (cid, _kind, label, _rel, rel_path, start_line, _conf, _is_test, _ctx) in
-        db.load_typed_incoming(&to_id_str, &["calls"])?
-    {
-        if cid != to_id_str && cone_ids.contains(&cid) && seen_to.insert(cid) {
-            let loc = match (rel_path.as_deref(), start_line) {
-                (Some(p), Some(l)) => {
-                    let b = p.rsplit('/').next().unwrap_or(p);
-                    format!("{b}:{l}")
-                }
-                _ => "unresolved".to_owned(),
-            };
-            direct_to_callers_in_cone.push(format!("{label} ({loc})"));
-        }
-    }
-    direct_to_callers_in_cone.sort();
-    direct_to_callers_in_cone.truncate(8);
-
-    let repo_root = db.load_repo_root().ok().flatten();
-    let mut min_cut_snippets = Vec::new();
-    let mut seen_cut_id = BTreeSet::new();
-    for set in &min_cut_sets {
-        for n in set {
-            if min_cut_snippets.len() >= 4 || !seen_cut_id.insert(n.id.clone()) {
-                continue;
-            }
-            let snip =
-                load_call_site_line(repo_root.as_deref(), n.rel_path.as_deref(), n.start_line)
-                    .or_else(|| db.load_payload(&n.id).ok().flatten().map(|p| p.signature));
-            if let Some(s) = snip {
-                let loc = match (n.rel_path.as_deref(), n.start_line) {
-                    (Some(p), Some(l)) => {
-                        let b = p.rsplit('/').next().unwrap_or(p);
-                        format!("{b}:{l}")
-                    }
-                    _ => "unresolved".to_owned(),
-                };
-                min_cut_snippets.push(format!("{} ({loc}): {s}", n.label));
-            }
-        }
-    }
-
-    Ok(CutReport {
-        from: db.load_hop_node_meta(&from_id_str, 0, "source".to_owned())?,
-        to: db.load_hop_node_meta(&to_id_str, 0, "target".to_owned())?,
-        reachable,
-        min_cut_sets,
-        articulation_points,
-        bridge_count: subgraph.bridge_incidence_ids.len(),
-        subgraph_cells: subgraph.impact_cone_cell_ids.len(),
-        truncated: subgraph.truncated,
-        soundness_certificate,
-        condensed_dag,
-        indirect_cone_summary,
-        min_cut_snippets,
-        direct_to_callers_in_cone,
-    })
-}
-
-fn build_condensed_st_dag(
-    db: &CodeGraphDb,
-    from_id: &str,
-    to_id: &str,
-    cone_ids: &BTreeSet<String>,
-    include_indirect: bool,
-) -> Vec<String> {
-    if cone_ids.len() < 2 {
-        return Vec::new();
-    }
-    let rels: &[&str] = if include_indirect {
-        &["calls", "possible_calls", "implements_method"]
-    } else {
-        &["calls"]
-    };
-    let Ok(all_edges) = db.load_typed_edges_by_types(rels) else {
-        return Vec::new();
-    };
-    let mut adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (u, v, _, _) in all_edges {
-        if u != v && cone_ids.contains(&u) && cone_ids.contains(&v) {
-            adj.entry(u).or_default().push(v);
-        }
-    }
-    for list in adj.values_mut() {
-        list.sort();
-        list.dedup();
-    }
-    let label_of = |id: &str| -> String {
-        if let Ok(m) = db.load_hop_node_meta(id, 0, "dag".to_owned()) {
-            match (m.rel_path.as_deref(), m.start_line) {
-                (Some(p), Some(line)) if m.label.len() <= 3 => {
-                    let base = p.rsplit('/').next().unwrap_or(p);
-                    format!("{} ({base}:{line})", m.label)
-                }
-                _ => m.label,
-            }
-        } else {
-            id.to_owned()
-        }
-    };
-    let mut paths: Vec<Vec<String>> = Vec::new();
-    let mut queue: VecDeque<Vec<String>> = VecDeque::from([vec![from_id.to_owned()]]);
-    let mut seen_states: BTreeSet<String> = BTreeSet::new();
-    while let Some(path) = queue.pop_front() {
-        if paths.len() >= 10 || path.len() > 10 {
-            continue;
-        }
-        let Some(cur) = path.last() else {
-            continue;
-        };
-        if cur == to_id {
-            paths.push(path);
-            continue;
-        }
-        let Some(nexts) = adj.get(cur) else {
-            continue;
-        };
-        for nx in nexts.iter().take(4) {
-            if path.contains(nx) {
-                continue;
-            }
-            let key = format!("{cur}->{nx}:{}", path.len());
-            if seen_states.insert(key) {
-                let mut np = path.clone();
-                np.push(nx.clone());
-                queue.push_back(np);
-            }
-        }
-    }
-    paths
-        .into_iter()
-        .map(|p| {
-            p.iter()
-                .map(|id| label_of(id))
-                .collect::<Vec<_>>()
-                .join(" -> ")
-        })
-        .collect()
 }
 
 fn graph_path_ids(path: &GraphPath) -> Vec<String> {

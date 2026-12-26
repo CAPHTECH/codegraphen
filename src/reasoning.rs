@@ -8,6 +8,7 @@ use crate::model::{
     AuditReport, CandidateCaller, HopNode, ImpactReport, OverviewEntry, OverviewLossMetrics,
     OverviewReport,
 };
+pub use crate::reasoning_scoped::audit_repository_scoped;
 use crate::storage::CodeGraphDb;
 use higher_graphen_core::{Confidence, Id, Provenance, Severity, SourceKind, SourceRef};
 use higher_graphen_projection::{project_budgeted_in, BudgetedProjectionInput};
@@ -876,6 +877,7 @@ pub fn audit_repository_with_config(
         spec_correspondences,
         math_summary,
         assurance,
+        scope: None,
     })
 }
 
@@ -915,7 +917,7 @@ fn expand_calls_filtered(
     Ok(results)
 }
 
-fn build_skipped_obstruction(
+pub(crate) fn build_skipped_obstruction(
     space_id: &Id,
     skipped_files: &[String],
     prov: Provenance,
@@ -979,7 +981,7 @@ fn build_unindexed_obstruction(
     ))
 }
 
-fn derive_completions(
+pub(crate) fn derive_completions(
     space_id: &Id,
     obstructions: &[Obstruction],
     context_ids: Vec<Id>,
@@ -1004,7 +1006,7 @@ pub(crate) fn graph_path_cell_ids(
     ids
 }
 
-fn reasoning_provenance(uri: &str) -> Result<Provenance> {
+pub(crate) fn reasoning_provenance(uri: &str) -> Result<Provenance> {
     Ok(Provenance::new(
         SourceRef::new(SourceKind::Code).with_uri(uri)?,
         Confidence::new(1.0)?,

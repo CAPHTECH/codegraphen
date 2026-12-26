@@ -2,8 +2,8 @@
 
 use clap::{Parser, Subcommand};
 use codegraphen::{
-    format, hook, mcp, sync_repository_with_options, verify, worktree, AnalyzerRegistry,
-    CodeGraphQuery, Result, SyncOptions, DEFAULT_IMPACT_MAX_CALLERS,
+    format, hook, mcp, scope_spec::CycleScopeMode, sync_repository_with_options, verify, worktree,
+    AnalyzerRegistry, CodeGraphQuery, Result, SyncOptions, DEFAULT_IMPACT_MAX_CALLERS,
 };
 use std::path::{Path, PathBuf};
 
@@ -168,6 +168,12 @@ enum Command {
         /// Exit with non-zero status when one or more cycles are detected.
         #[arg(long)]
         fail_on_cycles: bool,
+        /// Repeatable repository-relative file or directory glob(s) scoping cycle detection.
+        #[arg(long = "path")]
+        paths: Vec<String>,
+        /// Scope matching mode when `--path` is set (`intersecting` or `closed`).
+        #[arg(long = "scope-mode", default_value_t = CycleScopeMode::Intersecting)]
+        scope_mode: CycleScopeMode,
     },
     /// Show summary statistics for the indexed graph.
     Stats,
@@ -323,6 +329,12 @@ enum Command {
         /// Exit with non-zero status when `math_summary.layer_order_violations > 0`.
         #[arg(long)]
         fail_on_layer_violation: bool,
+        /// Repeatable repository-relative file or directory glob(s) scoping the audit.
+        #[arg(long = "path")]
+        paths: Vec<String>,
+        /// Scope matching mode when `--path` is set (`intersecting` or `closed`).
+        #[arg(long = "scope-mode", default_value_t = CycleScopeMode::Intersecting)]
+        scope_mode: CycleScopeMode,
     },
     /// Run a warm JSON-RPC 2.0 MCP server over stdio.
     Mcp {
@@ -630,16 +642,27 @@ fn run() -> Result<()> {
             relation,
             max_cycles,
             fail_on_cycles,
+            paths,
+            scope_mode,
         } => {
             verify::validate_relation_type(&relation)?;
             let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
             verify::ensure_db_exists(&db_path)?;
             let query = CodeGraphQuery::open(&db_path)?;
-            let cycles = query.cycles(&relation, max_cycles)?;
+            let cycles = query.cycles_scoped(&relation, max_cycles, &paths, scope_mode)?;
             if cli.json {
                 print_json(&cycles)?;
             } else {
-                println!("cycles found: {}", cycles.len());
+                if paths.is_empty() {
+                    println!("cycles found: {}", cycles.len());
+                } else {
+                    println!(
+                        "cycles found: {} (scope: [{}], mode: {})",
+                        cycles.len(),
+                        paths.join(", "),
+                        scope_mode
+                    );
+                }
                 for cycle in &cycles {
                     println!("  {}", cycle.vertex_cell_ids.join(" -> "));
                 }
@@ -939,6 +962,8 @@ fn run() -> Result<()> {
         Command::Audit {
             check_test_coverage,
             fail_on_layer_violation,
+            paths,
+            scope_mode,
         } => {
             let repo_root = cli
                 .repo
@@ -952,7 +977,12 @@ fn run() -> Result<()> {
             let db_path = resolve_db_path(cli.db.as_deref(), repo_root.as_deref());
             verify::ensure_db_exists(&db_path)?;
             let query = CodeGraphQuery::open(&db_path)?;
-            let report = query.audit_with_repo(repo_root.as_deref(), check_test_coverage)?;
+            let report = query.audit_scoped(
+                repo_root.as_deref(),
+                check_test_coverage,
+                &paths,
+                scope_mode,
+            )?;
             if cli.json {
                 print_json(&report)?;
             } else {

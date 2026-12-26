@@ -743,6 +743,9 @@ pub struct AuditReport {
     /// Compact assurance tier counts when `evidence_records` is non-empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assurance: Option<crate::assurance::AssuranceCounts>,
+    /// Optional path-scope metadata populated when `--path` / `paths` scoping is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<crate::scope_spec::AuditScopeInfo>,
 }
 
 /// Top value-of-information observation recommended to resolve uncertainty fastest.

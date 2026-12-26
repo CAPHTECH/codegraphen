@@ -295,6 +295,27 @@ impl CodeGraphDb {
         Ok(self.store.count_evidence(&space_id)?)
     }
 
+    /// Counts stored evidence records whose subject or target cell belongs to `cell_ids`.
+    pub fn count_evidence_records_for_cells(&self, cell_ids: &BTreeSet<String>) -> Result<usize> {
+        if cell_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut stmt = self.store.connection().prepare(
+            "SELECT subject_cell_id, target_cell_id FROM hg_evidence WHERE space_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![crate::sync::CODE_SPACE_ID], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?;
+        let mut count = 0usize;
+        for row in rows {
+            let (subj, tgt) = row?;
+            if cell_ids.contains(&subj) || tgt.as_deref().is_some_and(|t| cell_ids.contains(t)) {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
     /// Lists all stored evidence records of a given `kind` from `hg_evidence` ordered by `evidence_id`.
     pub fn list_evidence_records_by_kind(
         &self,
