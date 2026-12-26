@@ -595,7 +595,7 @@ pub(crate) fn load_bounded_reverse_call_graph(
         let mut to_pks: Vec<i64> = frontier.iter().map(|(pk, _)| *pk).chain(tm_pks).collect();
         to_pks.sort_unstable();
         to_pks.dedup();
-        let mut incoming: BTreeMap<String, Vec<(String, i64, bool)>> = BTreeMap::new();
+        let mut incoming: BTreeMap<String, Vec<(String, i64, bool, bool)>> = BTreeMap::new();
         for chunk in to_pks.chunks(SQL_IN_CHUNK) {
             let ph = in_placeholders(2, chunk.len());
             let sql = format!(
@@ -620,45 +620,43 @@ pub(crate) fn load_bounded_reverse_call_graph(
                 if fid.starts_with("unresolved:") || tid.starts_with("unresolved:") || fid == tid {
                     continue;
                 }
-                if rel == "implements_method" {
+                let is_impl = rel == "implements_method";
+                let is_def = rel == "calls";
+                if is_impl {
                     impl_out.entry(fid.clone()).or_default().push(tid.clone());
-                    impl_raw
-                        .entry(tid.clone())
-                        .or_default()
-                        .entry(fid.clone())
-                        .or_insert(false);
-                    incoming.entry(tid).or_default().push((fid, fpk, false));
                 } else {
-                    let is_def = rel == "calls";
                     calls_raw
                         .entry(tid.clone())
                         .or_default()
                         .entry(fid.clone())
                         .and_modify(|d| *d = *d || is_def)
                         .or_insert(is_def);
-                    impl_raw
-                        .entry(tid.clone())
-                        .or_default()
-                        .entry(fid.clone())
-                        .and_modify(|d| *d = *d || is_def)
-                        .or_insert(is_def);
-                    incoming.entry(tid).or_default().push((fid, fpk, is_def));
                 }
+                impl_raw
+                    .entry(tid.clone())
+                    .or_default()
+                    .entry(fid.clone())
+                    .and_modify(|d| *d = *d || is_def)
+                    .or_insert(is_def);
+                incoming
+                    .entry(tid)
+                    .or_default()
+                    .push((fid, fpk, is_def, is_impl));
             }
         }
         let mut next_frontier = Vec::new();
         for (_, cur_id) in &frontier {
             let mut cands = incoming.get(cur_id).cloned().unwrap_or_default();
             for tm in impl_out.get(cur_id).into_iter().flatten() {
-                for (cid, cpk, _) in incoming.get(tm).into_iter().flatten() {
-                    if cid != cur_id {
-                        cands.push((cid.clone(), *cpk, false));
+                for (cid, cpk, _, is_impl) in incoming.get(tm).into_iter().flatten() {
+                    if !is_impl && cid != cur_id {
+                        cands.push((cid.clone(), *cpk, false, false));
                     }
                 }
             }
             cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
             cands.dedup_by(|a, b| a.0 == b.0 && a.2 == b.2);
-            for (cid, cpk, _) in cands {
+            for (cid, cpk, _, _) in cands {
                 if visited.len() >= max_nodes {
                     break;
                 }

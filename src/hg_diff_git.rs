@@ -154,6 +154,7 @@ pub(crate) fn compute_structural_commit_diff(
     let mut crates = BTreeSet::new();
 
     struct FileDiffWork {
+        old_rel: String,
         rel: String,
         before_spec: Option<String>,
         after_spec: Option<String>,
@@ -182,24 +183,30 @@ pub(crate) fn compute_structural_commit_diff(
         {
             crates.insert(c.to_owned());
         }
-        if reg.analyzer_for_path(Path::new(&rel)).is_none() {
+        let has_before_analyzer = !status.starts_with('A')
+            && !status.starts_with('C')
+            && reg.analyzer_for_path(Path::new(&old_rel)).is_some();
+        let has_after_analyzer =
+            !status.starts_with('D') && reg.analyzer_for_path(Path::new(&rel)).is_some();
+        if !has_before_analyzer && !has_after_analyzer {
             continue;
         }
-        let before_spec = if status.starts_with('A') {
-            None
-        } else {
+        let before_spec = if has_before_analyzer {
             let s = format!("{base_ref}:{old_rel}");
             batch_specs.push(s.clone());
             Some(s)
-        };
-        let after_spec = if status.starts_with('D') {
-            None
         } else {
+            None
+        };
+        let after_spec = if has_after_analyzer {
             let s = format!("{head_ref}:{rel}");
             batch_specs.push(s.clone());
             Some(s)
+        } else {
+            None
         };
         work_items.push(FileDiffWork {
+            old_rel,
             rel,
             before_spec,
             after_spec,
@@ -218,21 +225,12 @@ pub(crate) fn compute_structural_commit_diff(
     let extract_one = |an_reg: &crate::analyzer::AnalyzerRegistry,
                        item: &FileDiffWork|
      -> FileDiffResult {
-        let Some(analyzer) = an_reg.analyzer_for_path(Path::new(&item.rel)) else {
-            return (item.rel.clone(), None, Vec::new());
-        };
-        let before_src = item
+        let before_syms = item
             .before_spec
             .as_deref()
             .and_then(|s| blobs.get(s))
-            .map(String::as_str);
-        let after_src = item
-            .after_spec
-            .as_deref()
-            .and_then(|s| blobs.get(s))
-            .map(String::as_str);
-        let before_syms = before_src
-            .and_then(|s| analyzer.extract_file(&item.rel, s).ok())
+            .zip(an_reg.analyzer_for_path(Path::new(&item.old_rel)))
+            .and_then(|(s, analyzer)| analyzer.extract_file(&item.old_rel, s).ok())
             .map(|f| {
                 f.symbols
                     .into_iter()
@@ -241,8 +239,12 @@ pub(crate) fn compute_structural_commit_diff(
                     .collect::<BTreeMap<_, _>>()
             })
             .unwrap_or_default();
-        let after_syms = after_src
-            .and_then(|s| analyzer.extract_file(&item.rel, s).ok())
+        let after_syms = item
+            .after_spec
+            .as_deref()
+            .and_then(|s| blobs.get(s))
+            .zip(an_reg.analyzer_for_path(Path::new(&item.rel)))
+            .and_then(|(s, analyzer)| analyzer.extract_file(&item.rel, s).ok())
             .map(|f| {
                 f.symbols
                     .into_iter()
@@ -323,7 +325,13 @@ pub(crate) fn compute_structural_commit_diff(
                     })
                 })
                 .collect();
-            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            handles
+                .into_iter()
+                .map(|h| match h.join() {
+                    Ok(chunk_res) => chunk_res,
+                    Err(payload) => std::panic::resume_unwind(payload),
+                })
+                .collect()
         });
         let mut flat = Vec::with_capacity(work_items.len());
         for chunk_res in per_chunk.drain(..) {

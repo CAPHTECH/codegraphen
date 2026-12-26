@@ -286,6 +286,7 @@ fn diff_impact_commit_batch_git_handles_add_modify_rename_delete() {
     git(root, &["init", "-q"]);
     git(root, &["config", "user.email", "test@example.com"]);
     git(root, &["config", "user.name", "Test"]);
+    git(root, &["config", "diff.renames", "true"]);
 
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(
@@ -366,5 +367,218 @@ fn diff_impact_commit_batch_git_handles_add_modify_rename_delete() {
             .is_some_and(|s| s.contains("feat: batch git diff")),
         "expected commit summary, got {:?}",
         rep.commit_summary
+    );
+}
+
+#[test]
+fn bounded_reverse_graph_excludes_sibling_trait_impls_from_budget() {
+    let dir = TestTempDir::new("trait_siblings");
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+
+    // Generate >240 sibling trait implementations that sort alphabetically before
+    // the genuine callers (`zzz_direct_caller` -> `zzz_upstream_caller`).
+    let mut src = String::from(
+        "pub trait Worker {\n    fn do_work(&self) -> usize;\n}\n\n\
+         pub struct TargetImpl;\nimpl Worker for TargetImpl {\n    fn do_work(&self) -> usize { 1 }\n}\n\n",
+    );
+    for i in 0..260 {
+        src.push_str(&format!(
+            "pub struct AaaSibling{i:03};\nimpl Worker for AaaSibling{i:03} {{\n    fn do_work(&self) -> usize {{ {i} }}\n}}\n"
+        ));
+    }
+    src.push_str(
+        "\npub fn zzz_direct_caller(w: &dyn Worker) -> usize {\n    Worker::do_work(w)\n}\n\
+         pub fn zzz_upstream_caller(w: &dyn Worker) -> usize {\n    zzz_direct_caller(w) + 1\n}\n",
+    );
+    std::fs::write(root.join("src/lib.rs"), src).unwrap();
+
+    let db_path = root.join(".codegraphen/index.db");
+    let reg = AnalyzerRegistry::with_defaults();
+    sync_repository(root, &db_path, &reg).expect("sync");
+
+    let query = CodeGraphQuery::open(&db_path).unwrap();
+    let imp = query
+        .impact_full("TargetImpl[Worker]::do_work", 4, None, false, false)
+        .unwrap();
+
+    assert!(
+        imp.propagated_possible_callers
+            .iter()
+            .any(|c| c.label == "zzz_direct_caller"),
+        "expected zzz_direct_caller in propagated_possible_callers, got {:?}",
+        imp.propagated_possible_callers
+            .iter()
+            .map(|c| &c.label)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        imp.propagated_possible_callers
+            .iter()
+            .any(|c| c.label == "zzz_upstream_caller"),
+        "expected zzz_upstream_caller in propagated_possible_callers (not evicted by sibling impls), got {:?}",
+        imp.propagated_possible_callers
+            .iter()
+            .map(|c| &c.label)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn diff_impact_rename_changing_extension_preserves_old_analyzer() {
+    let dir = TestTempDir::new("diff_rename_ext");
+    let root = dir.path();
+
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "test@example.com"]);
+    git(root, &["config", "user.name", "Test"]);
+    git(root, &["config", "diff.renames", "copies"]);
+
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    // Large enough shared content so git detects renames/copies cleanly with default similarity.
+    let shared_doc = "\
+// shared documentation block line 01
+// shared documentation block line 02
+// shared documentation block line 03
+// shared documentation block line 04
+// shared documentation block line 05
+// shared documentation block line 06
+";
+    std::fs::write(
+        root.join("src/legacy.rs"),
+        format!("{shared_doc}pub fn rust_removed() -> i32 {{ 1 }}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/doc_only.rs"),
+        "pub fn moved_to_txt() -> i32 {\n    let x = 10;\n    let y = 20;\n    x + y\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/kept.rs"),
+        "pub fn still_here() -> i32 {\n    let p = 3;\n    let q = 4;\n    p + q\n}\n",
+    )
+    .unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "initial"]);
+
+    // Rename .rs -> .txt (unsupported dest), rename .rs -> .ts (different language analyzer),
+    // and copy .rs -> .txt while modifying src/kept.rs so git reports a real C-status copy.
+    git(root, &["mv", "src/doc_only.rs", "src/doc_only.txt"]);
+    std::fs::copy(root.join("src/kept.rs"), root.join("src/kept_copy.txt")).unwrap();
+    std::fs::write(
+        root.join("src/kept.rs"),
+        "pub fn still_here() -> i32 {\n    let p = 3;\n    let q = 4;\n    p + q + 1\n}\n",
+    )
+    .unwrap();
+    std::fs::remove_file(root.join("src/legacy.rs")).unwrap();
+    std::fs::write(
+        root.join("src/migrated.ts"),
+        format!("{shared_doc}export function ts_added(): number {{ return 1; }}\n"),
+    )
+    .unwrap();
+    git(root, &["add", "-A"]);
+    git(
+        root,
+        &["commit", "-q", "-m", "refactor: rename across extensions"],
+    );
+    let head = git(root, &["rev-parse", "HEAD"]).trim().to_owned();
+    let name_status = git(root, &["diff", "--name-status", "HEAD~1", "HEAD"]);
+    assert!(
+        name_status
+            .lines()
+            .any(|l| l.starts_with('C') && l.contains("src/kept_copy.txt")),
+        "fixture must emit a real git C-status copy, got:\n{name_status}"
+    );
+
+    let db_path = root.join(".codegraphen/index.db");
+    let reg = AnalyzerRegistry::with_defaults();
+    sync_repository(root, &db_path, &reg).expect("sync");
+
+    let query = CodeGraphQuery::open(&db_path).unwrap();
+    let rep = query
+        .diff_impact_full(Some(root), &[], None, Some(&head), 3, None, false, &[])
+        .unwrap();
+
+    assert!(
+        rep.file_summaries
+            .iter()
+            .any(|s| s.starts_with("doc_only.txt:") && s.contains("-1")),
+        "expected removed Rust symbol reported for doc_only.rs -> doc_only.txt rename, got {:?}",
+        rep.file_summaries
+    );
+    assert!(
+        rep.file_summaries
+            .iter()
+            .any(|s| s.starts_with("migrated.ts:") && s.contains("+1") && s.contains("-1")),
+        "expected both added TS and removed Rust symbols for legacy.rs -> migrated.ts, got {:?}",
+        rep.file_summaries
+    );
+    assert!(
+        !rep.file_summaries
+            .iter()
+            .any(|s| s.starts_with("kept_copy.txt:")),
+        "copying kept.rs -> kept_copy.txt must not report false removals, got {:?}",
+        rep.file_summaries
+    );
+}
+
+#[test]
+fn diff_impact_explicit_targets_succeeds_when_git_unavailable() {
+    let dir = TestTempDir::new("diff_explicit_nogit");
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "pub fn leaf(x: i32) -> i32 { x + 1 }\npub fn caller() -> i32 { leaf(2) }\n",
+    )
+    .unwrap();
+
+    let db_path = root.join(".codegraphen/index.db");
+    let reg = AnalyzerRegistry::with_defaults();
+    sync_repository(root, &db_path, &reg).expect("sync");
+
+    let bin = env!("CARGO_BIN_EXE_codegraphen");
+    let explicit_out = Command::new(bin)
+        .env("PATH", "")
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--repo",
+            root.to_str().unwrap(),
+            "--json",
+            "diff-impact",
+            "--targets",
+            "leaf",
+        ])
+        .output()
+        .expect("spawn codegraphen");
+    assert!(
+        explicit_out.status.success(),
+        "explicit diff-impact should survive missing git, stderr: {}",
+        String::from_utf8_lossy(&explicit_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&explicit_out.stdout);
+    assert!(
+        stdout.contains("\"source\": \"explicit\"") && stdout.contains("caller"),
+        "expected explicit diff-impact JSON with caller, got: {stdout}"
+    );
+
+    // Confirm git spawn genuinely failed in this isolated PATH="" environment when targets are omitted.
+    let git_required_out = Command::new(bin)
+        .env("PATH", "")
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--repo",
+            root.to_str().unwrap(),
+            "--json",
+            "diff-impact",
+        ])
+        .output()
+        .expect("spawn codegraphen");
+    assert!(
+        !git_required_out.status.success(),
+        "non-explicit diff-impact must propagate git spawn failure when PATH is empty"
     );
 }

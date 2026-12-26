@@ -93,7 +93,11 @@ pub fn compute_diff_impact_full(
         };
 
     let cached_diff_text: Option<String> = if let Some(root) = repo_root {
-        Some(collect_git_diff_text(root, effective_ref)?)
+        if explicit_targets.is_empty() {
+            Some(collect_git_diff_text(root, effective_ref)?)
+        } else {
+            collect_git_diff_text(root, effective_ref).ok()
+        }
     } else {
         None
     };
