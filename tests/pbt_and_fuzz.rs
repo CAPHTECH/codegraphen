@@ -145,10 +145,11 @@ fn snapshot_db(db_path: &Path) -> DbSnapshot {
     {
         let mut stmt = conn
             .prepare(
-                "SELECT ct.cell_id, cs.cell_id, r.min_hops, r.has_definite
-                 FROM dbsp_test_reach r
+                "SELECT ct.cell_id, cs.cell_id, r.min_hops, r.has_priority
+                 FROM hg_mat_reach r
                  JOIN hg_cells ct ON ct.cell_pk = r.target_pk
-                 JOIN hg_cells cs ON cs.cell_pk = r.test_pk",
+                 JOIN hg_cells cs ON cs.cell_pk = r.source_pk
+                 WHERE r.view_id = 'codegraphen:test_reach'",
             )
             .expect("reach query");
         let rows = stmt

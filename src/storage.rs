@@ -150,16 +150,8 @@ CREATE TABLE IF NOT EXISTS evidence_records (
     witness_json TEXT NOT NULL,
     recorded_at INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS dbsp_test_reach (
-    target_pk INTEGER NOT NULL,
-    test_pk INTEGER NOT NULL,
-    min_hops INTEGER NOT NULL,
-    has_definite INTEGER NOT NULL DEFAULT 1,
-    PRIMARY KEY (target_pk, test_pk)
-);
 CREATE INDEX IF NOT EXISTS idx_symbol_payloads_rel_path ON symbol_payloads(rel_path);
 CREATE INDEX IF NOT EXISTS idx_evidence_subject ON evidence_records(subject_cell_id);
-CREATE INDEX IF NOT EXISTS idx_dbsp_test_reach_test ON dbsp_test_reach(test_pk);
 ";
 
 impl CodeGraphDb {
@@ -1405,6 +1397,7 @@ impl CodeGraphDb {
             }
 
             if commit.reset_all {
+                tx.remove_materialized_reach_view(&space_id, TEST_REACH_VIEW_ID)?;
                 tx.clear_space(&space_id)?;
                 tx.connection()
                     .execute_batch(
@@ -1412,6 +1405,7 @@ impl CodeGraphDb {
                          DELETE FROM indexed_files;
                          DELETE FROM mod_path_aliases;
                          DELETE FROM symbol_metrics;
+                         DROP TABLE IF EXISTS dbsp_test_reach;
                          DROP TABLE IF EXISTS graph_incidences;
                          DROP TABLE IF EXISTS graph_cells;
                          DROP TABLE IF EXISTS meta;",
@@ -1461,14 +1455,6 @@ impl CodeGraphDb {
                             )
                         },
                     )?;
-                    apply_dbsp_test_reach_delta_sql(tx.connection(), &space_id, delta).map_err(
-                        |err| {
-                            higher_graphen_core::CoreError::storage_failure(
-                                "dbsp_test_reach_delta",
-                                err.to_string(),
-                            )
-                        },
-                    )?;
                 }
                 _ => {
                     refresh_symbol_metrics_sql(tx.connection(), &space_id).map_err(|err| {
@@ -1477,13 +1463,34 @@ impl CodeGraphDb {
                             err.to_string(),
                         )
                     })?;
-                    refresh_dbsp_test_reach_sql(tx.connection(), &space_id).map_err(|err| {
-                        higher_graphen_core::CoreError::storage_failure(
-                            "dbsp_test_reach",
-                            err.to_string(),
-                        )
-                    })?;
                 }
+            }
+
+            let has_reach_view: Option<i64> = tx
+                .connection()
+                .query_row(
+                    "SELECT 1 FROM hg_mat_views v
+                     JOIN hg_spaces s ON s.space_pk = v.space_pk
+                     WHERE s.space_id = ?1 AND v.view_id = ?2
+                     LIMIT 1",
+                    params![space_id.as_str(), TEST_REACH_VIEW_ID],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|err| {
+                    higher_graphen_core::CoreError::storage_failure(
+                        "check_mat_view",
+                        err.to_string(),
+                    )
+                })?;
+            if has_reach_view.is_none() {
+                let spec = test_reach_view_spec(&space_id).map_err(|err| {
+                    higher_graphen_core::CoreError::storage_failure(
+                        "test_reach_spec",
+                        err.to_string(),
+                    )
+                })?;
+                tx.register_materialized_reach_view(&spec)?;
             }
 
             for key in commit.stale_resolution_keys {
@@ -2424,12 +2431,12 @@ fn to_storage_err(err: CodeGraphenError) -> higher_graphen_core::CoreError {
 fn sidecar_schema_ready(conn: &rusqlite::Connection) -> Result<bool> {
     let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master
-         WHERE (type = 'table' AND name IN ('indexed_files', 'symbol_payloads', 'mod_path_aliases', 'symbol_metrics', 'evidence_records', 'dbsp_test_reach'))
-            OR (type = 'index' AND name IN ('idx_symbol_payloads_rel_path', 'idx_evidence_subject', 'idx_dbsp_test_reach_test'))",
+         WHERE (type = 'table' AND name IN ('indexed_files', 'symbol_payloads', 'mod_path_aliases', 'symbol_metrics', 'evidence_records'))
+            OR (type = 'index' AND name IN ('idx_symbol_payloads_rel_path', 'idx_evidence_subject'))",
         [],
         |row| row.get(0),
     )?;
-    if count < 9 {
+    if count < 7 {
         return Ok(false);
     }
     let mut stmt = conn.prepare("PRAGMA table_info(symbol_payloads)")?;
@@ -2810,32 +2817,35 @@ impl CodeGraphDb {
         let has_rows: Option<i64> = self
             .store
             .connection()
-            .query_row("SELECT 1 FROM dbsp_test_reach LIMIT 1", [], |r| r.get(0))
+            .query_row(
+                "SELECT 1 FROM hg_mat_reach r
+                 JOIN hg_spaces s ON s.space_pk = r.space_pk
+                 WHERE s.space_id = ?1 AND r.view_id = ?2
+                 LIMIT 1",
+                params![crate::sync::CODE_SPACE_ID, TEST_REACH_VIEW_ID],
+                |r| r.get(0),
+            )
             .optional()?;
         if has_rows.is_none() {
             return Ok(None);
         }
+        let space_id = Id::new(crate::sync::CODE_SPACE_ID)?;
         let mut out: BTreeMap<String, BTreeMap<String, (usize, bool)>> = BTreeMap::new();
-        let mut stmt = self.store.connection().prepare(
-            "SELECT ct.cell_id, r.min_hops, r.has_definite
-             FROM dbsp_test_reach r
-             JOIN hg_cells c ON c.cell_pk = r.target_pk
-             JOIN hg_cells ct ON ct.cell_pk = r.test_pk
-             WHERE c.cell_id = ?1 AND r.min_hops <= ?2",
-        )?;
         for target_id in target_ids {
-            let rows = stmt.query_map(params![target_id, max_depth as i64], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            })?;
-            for row in rows {
-                let (test_id, hops, has_def) = row?;
-                out.entry(test_id)
-                    .or_default()
-                    .insert(target_id.clone(), (hops.max(1) as usize, has_def != 0));
+            let Ok(tid) = Id::new(target_id.clone()) else {
+                continue;
+            };
+            let rows = self.store.query_materialized_reach_to_with_priority(
+                &space_id,
+                TEST_REACH_VIEW_ID,
+                &tid,
+            )?;
+            for (test_id, hops, has_prio) in rows {
+                if hops <= max_depth {
+                    out.entry(test_id.as_str().to_owned())
+                        .or_default()
+                        .insert(target_id.clone(), (hops.max(1), has_prio));
+                }
             }
         }
         Ok(Some(out))
@@ -3027,222 +3037,27 @@ impl CodeGraphDb {
     }
 }
 
+/// Materialized reachability view ID maintained by `higher-graphen-store-sqlite`
+/// for test-to-production call reachability (`hg_mat_views` / `hg_mat_reach`).
+pub const TEST_REACH_VIEW_ID: &str = "codegraphen:test_reach";
+
 const DBSP_TEST_REACH_MAX_DEPTH: usize = 6;
-const DBSP_TEST_REACH_MAX_ROWS: usize = 25_000;
+const DBSP_TEST_REACH_MAX_VISITED: usize = 256;
 
-type DbspCallAdj = (
-    BTreeMap<i64, Vec<(i64, bool)>>,
-    BTreeMap<i64, Vec<i64>>,
-    BTreeSet<i64>,
-);
-
-fn load_call_adj_for_dbsp(conn: &rusqlite::Connection, sp_pk: i64) -> Result<DbspCallAdj> {
-    let mut fwd: BTreeMap<i64, Vec<(i64, bool)>> = BTreeMap::new();
-    let mut rev: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
-    let mut stmt = conn.prepare(
-        "SELECT i.from_pk, i.to_pk, i.relation_type
-         FROM hg_incidences i
-         JOIN hg_cells cf ON cf.cell_pk = i.from_pk
-         JOIN hg_cells ct ON ct.cell_pk = i.to_pk
-         WHERE i.space_pk = ?1 AND i.relation_type IN ('calls', 'possible_calls')
-           AND cf.cell_type != 'code.unresolved' AND ct.cell_type != 'code.unresolved'",
-    )?;
-    let rows = stmt.query_map(params![sp_pk], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, i64>(1)?,
-            r.get::<_, String>(2)?,
-        ))
-    })?;
-    for row in rows {
-        let (from, to, rel) = row?;
-        if from == to {
-            continue;
-        }
-        let is_def = rel == "calls";
-        fwd.entry(from).or_default().push((to, is_def));
-        rev.entry(to).or_default().push(from);
-    }
-
-    let mut test_ids = BTreeSet::new();
-    let mut tstmt = conn.prepare(
-        "SELECT c.cell_pk FROM hg_cells c
-         JOIN hg_cell_contexts cc ON cc.cell_pk = c.cell_pk
-         WHERE c.space_pk = ?1 AND cc.context_id = 'context:test'
-           AND c.cell_type IN ('code.function', 'code.method')",
-    )?;
-    for row in tstmt.query_map(params![sp_pk], |r| r.get::<_, i64>(0))? {
-        test_ids.insert(row?);
-    }
-    Ok((fwd, rev, test_ids))
-}
-
-fn bfs_test_forward(
-    test_pk: i64,
-    fwd: &BTreeMap<i64, Vec<(i64, bool)>>,
-    test_ids: &BTreeSet<i64>,
-) -> BTreeMap<i64, (usize, bool)> {
-    let mut reached: BTreeMap<i64, (usize, bool)> = BTreeMap::new();
-    let mut visited: BTreeMap<i64, (usize, bool)> = BTreeMap::new();
-    let mut queue = std::collections::VecDeque::from([(test_pk, 0usize, true)]);
-    visited.insert(test_pk, (0, true));
-
-    while let Some((cur, depth, is_def)) = queue.pop_front() {
-        if depth >= DBSP_TEST_REACH_MAX_DEPTH {
-            continue;
-        }
-        let Some(succs) = fwd.get(&cur) else {
-            continue;
-        };
-        for &(next, edge_def) in succs {
-            let nh = depth + 1;
-            let nd = is_def && edge_def;
-            if !test_ids.contains(&next) {
-                reached
-                    .entry(next)
-                    .and_modify(|(ph, pd)| {
-                        *ph = (*ph).min(nh);
-                        *pd = *pd || nd;
-                    })
-                    .or_insert((nh, nd));
-            }
-            let push = match visited.get_mut(&next) {
-                Some((ph, pd)) => {
-                    if nh < *ph || (nd && !*pd) {
-                        *ph = (*ph).min(nh);
-                        *pd = *pd || nd;
-                        true
-                    } else {
-                        false
-                    }
-                }
-                None => {
-                    visited.insert(next, (nh, nd));
-                    true
-                }
-            };
-            if push && visited.len() <= 256 {
-                queue.push_back((next, nh, nd));
-            }
-        }
-    }
-    reached
-}
-
-fn refresh_dbsp_test_reach_sql(conn: &rusqlite::Connection, space_id: &Id) -> Result<()> {
-    let sp_pk: Option<i64> = conn
-        .query_row(
-            "SELECT space_pk FROM hg_spaces WHERE space_id = ?1",
-            params![space_id.as_str()],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(sp_pk) = sp_pk else {
-        return Ok(());
-    };
-    conn.execute("DELETE FROM dbsp_test_reach", [])?;
-    let (fwd, _rev, test_ids) = load_call_adj_for_dbsp(conn, sp_pk)?;
-    if test_ids.is_empty() {
-        return Ok(());
-    }
-    let mut ins = conn.prepare(
-        "INSERT OR REPLACE INTO dbsp_test_reach(target_pk, test_pk, min_hops, has_definite)
-         VALUES (?1, ?2, ?3, ?4)",
-    )?;
-    let mut rows = 0usize;
-    for &tid in &test_ids {
-        for (target_pk, (hops, is_def)) in bfs_test_forward(tid, &fwd, &test_ids) {
-            ins.execute(params![target_pk, tid, hops as i64, i64::from(is_def)])?;
-            rows += 1;
-            if rows >= DBSP_TEST_REACH_MAX_ROWS {
-                return Ok(());
-            }
-        }
-    }
-    Ok(())
-}
-
-fn apply_dbsp_test_reach_delta_sql(
-    conn: &rusqlite::Connection,
+fn test_reach_view_spec(
     space_id: &Id,
-    delta: &higher_graphen_structure::space::SpacePatchZSetDelta,
-) -> Result<()> {
-    let mut touched_ids = BTreeSet::new();
-    for ((from, to, rel), _w) in delta.incidence_delta.iter() {
-        if rel == "calls" || rel == "possible_calls" {
-            touched_ids.insert(from.as_str().to_owned());
-            touched_ids.insert(to.as_str().to_owned());
-        }
-    }
-    for (cid, _w) in delta.cell_delta.iter() {
-        touched_ids.insert(cid.as_str().to_owned());
-    }
-    if touched_ids.is_empty() {
-        return Ok(());
-    }
-    let sp_pk: Option<i64> = conn
-        .query_row(
-            "SELECT space_pk FROM hg_spaces WHERE space_id = ?1",
-            params![space_id.as_str()],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(sp_pk) = sp_pk else {
-        return Ok(());
-    };
-    let mut pk_stmt = conn.prepare("SELECT cell_pk FROM hg_cells WHERE cell_id = ?1 LIMIT 1")?;
-    let mut touched = BTreeSet::new();
-    for cid in &touched_ids {
-        if let Some(pk) = pk_stmt
-            .query_row(params![cid], |r| r.get::<_, i64>(0))
-            .optional()?
-        {
-            touched.insert(pk);
-        }
-    }
-    if touched.is_empty() {
-        return Ok(());
-    }
-    let (fwd, rev, test_ids) = load_call_adj_for_dbsp(conn, sp_pk)?;
-    let mut seen_rev = touched.clone();
-    let mut q: std::collections::VecDeque<(i64, usize)> =
-        touched.iter().copied().map(|s| (s, 0)).collect();
-    let mut affected_tests = BTreeSet::new();
-    while let Some((cur, d)) = q.pop_front() {
-        if test_ids.contains(&cur) {
-            affected_tests.insert(cur);
-        }
-        if d >= DBSP_TEST_REACH_MAX_DEPTH {
-            continue;
-        }
-        if let Some(preds) = rev.get(&cur) {
-            for &p in preds {
-                if seen_rev.insert(p) {
-                    q.push_back((p, d + 1));
-                }
-            }
-        }
-    }
-    for &tid in &touched {
-        affected_tests.insert(tid);
-    }
-    if affected_tests.is_empty() {
-        return Ok(());
-    }
-    let mut del_stmt = conn.prepare("DELETE FROM dbsp_test_reach WHERE test_pk = ?1")?;
-    let mut ins_stmt = conn.prepare(
-        "INSERT OR REPLACE INTO dbsp_test_reach(target_pk, test_pk, min_hops, has_definite)
-         VALUES (?1, ?2, ?3, ?4)",
-    )?;
-    for tid in affected_tests {
-        del_stmt.execute(params![tid])?;
-        if test_ids.contains(&tid) {
-            for (target_pk, (hops, is_def)) in bfs_test_forward(tid, &fwd, &test_ids) {
-                ins_stmt.execute(params![target_pk, tid, hops as i64, i64::from(is_def)])?;
-            }
-        }
-    }
-    Ok(())
+) -> Result<higher_graphen_store_sqlite::MaterializedReachSpec> {
+    Ok(higher_graphen_store_sqlite::MaterializedReachSpec::new(
+        TEST_REACH_VIEW_ID,
+        space_id.clone(),
+        DBSP_TEST_REACH_MAX_DEPTH,
+    )
+    .with_relation_types(vec!["calls".to_owned(), "possible_calls".to_owned()])
+    .with_priority_relation_types(vec!["calls".to_owned()])
+    .with_source_context(Id::new("context:test")?)
+    .with_source_cell_types(vec!["code.function".to_owned(), "code.method".to_owned()])
+    .with_excluded_target_contexts(vec![Id::new("context:test")?])
+    .with_max_visited_per_source(DBSP_TEST_REACH_MAX_VISITED))
 }
 
 pub(crate) fn is_test_rel_path(rel_path: &str) -> bool {
