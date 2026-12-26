@@ -440,7 +440,7 @@ fn real_scip_promotion_lifecycle_conforms_to_xiryu_spec() {
             count_sql("SELECT COUNT(*) FROM hg_incidences WHERE relation_type = 'possible_calls'")
                 > 0;
         let has_scip_evidence =
-            count_sql("SELECT COUNT(*) FROM evidence_records WHERE kind = 'scip'") > 0;
+            count_sql("SELECT COUNT(*) FROM hg_evidence WHERE kind = 'scip'") > 0;
         let has_calls_scip = count_sql(
             "SELECT COUNT(*) FROM hg_incidences WHERE relation_type = 'calls' AND source_kind = 'custom:scip'",
         ) > 0;

@@ -140,18 +140,7 @@ CREATE TABLE IF NOT EXISTS symbol_metrics (
     out_deg INTEGER NOT NULL DEFAULT 0,
     two_hop_in INTEGER NOT NULL DEFAULT 0
 );
-CREATE TABLE IF NOT EXISTS evidence_records (
-    evidence_id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    subject_cell_id TEXT NOT NULL,
-    target_cell_id TEXT,
-    confidence REAL NOT NULL,
-    source_uri TEXT NOT NULL,
-    witness_json TEXT NOT NULL,
-    recorded_at INTEGER NOT NULL
-);
 CREATE INDEX IF NOT EXISTS idx_symbol_payloads_rel_path ON symbol_payloads(rel_path);
-CREATE INDEX IF NOT EXISTS idx_evidence_subject ON evidence_records(subject_cell_id);
 ";
 
 impl CodeGraphDb {
@@ -190,13 +179,15 @@ impl CodeGraphDb {
                     "INTEGER NOT NULL DEFAULT 0",
                 )
                 .map_err(to_storage_err)?;
+                migrate_legacy_evidence_records(tx.connection()).map_err(to_storage_err)?;
                 Ok(())
             })?;
         }
         Ok(Self { store })
     }
 
-    /// Returns true when `codegraphen:test_reach` is registered in `hg_mat_views`.
+    /// Returns true when `codegraphen:test_reach` is registered in `hg_mat_views`
+    /// with `code.unresolved` excluded from target traversal.
     #[must_use]
     pub fn has_test_reach_view(&self, space_id: &Id) -> bool {
         self.store
@@ -205,6 +196,7 @@ impl CodeGraphDb {
                 "SELECT 1 FROM hg_mat_views v
                  JOIN hg_spaces s ON s.space_pk = v.space_pk
                  WHERE s.space_id = ?1 AND v.view_id = ?2
+                   AND v.exclude_target_cell_types_json LIKE '%\"code.unresolved\"%'
                  LIMIT 1",
                 params![space_id.as_str(), TEST_REACH_VIEW_ID],
                 |r| r.get::<_, i64>(0),
@@ -215,8 +207,8 @@ impl CodeGraphDb {
             .is_some()
     }
 
-    /// Registers `codegraphen:test_reach` on upgraded databases where `hg_mat_views`
-    /// does not yet have it, dropping the legacy `dbsp_test_reach` table.
+    /// Registers `codegraphen:test_reach` (with `code.unresolved` excluded) on upgraded
+    /// databases where `hg_mat_views` lacks it or predates Schema v6, dropping legacy `dbsp_test_reach`.
     pub fn ensure_test_reach_view(&mut self, space_id: &Id) -> Result<bool> {
         if self.has_test_reach_view(space_id) {
             return Ok(false);
@@ -229,6 +221,7 @@ impl CodeGraphDb {
                     "SELECT 1 FROM hg_mat_views v
                      JOIN hg_spaces s ON s.space_pk = v.space_pk
                      WHERE s.space_id = ?1 AND v.view_id = ?2
+                       AND v.exclude_target_cell_types_json LIKE '%\"code.unresolved\"%'
                      LIMIT 1",
                     params![sp.as_str(), TEST_REACH_VIEW_ID],
                     |r| r.get(0),
@@ -1536,6 +1529,7 @@ impl CodeGraphDb {
                     "SELECT 1 FROM hg_mat_views v
                      JOIN hg_spaces s ON s.space_pk = v.space_pk
                      WHERE s.space_id = ?1 AND v.view_id = ?2
+                       AND v.exclude_target_cell_types_json LIKE '%\"code.unresolved\"%'
                      LIMIT 1",
                     params![space_id.as_str(), TEST_REACH_VIEW_ID],
                     |r| r.get(0),
@@ -2495,12 +2489,22 @@ fn to_storage_err(err: CodeGraphenError) -> higher_graphen_core::CoreError {
 fn sidecar_schema_ready(conn: &rusqlite::Connection) -> Result<bool> {
     let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master
-         WHERE (type = 'table' AND name IN ('indexed_files', 'symbol_payloads', 'mod_path_aliases', 'symbol_metrics', 'evidence_records'))
-            OR (type = 'index' AND name IN ('idx_symbol_payloads_rel_path', 'idx_evidence_subject'))",
+         WHERE (type = 'table' AND name IN ('indexed_files', 'symbol_payloads', 'mod_path_aliases', 'symbol_metrics'))
+            OR (type = 'index' AND name IN ('idx_symbol_payloads_rel_path'))",
         [],
         |row| row.get(0),
     )?;
-    if count < 7 {
+    if count < 5 {
+        return Ok(false);
+    }
+    let has_legacy_ev: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'evidence_records' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if has_legacy_ev.is_some() {
         return Ok(false);
     }
     let mut stmt = conn.prepare("PRAGMA table_info(symbol_payloads)")?;
@@ -2508,6 +2512,35 @@ fn sidecar_schema_ready(conn: &rusqlite::Connection) -> Result<bool> {
         .query_map([], |row| row.get::<_, String>(1))?
         .any(|name| name.is_ok_and(|n| n == "is_test"));
     Ok(has_is_test)
+}
+
+fn migrate_legacy_evidence_records(conn: &rusqlite::Connection) -> Result<()> {
+    let has_legacy: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'evidence_records' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if has_legacy.is_none() {
+        return Ok(());
+    }
+    conn.execute_batch(
+        "INSERT OR IGNORE INTO hg_evidence (
+             space_id, evidence_id, kind, subject_cell_id, target_cell_id,
+             verdict, scope, confidence, observation_count, review_status,
+             source_uri, recorded_at, watermarks_json, propagation_scopes_json, witness_json
+         )
+         SELECT
+             'space:codegraphen', evidence_id, kind, subject_cell_id, target_cell_id,
+             'observed', 'unspecified', MIN(MAX(confidence, 0.0), 1.0), NULL, 'unreviewed',
+             CASE WHEN TRIM(source_uri) = '' THEN 'codegraphen://evidence' ELSE source_uri END,
+             recorded_at, '[]', '[]', witness_json
+         FROM evidence_records;
+         DROP INDEX IF EXISTS idx_evidence_subject;
+         DROP TABLE IF EXISTS evidence_records;",
+    )?;
+    Ok(())
 }
 
 fn ensure_column(conn: &rusqlite::Connection, table: &str, col: &str, decl: &str) -> Result<()> {
@@ -2763,92 +2796,75 @@ impl CodeGraphDb {
             .map_err(Into::into)
     }
 
-    /// Upserts one persisted evidence record (never silently promotes review status).
+    /// Upserts one persisted evidence record into `hg_evidence` (never promotes review status).
     pub fn upsert_evidence_record(&self, rec: &crate::model::EvidenceRecord) -> Result<()> {
-        self.store.connection().execute(
-            "INSERT INTO evidence_records(evidence_id, kind, subject_cell_id, target_cell_id, confidence, source_uri, witness_json, recorded_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(evidence_id) DO UPDATE SET
-               kind = excluded.kind,
-               subject_cell_id = excluded.subject_cell_id,
-               target_cell_id = excluded.target_cell_id,
-               confidence = excluded.confidence,
-               source_uri = excluded.source_uri,
-               witness_json = excluded.witness_json,
-               recorded_at = excluded.recorded_at",
-            params![
-                rec.evidence_id,
-                rec.kind,
-                rec.subject_cell_id,
-                rec.target_cell_id,
-                rec.confidence,
-                rec.source_uri,
-                rec.witness_json,
-                rec.recorded_at
-            ],
+        use higher_graphen_evidence::ledger::{
+            EvidenceVerdict, LedgerEvidenceRecord, VerificationScope,
+        };
+        let space_id = Id::new(crate::sync::CODE_SPACE_ID)?;
+        let subject_id = Id::new(rec.subject_cell_id.as_str())?;
+        let conf = Confidence::new(rec.confidence.clamp(0.0, 1.0))?;
+        let source_uri = if rec.source_uri.trim().is_empty() {
+            "codegraphen://evidence"
+        } else {
+            rec.source_uri.as_str()
+        };
+        let mut lr = LedgerEvidenceRecord::unreviewed(
+            &rec.evidence_id,
+            space_id,
+            &rec.kind,
+            subject_id,
+            EvidenceVerdict::Observed,
+            VerificationScope::Unspecified,
+            conf,
+            source_uri,
+            rec.recorded_at,
         )?;
+        if let Some(ref raw_tgt) = rec.target_cell_id {
+            if let Ok(tgt_id) = Id::new(raw_tgt.as_str()) {
+                lr = lr.with_target_cell_id(tgt_id);
+            }
+        }
+        lr = lr.with_witness_json(rec.witness_json.clone());
+        self.store.upsert_evidence(&lr)?;
         Ok(())
     }
 
-    /// Lists stored evidence records ordered deterministically by `evidence_id`.
+    /// Lists stored evidence records from `hg_evidence` ordered deterministically by `evidence_id`.
     pub fn list_evidence_records(&self, limit: usize) -> Result<Vec<crate::model::EvidenceRecord>> {
-        let mut stmt = self.store.connection().prepare(
-            "SELECT evidence_id, kind, subject_cell_id, target_cell_id, confidence, source_uri, witness_json, recorded_at
-             FROM evidence_records
-             ORDER BY evidence_id
-             LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(params![limit.max(1) as i64], |r| {
-            Ok(crate::model::EvidenceRecord {
-                evidence_id: r.get(0)?,
-                kind: r.get(1)?,
-                subject_cell_id: r.get(2)?,
-                target_cell_id: r.get(3)?,
-                confidence: r.get(4)?,
-                source_uri: r.get(5)?,
-                witness_json: r.get(6)?,
-                recorded_at: r.get(7)?,
-            })
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+        let mut out = self.list_all_evidence_records()?;
+        out.truncate(limit.max(1));
+        Ok(out)
     }
 
-    /// Counts stored evidence records.
+    /// Lists all stored evidence records from `hg_evidence` ordered by `evidence_id`.
+    pub fn list_all_evidence_records(&self) -> Result<Vec<crate::model::EvidenceRecord>> {
+        let space_id = Id::new(crate::sync::CODE_SPACE_ID)?;
+        let records = self.store.list_evidence(
+            &space_id,
+            &higher_graphen_evidence::ledger::EvidenceQuery::default(),
+        )?;
+        Ok(records.into_iter().map(ledger_to_evidence_record).collect())
+    }
+
+    /// Counts stored evidence records in `hg_evidence`.
     pub fn count_evidence_records(&self) -> Result<usize> {
-        let n: i64 = self.store.connection().query_row(
-            "SELECT COUNT(*) FROM evidence_records",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(n.max(0) as usize)
+        let space_id = Id::new(crate::sync::CODE_SPACE_ID)?;
+        Ok(self.store.count_evidence(&space_id)?)
     }
 
-    /// Lists all stored evidence records of a given `kind` ordered by `evidence_id`.
+    /// Lists all stored evidence records of a given `kind` from `hg_evidence` ordered by `evidence_id`.
     pub fn list_evidence_records_by_kind(
         &self,
         kind: &str,
     ) -> Result<Vec<crate::model::EvidenceRecord>> {
-        let mut stmt = self.store.connection().prepare(
-            "SELECT evidence_id, kind, subject_cell_id, target_cell_id, confidence, source_uri, witness_json, recorded_at
-             FROM evidence_records
-             WHERE kind = ?1
-             ORDER BY evidence_id",
-        )?;
-        let rows = stmt.query_map(params![kind], |r| {
-            Ok(crate::model::EvidenceRecord {
-                evidence_id: r.get(0)?,
-                kind: r.get(1)?,
-                subject_cell_id: r.get(2)?,
-                target_cell_id: r.get(3)?,
-                confidence: r.get(4)?,
-                source_uri: r.get(5)?,
-                witness_json: r.get(6)?,
-                recorded_at: r.get(7)?,
-            })
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+        let space_id = Id::new(crate::sync::CODE_SPACE_ID)?;
+        let query = higher_graphen_evidence::ledger::EvidenceQuery {
+            kind: Some(kind.to_owned()),
+            ..higher_graphen_evidence::ledger::EvidenceQuery::default()
+        };
+        let records = self.store.list_evidence(&space_id, &query)?;
+        Ok(records.into_iter().map(ledger_to_evidence_record).collect())
     }
 
     /// Loads all cell IDs assigned to `context:spec`.
@@ -3121,7 +3137,23 @@ fn test_reach_view_spec(
     .with_source_context(Id::new("context:test")?)
     .with_source_cell_types(vec!["code.function".to_owned(), "code.method".to_owned()])
     .with_excluded_target_contexts(vec![Id::new("context:test")?])
+    .with_excluded_target_cell_types(vec!["code.unresolved".to_owned()])
     .with_max_visited_per_source(DBSP_TEST_REACH_MAX_VISITED))
+}
+
+fn ledger_to_evidence_record(
+    lr: higher_graphen_evidence::ledger::LedgerEvidenceRecord,
+) -> crate::model::EvidenceRecord {
+    crate::model::EvidenceRecord {
+        evidence_id: lr.evidence_id,
+        kind: lr.kind,
+        subject_cell_id: lr.subject_cell_id.as_str().to_owned(),
+        target_cell_id: lr.target_cell_id.map(|id| id.as_str().to_owned()),
+        confidence: lr.confidence.value(),
+        source_uri: lr.source_uri,
+        witness_json: lr.witness_json.unwrap_or_else(|| "{}".to_owned()),
+        recorded_at: lr.recorded_at,
+    }
 }
 
 pub(crate) fn is_test_rel_path(rel_path: &str) -> bool {

@@ -1032,8 +1032,8 @@ fn hg_v016_schema_v5_mat_views_morphisms_drift_and_subgraph_integration() {
     };
     use std::collections::{BTreeMap, BTreeSet};
 
-    assert_eq!(SQLITE_SCHEMA_VERSION, "5");
-    let dir = make_temp_dir("hg_v016_schema_v5");
+    assert_eq!(SQLITE_SCHEMA_VERSION, "6");
+    let dir = make_temp_dir("hg_v017_schema_v6");
     let db_path = dir.join("index.db");
     write_file(
         &dir,
@@ -1048,7 +1048,20 @@ fn hg_v016_schema_v5_mat_views_morphisms_drift_and_subgraph_integration() {
             .get_meta("hg_sqlite_schema_version")
             .expect("meta")
             .as_deref(),
-        Some("5")
+        Some("6")
+    );
+    let legacy_ev_tbl: Option<i64> = db
+        .space_store()
+        .connection()
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'evidence_records'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    assert!(
+        legacy_ev_tbl.is_none(),
+        "legacy evidence_records table must not exist"
     );
     let sp = Id::new(codegraphen::sync::CODE_SPACE_ID).expect("space id");
 
@@ -1073,6 +1086,10 @@ fn hg_v016_schema_v5_mat_views_morphisms_drift_and_subgraph_integration() {
     assert_eq!(
         reach_view.exclude_target_contexts,
         vec![Id::new("context:test").expect("ctx")]
+    );
+    assert_eq!(
+        reach_view.exclude_target_cell_types,
+        vec!["code.unresolved"]
     );
     assert_eq!(reach_view.max_depth, 6);
     assert_eq!(reach_view.max_visited_per_source, Some(256));
@@ -1195,6 +1212,50 @@ fn hg_v016_schema_v5_mat_views_morphisms_drift_and_subgraph_integration() {
     assert_eq!(
         drift.obstructions[0].provenance.review_status,
         ReviewStatus::Unreviewed
+    );
+
+    // 5. Verify legacy `evidence_records` migrates into `hg_evidence` and is dropped on open.
+    drop(db);
+    {
+        let raw = rusqlite::Connection::open(&db_path).expect("raw open");
+        raw.execute_batch(
+            "CREATE TABLE evidence_records (
+                 evidence_id TEXT PRIMARY KEY,
+                 kind TEXT NOT NULL,
+                 subject_cell_id TEXT NOT NULL,
+                 target_cell_id TEXT,
+                 confidence REAL NOT NULL,
+                 source_uri TEXT NOT NULL,
+                 witness_json TEXT NOT NULL,
+                 recorded_at INTEGER NOT NULL
+             );
+             INSERT INTO evidence_records VALUES (
+                 'ev:legacy:mig', 'witness', 'fn:alpha', NULL, 0.75, 'legacy.json', '{\"ok\":true}', 42
+             );",
+        )
+        .expect("seed legacy evidence_records");
+    }
+    let reopened = CodeGraphDb::open(&db_path).expect("reopen migrated");
+    let has_legacy: Option<i64> = reopened
+        .space_store()
+        .connection()
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'evidence_records'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    assert!(
+        has_legacy.is_none(),
+        "legacy evidence_records must be dropped after migration"
+    );
+    assert!(
+        reopened
+            .list_all_evidence_records()
+            .expect("list all")
+            .iter()
+            .any(|r| r.evidence_id == "ev:legacy:mig"),
+        "expected migrated row in hg_evidence"
     );
     let _ = fs::remove_dir_all(dir);
 }

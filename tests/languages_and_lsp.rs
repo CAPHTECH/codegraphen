@@ -495,7 +495,7 @@ while True:
     );
     let ev_lsp: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM evidence_records WHERE kind = 'lsp'",
+            "SELECT COUNT(*) FROM hg_evidence WHERE kind = 'lsp'",
             [],
             |r| r.get(0),
         )

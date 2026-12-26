@@ -10,6 +10,7 @@ pub mod dynamic_evidence;
 pub(crate) mod dynamic_parse;
 pub mod error;
 pub mod federation;
+pub(crate) mod federation_manifest;
 pub mod format;
 pub mod hg_advanced;
 pub mod hg_math_cmd;

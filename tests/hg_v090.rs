@@ -653,6 +653,86 @@ fn noop_sync_registers_test_reach_view_on_upgraded_db() {
 }
 
 #[test]
+fn federation_manifest_dependency_gate_blocks_undeclared_crates() {
+    use higher_graphen_core::Id;
+
+    let dir = temp_dir("federation_manifest_gate");
+    let upstream = dir.join("upstream");
+    let downstream = dir.join("downstream");
+    let reg = AnalyzerRegistry::with_defaults();
+
+    write_file(
+        &upstream,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/mycore\", \"crates/mycli\"]\n",
+    );
+    write_file(
+        &upstream,
+        "crates/mycore/Cargo.toml",
+        "[package]\nname = \"mycore\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &upstream,
+        "crates/mycore/src/lib.rs",
+        "pub fn declared_api() -> i32 { 1 }\n",
+    );
+    write_file(
+        &upstream,
+        "crates/mycli/Cargo.toml",
+        "[package]\nname = \"mycli\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &upstream,
+        "crates/mycli/src/lib.rs",
+        "pub fn undeclared_cli_helper() -> i32 { 2 }\n",
+    );
+    write_file(
+        &upstream,
+        ".codegraphen.toml",
+        "[federation]\nlinked_repos = [\"../downstream\"]\n",
+    );
+
+    write_file(
+        &downstream,
+        "Cargo.toml",
+        "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmycore = { path = \"../upstream/crates/mycore\" }\n",
+    );
+    write_file(
+        &downstream,
+        "src/main.rs",
+        "use mycore::declared_api;\nfn undeclared_cli_helper() -> i32 { 9 }\npub fn run() -> i32 { declared_api() + undeclared_cli_helper() }\n",
+    );
+
+    sync_repository(&downstream, &downstream.join(".codegraphen/index.db"), &reg).unwrap();
+    let up_db_path = upstream.join(".codegraphen/index.db");
+    sync_repository(&upstream, &up_db_path, &reg).unwrap();
+
+    let sp = Id::new(codegraphen::sync::CODE_SPACE_ID).unwrap();
+    let up_db = CodeGraphDb::open(&up_db_path).unwrap();
+    let stored = up_db.space_store().list_morphisms(Some(&sp), None).unwrap();
+    let fed = stored
+        .iter()
+        .find(|m| m.id.as_str() == "morph:fed:downstream")
+        .expect("expected morph:fed:downstream");
+    assert!(
+        fed.cell_mapping
+            .keys()
+            .any(|k| k.as_str().contains("declared_api")),
+        "expected declared mycore symbol mapped: {:?}",
+        fed.cell_mapping
+    );
+    assert!(
+        fed.cell_mapping
+            .keys()
+            .all(|k| !k.as_str().contains("undeclared_cli_helper")),
+        "undeclared mycli symbol must be gated out by Cargo.toml deps: {:?}",
+        fed.cell_mapping
+    );
+
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
 fn mcp_keeps_20_tools_and_exposes_v090_fields() {
     let bin = env!("CARGO_BIN_EXE_codegraphen");
     let root = temp_dir("mcp_v090");
