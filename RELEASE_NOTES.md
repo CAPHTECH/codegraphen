@@ -1,5 +1,45 @@
 # Release Notes
 
+## v0.15.0
+
+Upgrades `codegraphen` to **`higher-graphen v0.17.0`** (SQLite Schema v6),
+eliminates unresolved-call noise from materialized test reachability, unifies
+evidence storage onto HigherGraphen's `hg_evidence` table, and tightens
+cross-repo federation with `Cargo.toml` manifest gating and comment-safe import
+indexing — with **zero new external dependencies**, MCP preset counts kept at
+**`core` = 6 / `full` = 20**, and **`ReviewStatus::Unreviewed`** strictly
+preserved.
+
+### Highlights
+
+1. **Exclude `code.unresolved` targets from `codegraphen:test_reach`**:
+   - Adopts `higher-graphen v0.17.0` Schema v6
+     `MaterializedReachSpec::with_excluded_target_cell_types` so
+     `codegraphen:test_reach` excludes `code.unresolved` from forward reach and
+     BFS visit budgets while keeping reverse adjacency for accurate invalidation.
+   - Auto-upgrades existing v5/v6 databases by checking
+     `exclude_target_cell_types_json` for `"code.unresolved"` during open/sync.
+   - Live impact on real repositories:
+     - `codegraphen`: `target_unresolved` rows **`25,496 (66.0%) → 0 (0.0%)`**,
+       real production reach **`13,153 → 36,824` (+180%)**.
+     - `higher-graphen`: total `hg_mat_reach` rows **`52,838 → 25,548`
+       (-51.6%)**, `target_unresolved` **`0 (0.0%)`**.
+2. **Unify `evidence_records` into `hg_evidence`**:
+   - Drops the sidecar `evidence_records` table and index from
+     `SIDECAR_SCHEMA_SQL`, migrates legacy rows automatically on open
+     (`migrate_legacy_evidence_records`), and routes all evidence reads/writes
+     through `hg_evidence` using `higher-graphen v0.17.0`'s `&self`
+     `upsert_evidence` and `list_all_evidence_records`.
+   - Removes raw SQL `load_all_evidence_records` from `src/assurance.rs`.
+3. **Manifest-gated, comment-safe cross-repo federation**:
+   - Adds `src/federation_manifest.rs` with `Cargo.toml` dependency gating,
+     comment-safe `FileImportIndex` (Rust `use` trees and inline qualified
+     paths, Python, JS/TS), and `manifest_fingerprint_part`.
+   - Shrinks `IGNORED_SHORT_NAMES` in `src/federation.rs` from 110 words to 10
+     boilerplate words while keeping undeclared crate hits at **`0`**
+     (`higher-graphen → codegraphen`: first sync **`0.076s`**, no-op sync
+     **`0.011s`**, **207** mapped symbols).
+
 ## v0.14.0
 
 Upgrades `codegraphen` to **`higher-graphen v0.16.0`** (SQLite Schema v5) and
