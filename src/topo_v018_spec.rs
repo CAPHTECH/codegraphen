@@ -328,6 +328,10 @@ pub struct CurvatureTopologyData {
     /// Optional note explaining Ollivier cap truncation or skip status.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ollivier_note: Option<String>,
+    /// Total count of edges with `primary < -CURVATURE_EPSILON` before `limit` truncation.
+    pub negative_edge_count: usize,
+    /// Total count of edges with `primary > CURVATURE_EPSILON` before `limit` truncation.
+    pub positive_edge_count: usize,
     /// Ranked negative-curvature bottleneck edges (`primary < -CURVATURE_EPSILON`, ascending).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub negative_bottlenecks: Vec<CurvatureEdgeMetric>,
@@ -425,6 +429,8 @@ pub struct TropicalTopologyData {
     /// Ordered edges along `critical_path_vertices` whose weights sum to `makespan`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub critical_path_edges: Vec<TropicalEdgeSchedule>,
+    /// Total count of sole-bottleneck edges before `limit` truncation (`0` when cyclic or empty).
+    pub sole_bottleneck_count: usize,
     /// Critical edges where `is_sole_bottleneck == true`, sorted by `(earliest_start, from, to)`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sole_bottlenecks: Vec<TropicalEdgeSchedule>,
@@ -446,6 +452,8 @@ pub struct TropicalTopologyData {
     /// Canonically rotated witness cycle for the overall maximum cycle mean.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bottleneck_cycle_nodes: Vec<String>,
+    /// Total count of cyclic strongly connected components before `limit` truncation (`0` when acyclic).
+    pub cyclic_scc_count: usize,
     /// Per-SCC Karp max cycle mean witnesses sorted by exact `RationalMean` descending.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scc_max_cycle_means: Vec<TropicalCycleMeanEntry>,
@@ -495,6 +503,7 @@ pub struct TropicalTopologyData {
 ///     On `CurvatureMethod::Forman`, `truncated` reflects ONLY triangle-cap (`> MAX_FORMAN_FACES`).
 /// - **Ranking & Determinism**:
 ///   - Primary score is `ollivier` for `CurvatureMethod::Ollivier`, else `forman`.
+///   - `negative_edge_count` and `positive_edge_count` record pre-truncation totals.
 ///   - `negative_bottlenecks`: edges with `primary < -CURVATURE_EPSILON`, sorted ascending by
 ///     `(primary, from, to)`, truncated to `req.limit`.
 ///   - `positive_cores`: edges with `primary > CURVATURE_EPSILON`, sorted descending by
@@ -529,7 +538,8 @@ pub trait CurvatureAnalyzer {
 ///   - `acyclic = true`, `makespan = Some(dag.makespan)`, `cyclic_reason = None`.
 ///   - Extract one deterministic critical path `(critical_path_vertices, critical_path_edges)`
 ///     whose edge weights sum exactly to `makespan`, with lexicographic tie-breaking.
-///   - Populate `sole_bottlenecks` with all edges where `BottleneckSensitivity::is_sole_bottleneck`
+///   - Populate `sole_bottleneck_count` with the total count before truncation and
+///     `sole_bottlenecks` with all edges where `BottleneckSensitivity::is_sole_bottleneck`
 ///     is `true`, sorted by `(earliest_start, from, to)`, truncated to `req.limit` (`truncated = true`
 ///     when truncated).
 ///   - Populate `node_slacks` sorted by `(total_float asc, !is_critical, node_id asc)`,
@@ -538,9 +548,9 @@ pub trait CurvatureAnalyzer {
 ///   - Never return `Err` merely because the dependency graph contains cycles.
 ///   - Set `acyclic = false`, `makespan = None`, `cyclic_reason = Some(...)`,
 ///     exact `lambda_max_{numerator,denominator,f64}`, canonically rotated `bottleneck_cycle_nodes`,
-///     and per-SCC `scc_max_cycle_means` sorted by exact `RationalMean` descending (tie-broken
-///     by descending SCC size then lexicographic `component_nodes`), truncated to `req.limit`
-///     (`truncated = true` when truncated).
+///     pre-truncation `cyclic_scc_count`, and per-SCC `scc_max_cycle_means` sorted by exact
+///     `RationalMean` descending (tie-broken by descending SCC size then lexicographic
+///     `component_nodes`), truncated to `req.limit` (`truncated = true` when truncated).
 /// - **Determinism**:
 ///   - Output MUST be invariant to input ordering of `snapshot.vertices` and `snapshot.edges`.
 pub trait TropicalAnalyzer {

@@ -307,8 +307,8 @@ fn format_curvature_summary(data: &CurvatureTopologyData) -> String {
         data.vertex_count,
         data.edge_count,
         data.face_count,
-        data.negative_bottlenecks.len(),
-        data.positive_cores.len()
+        data.negative_edge_count,
+        data.positive_edge_count
     );
     if let (Some(mn), Some(mx)) = (data.forman_min, data.forman_max) {
         out.push_str(&format!(" | F=[{mn:.2}..{mx:.2}]"));
@@ -375,7 +375,7 @@ fn format_tropical_summary(data: &TropicalTopologyData) -> String {
             data.granularity,
             data.weight_mode,
             data.critical_path_vertices.len(),
-            data.sole_bottlenecks.len(),
+            data.sole_bottleneck_count,
             data.vertex_count,
             data.edge_count
         )
@@ -390,9 +390,7 @@ fn format_tropical_summary(data: &TropicalTopologyData) -> String {
         };
         format!(
             "tropical({}, {}) cyclic ({} SCCs) | critical path unavailable | lambda_max={mean_str}",
-            data.granularity,
-            data.weight_mode,
-            data.scc_max_cycle_means.len()
+            data.granularity, data.weight_mode, data.cyclic_scc_count
         )
     }
 }

@@ -471,7 +471,10 @@ pub fn contract_tropical_diamond_coupling_vs_unit<A: TropicalAnalyzer>(analyzer:
 
     let rep_lim = trop_ok(analyzer, s, TropicalWeightMode::Coupling, 1);
     assert!(
-        rep_lim.truncated && rep_lim.node_slacks.len() == 1 && rep_lim.sole_bottlenecks.len() == 1
+        rep_lim.truncated
+            && rep_lim.sole_bottleneck_count == 2
+            && rep_lim.node_slacks.len() == 1
+            && rep_lim.sole_bottlenecks.len() == 1
     );
 }
 
@@ -534,7 +537,11 @@ pub fn contract_tropical_cyclic_karp_fallback<A: TropicalAnalyzer>(analyzer: &A)
         trop_ok(analyzer, rev_snap(&s), TropicalWeightMode::Coupling, 10)
     );
     let rep_lim = trop_ok(analyzer, s, TropicalWeightMode::Coupling, 1);
-    assert!(rep_lim.truncated && rep_lim.scc_max_cycle_means.len() == 1);
+    assert!(
+        rep_lim.truncated
+            && rep_lim.cyclic_scc_count == 2
+            && rep_lim.scc_max_cycle_means.len() == 1
+    );
     assert_eq!(
         (
             rep_lim.scc_max_cycle_means[0].numerator,
@@ -594,6 +601,10 @@ pub fn assert_curvature_invariants<A: CurvatureAnalyzer>(
     );
     assert!(rep.face_count <= MAX_FORMAN_FACES);
     assert!(rep.negative_bottlenecks.len() <= limit && rep.positive_cores.len() <= limit);
+    assert!(
+        rep.negative_edge_count >= rep.negative_bottlenecks.len()
+            && rep.positive_edge_count >= rep.positive_cores.len()
+    );
     assert!((MIN_OLLIVIER_MAX_NODES..=MAX_OLLIVIER_MAX_NODES).contains(&rep.ollivier_max_nodes));
     assert!(rep.ollivier_nodes <= rep.ollivier_max_nodes);
     for e in rep
@@ -637,6 +648,9 @@ pub fn assert_tropical_invariants<A: TropicalAnalyzer>(
     assert!(rep.sole_bottlenecks.len() <= limit && rep.scc_max_cycle_means.len() <= limit);
 
     if rep.acyclic {
+        assert!(
+            rep.cyclic_scc_count == 0 && rep.sole_bottleneck_count >= rep.sole_bottlenecks.len()
+        );
         let mk = must_some(rep.makespan, "acyclic report must carry makespan");
         assert!(mk >= 0 && rep.cyclic_reason.is_none() && rep.scc_max_cycle_means.is_empty());
         if mk > 0 {
@@ -657,6 +671,11 @@ pub fn assert_tropical_invariants<A: TropicalAnalyzer>(
             .iter()
             .all(|s| s.is_sole_bottleneck && s.is_critical));
     } else {
+        assert!(
+            rep.sole_bottleneck_count == 0
+                && rep.cyclic_scc_count >= rep.scc_max_cycle_means.len()
+                && rep.cyclic_scc_count > 0
+        );
         assert!(rep.makespan.is_none() && rep.cyclic_reason.is_some());
         let num = must_some(rep.lambda_max_numerator, "cyclic lambda_max numerator");
         let den = must_some(rep.lambda_max_denominator, "cyclic lambda_max denominator");

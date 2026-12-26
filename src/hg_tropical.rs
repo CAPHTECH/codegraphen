@@ -50,6 +50,7 @@ impl TropicalAnalyzer for DefaultTropicalAnalyzer {
                 makespan: Some(0),
                 critical_path_vertices: Vec::new(),
                 critical_path_edges: Vec::new(),
+                sole_bottleneck_count: 0,
                 sole_bottlenecks: Vec::new(),
                 node_slacks: Vec::new(),
                 cyclic_reason: None,
@@ -57,6 +58,7 @@ impl TropicalAnalyzer for DefaultTropicalAnalyzer {
                 lambda_max_denominator: None,
                 lambda_max_f64: None,
                 bottleneck_cycle_nodes: Vec::new(),
+                cyclic_scc_count: 0,
                 scc_max_cycle_means: Vec::new(),
                 truncated: false,
             });
@@ -270,7 +272,8 @@ fn build_acyclic_report(
             .then_with(|| a.from.cmp(&b.from))
             .then_with(|| a.to.cmp(&b.to))
     });
-    let sole_truncated = sole_bottlenecks.len() > req.limit;
+    let sole_bottleneck_count = sole_bottlenecks.len();
+    let sole_truncated = sole_bottleneck_count > req.limit;
     sole_bottlenecks.truncate(req.limit);
 
     let mut node_slacks = Vec::with_capacity(scoped.vertices.len());
@@ -309,6 +312,7 @@ fn build_acyclic_report(
         makespan: Some(dag.makespan),
         critical_path_vertices,
         critical_path_edges,
+        sole_bottleneck_count,
         sole_bottlenecks,
         node_slacks,
         cyclic_reason: None,
@@ -316,6 +320,7 @@ fn build_acyclic_report(
         lambda_max_denominator: None,
         lambda_max_f64: None,
         bottleneck_cycle_nodes: Vec::new(),
+        cyclic_scc_count: 0,
         scc_max_cycle_means: Vec::new(),
         truncated: sole_truncated || slacks_truncated,
     })
@@ -445,13 +450,13 @@ fn build_cyclic_report(
             .then_with(|| a.1.component_nodes.cmp(&b.1.component_nodes))
     });
 
-    let truncated = ranked_sccs.len() > req.limit;
+    let cyclic_scc_count = ranked_sccs.len();
+    let truncated = cyclic_scc_count > req.limit;
     ranked_sccs.truncate(req.limit);
     let scc_max_cycle_means = ranked_sccs.into_iter().map(|(_, e)| e).collect();
 
     let cyclic_reason = Some(format!(
-        "dependency graph contains {} cyclic SCC(s); DAG critical path is undefined",
-        karp.component_results.len()
+        "dependency graph contains {cyclic_scc_count} cyclic SCC(s); DAG critical path is undefined"
     ));
 
     Ok(TropicalTopologyData {
@@ -463,6 +468,7 @@ fn build_cyclic_report(
         makespan: None,
         critical_path_vertices: Vec::new(),
         critical_path_edges: Vec::new(),
+        sole_bottleneck_count: 0,
         sole_bottlenecks: Vec::new(),
         node_slacks: Vec::new(),
         cyclic_reason,
@@ -470,6 +476,7 @@ fn build_cyclic_report(
         lambda_max_denominator: karp.lambda_max.map(RationalMean::denominator),
         lambda_max_f64: karp.lambda_max_f64,
         bottleneck_cycle_nodes,
+        cyclic_scc_count,
         scc_max_cycle_means,
         truncated,
     })

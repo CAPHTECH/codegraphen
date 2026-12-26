@@ -86,6 +86,8 @@ impl CurvatureAnalyzer for DefaultCurvatureAnalyzer {
                 ollivier_all_converged: None,
                 ollivier_max_marginal_error: None,
                 ollivier_note: None,
+                negative_edge_count: 0,
+                positive_edge_count: 0,
                 negative_bottlenecks: Vec::new(),
                 positive_cores: Vec::new(),
                 truncated: false,
@@ -125,7 +127,7 @@ impl CurvatureAnalyzer for DefaultCurvatureAnalyzer {
             },
         };
 
-        let (negative_bottlenecks, positive_cores) = rank_edges(
+        let ranked = rank_edges(
             &complex,
             req.method,
             &forman.scores,
@@ -154,8 +156,10 @@ impl CurvatureAnalyzer for DefaultCurvatureAnalyzer {
             ollivier_all_converged: ollivier.all_converged,
             ollivier_max_marginal_error: ollivier.max_marginal_error,
             ollivier_note: ollivier.note,
-            negative_bottlenecks,
-            positive_cores,
+            negative_edge_count: ranked.negative_count,
+            positive_edge_count: ranked.positive_count,
+            negative_bottlenecks: ranked.negative,
+            positive_cores: ranked.positive,
             truncated,
         })
     }
@@ -529,6 +533,13 @@ fn run_bounded_ollivier(
     })
 }
 
+struct RankedCurvatureEdges {
+    negative_count: usize,
+    positive_count: usize,
+    negative: Vec<CurvatureEdgeMetric>,
+    positive: Vec<CurvatureEdgeMetric>,
+}
+
 fn rank_edges(
     complex: &ScopedComplex,
     method: CurvatureMethod,
@@ -536,7 +547,7 @@ fn rank_edges(
     ollivier_scores: &[Option<f64>],
     triangle_counts: &[usize],
     limit: usize,
-) -> (Vec<CurvatureEdgeMetric>, Vec<CurvatureEdgeMetric>) {
+) -> RankedCurvatureEdges {
     let mut neg: Vec<(f64, CurvatureEdgeMetric)> = Vec::new();
     let mut pos: Vec<(f64, CurvatureEdgeMetric)> = Vec::new();
 
@@ -561,6 +572,7 @@ fn rank_edges(
         }
     }
 
+    let negative_count = neg.len();
     neg.sort_by(|a, b| {
         a.0.total_cmp(&b.0)
             .then_with(|| a.1.from.cmp(&b.1.from))
@@ -568,6 +580,7 @@ fn rank_edges(
     });
     neg.truncate(limit);
 
+    let positive_count = pos.len();
     pos.sort_by(|a, b| {
         b.0.total_cmp(&a.0)
             .then_with(|| a.1.from.cmp(&b.1.from))
@@ -575,8 +588,10 @@ fn rank_edges(
     });
     pos.truncate(limit);
 
-    (
-        neg.into_iter().map(|(_, m)| m).collect(),
-        pos.into_iter().map(|(_, m)| m).collect(),
-    )
+    RankedCurvatureEdges {
+        negative_count,
+        positive_count,
+        negative: neg.into_iter().map(|(_, m)| m).collect(),
+        positive: pos.into_iter().map(|(_, m)| m).collect(),
+    }
 }

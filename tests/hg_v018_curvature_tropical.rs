@@ -140,6 +140,28 @@ fn multi_crate_curvature_bridge_vs_triangles_and_hodge_non_regression() {
     assert!(plain.contains("core:"));
     assert!(plain.contains("OR="));
 
+    // Truncated curvature summary preserves pre-truncation positive count
+    let curv_lim: Value = serde_json::from_str(&run_cli(
+        repo.path(),
+        &["--json", "topology", "curvature", "--limit", "1"],
+    ))
+    .expect("valid limited curvature json");
+    let pos_total = curv_lim["curvature"]["positive_edge_count"]
+        .as_u64()
+        .expect("pos_total");
+    assert!(pos_total >= 2);
+    assert_eq!(
+        curv_lim["curvature"]["positive_cores"]
+            .as_array()
+            .expect("cores")
+            .len(),
+        1
+    );
+    assert!(curv_lim["summary"]
+        .as_str()
+        .expect("summary")
+        .contains(&format!("pos={pos_total}")));
+
     // Bounded Ollivier-only JSON
     let or_json: Value = serde_json::from_str(&run_cli(
         repo.path(),
@@ -295,6 +317,25 @@ fn tropical_diamond_coupling_vs_unit_sole_bottlenecks_and_target_cone() {
     assert!(text.contains("[topology:tropical]"));
     assert!(text.contains("makespan=8"));
     assert!(text.contains("sole_bottleneck:"));
+
+    // Truncated acyclic summary preserves pre-truncation sole-bottleneck count
+    let lim_val: Value = serde_json::from_str(&run_cli(
+        repo.path(),
+        &["--json", "topology", "tropical", "--limit", "1"],
+    ))
+    .expect("valid limited tropical json");
+    assert_eq!(lim_val["tropical"]["sole_bottleneck_count"], 2);
+    assert_eq!(
+        lim_val["tropical"]["sole_bottlenecks"]
+            .as_array()
+            .expect("sb")
+            .len(),
+        1
+    );
+    assert!(lim_val["summary"]
+        .as_str()
+        .expect("summary")
+        .contains("sole_bottlenecks=2"));
 }
 
 #[test]
@@ -348,6 +389,25 @@ fn tropical_cyclic_files_gracefully_fall_back_to_karp_max_cycle_mean() {
     assert!(text.contains("[topology:tropical]"));
     assert!(text.contains("cyclic"));
     assert!(text.contains("scc#1"));
+
+    // Truncated cyclic summary preserves pre-truncation SCC count
+    let lim_val: Value = serde_json::from_str(&run_cli(
+        repo.path(),
+        &["--json", "topology", "tropical", "--limit", "1"],
+    ))
+    .expect("valid limited cyclic tropical json");
+    assert_eq!(lim_val["tropical"]["cyclic_scc_count"], 2);
+    assert_eq!(
+        lim_val["tropical"]["scc_max_cycle_means"]
+            .as_array()
+            .expect("sccs")
+            .len(),
+        1
+    );
+    assert!(lim_val["summary"]
+        .as_str()
+        .expect("summary")
+        .contains("cyclic (2 SCCs)"));
 }
 
 #[test]
