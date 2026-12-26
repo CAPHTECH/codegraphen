@@ -1,5 +1,31 @@
 # Release Notes
 
+## v0.17.0 (2026-12-26)
+
+Adds first-class path/slice scoping (`--path <GLOB>`, `--scope-mode intersecting|closed`)
+to `cycles`, `audit`, invariants, and MCP tools (`paths` / `scope_mode` in both
+`full` and `core` presets), replaces global-first truncation with scoped
+Tarjan+Johnson cycle enumeration, and introduces file-witnessed
+`layer_order_violations` for brownfield and non-Cargo repositories — promoting
+`globset = "0.4"` from a transitive dependency of `ignore` to a direct
+dependency (no new crates in the dependency graph), keeping MCP preset counts at
+**`core` = 6 / `full` = 20**, and strictly preserving
+**`ReviewStatus::Unreviewed`**.
+
+### Highlights
+
+1. **Path & Slice Scoping for CLI & MCP (CAPHTECH/codegraphen#26, PR #27)**:
+   - Adds repeatable `--path <GLOB>` and `--scope-mode intersecting|closed` to `cycles` and `audit` (plus scoped invariant evaluation), enabling targeted architectural gates on a single module slice without whole-repo noise.
+   - Exposes `paths` and `scope_mode` parameters on the corresponding MCP tools across both `full` and `core` presets while keeping preset tool counts unchanged (`core` = 6 / `full` = 20).
+   - Provides native `--path` flag compatibility for BoDD's `verify_boundary.sh` workflow.
+2. **Scoped Tarjan+Johnson Cycle Enumeration (CAPHTECH/codegraphen#26, PR #27)**:
+   - Evaluates strongly connected components (Tarjan) and elementary cycles (Johnson) directly within the scoped subgraph instead of filtering globally truncated results, preventing `--max-cycles` false negatives when unrelated cycles exist outside the requested slice.
+3. **File-Witnessed `layer_order_violations` & Scoped `audit` / Invariants (CAPHTECH/codegraphen#26, PR #27)**:
+   - Computes file-witnessed `layer_order_violations` so `audit --fail-on-layer-violation` works accurately on brownfield and non-Cargo repositories as well as Cargo workspaces.
+   - Scopes `audit` summaries, evidence/assurance reporting, and cut/dual-graph invariants consistently to the selected `--path` slice and `--scope-mode`.
+   - Implements the path-scoping boundary and engines via BoDD (`src/scope_spec.rs`, `src/scope_impl.rs`, `src/scope_impl_cycles.rs`, `src/scope_conformance*.rs`) and splits oversized modules to keep CI quality gates green.
+   - Promotes `globset = "0.4"` (already present transitively via `ignore`) to a direct dependency in `Cargo.toml`.
+
 ## v0.16.0
 
 Adds CI/gate-friendly non-zero exit flags, fail-closed stdlib side-effect sink
