@@ -1,5 +1,44 @@
 # Release Notes
 
+## v0.14.0
+
+Upgrades `codegraphen` to **`higher-graphen v0.16.0`** (SQLite Schema v5) and
+moves core assurance, test-reachability caching, cross-repo morphism drift,
+and local topology subgraph extraction onto HigherGraphen primitives — with
+**zero new external dependencies**, MCP preset counts kept at **`core` = 6 /
+`full` = 20**, and **`ReviewStatus::Unreviewed`** strictly preserved.
+
+### Highlights
+
+1. **Assurance lattice delegation & 3-state watermark freshness**:
+   - Delegates `src/assurance.rs` tier/freshness/violation evaluation to
+     `higher-graphen-evidence::ledger::evaluate_assurance`.
+   - Preserves `SymbolFreshFileChanged` as `FreshnessState::ContextChanged`
+     via `WatermarkRole::ContextHint` (still fail-closed, never auto-accepted).
+2. **Materialized test reachability via `hg_mat_views` / `hg_mat_reach`**:
+   - Replaces the hand-rolled `dbsp_test_reach` table and BFS/delta code
+     (`-185` LOC in `src/storage.rs`) with Schema v5 view
+     `codegraphen:test_reach` (priority `calls`, `source_context_id =
+     context:test`, `source_cell_types = [code.function, code.method]`,
+     `exclude_target_contexts = [context:test]`, `max_depth = 6`,
+     `max_visited_per_source = 256`).
+   - Automatically registers `codegraphen:test_reach` and drops legacy
+     `dbsp_test_reach` on v4 → v5 upgraded databases even during no-op syncs.
+3. **Persistent cross-repo federation (`hg_morphisms`) & functorial drift**:
+   - Persists `morph:fed:*` morphisms in `hg_morphisms` during `sync`
+     (removing stale entries when `[federation] linked_repos` changes) and
+     runs read-only `detect_functorial_drift` inside `diff-impact` to surface
+     `functorial_asymmetric_drift` obstructions and
+     `federated_downstream_update` completion candidates (`Unreviewed`).
+   - Uses a single bulk short-name index and WAL-aware `fed_sync_fingerprint`
+     to keep federation sync fast (`higher-graphen → codegraphen`: first sync
+     `4.72s → 0.066s`, no-op sync `4.54s → 0.012s`) while filtering trait-impl
+     and generic short-name collisions.
+4. **Bounded k-hop subgraph extraction in `topology`**:
+   - Replaces full-table `calls` scans in `topology` (`sheaf`, `dowker`,
+     `egraph`, `dbsp`) with `extract_k_hop_store_in` (`src/hg_math_extract.rs`),
+     isolating `target` neighborhoods and propagating `truncated`.
+
 ## v0.13.0
 
 Evolution ABCD release adding symbol-scoped contract drift hashing, SQL/Config
