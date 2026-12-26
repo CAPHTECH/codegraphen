@@ -1,5 +1,5 @@
 //! Per-symbol assurance heatmap computed from persisted `evidence_records`
-//! and materialized `dbsp_test_reach` without forging `ReviewStatus::Accepted`.
+//! and materialized `hg_mat_reach` (`codegraphen:test_reach`) without forging `ReviewStatus::Accepted`.
 
 use crate::error::Result;
 use crate::model::{EvidenceRecord, EvidenceSummaryReport};
@@ -10,7 +10,7 @@ use crate::xiryu_contract::{target_code_freshness, CodeFreshness, TargetHashCach
 use higher_graphen_core::{Confidence, Id};
 use higher_graphen_evidence::ledger::{
     evaluate_assurance, AssuranceEvalConfig, AssuranceSubject, AssuranceTier as HgAssuranceTier,
-    EvidenceVerdict, LedgerEvidenceRecord, VerificationScope, Watermark,
+    EvidenceVerdict, FreshnessState, LedgerEvidenceRecord, VerificationScope, Watermark,
 };
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,7 @@ const MAX_HEATMAP_ENTRIES: usize = 10;
 pub enum AssuranceTier {
     /// No fresh proof, dynamic hit, or reaching unit test observed.
     Unverified,
-    /// Reached by at least one test in materialized `dbsp_test_reach`.
+    /// Reached by at least one test in materialized `hg_mat_reach` (`codegraphen:test_reach`).
     UnitTested,
     /// Observed by fresh dynamic coverage (`lcov`/`coverage` with `hits > 0`) or execution `trace`.
     Executed,
@@ -70,7 +70,7 @@ pub struct AssuranceCounts {
     pub bounded_check: usize,
     /// Symbols observed by fresh dynamic execution (`lcov`, `coverage`, `trace`).
     pub executed: usize,
-    /// Symbols reached by at least one test via `dbsp_test_reach`.
+    /// Symbols reached by at least one test via `hg_mat_reach` (`codegraphen:test_reach`).
     pub unit_tested: usize,
     /// Symbols with no valid proof, dynamic hit, or reaching unit test.
     pub unverified: usize,
@@ -161,7 +161,10 @@ pub fn compute_assurance_heatmap(
     };
 
     let callables = load_prod_callables(conn, sp_pk)?;
-    let tested_pks = load_tested_pks(conn)?;
+    let space_id = Id::new(CODE_SPACE_ID)?;
+    let tested_ids = db
+        .space_store()
+        .list_materialized_reach_targets(&space_id, crate::storage::TEST_REACH_VIEW_ID)?;
     let records = load_all_evidence_records(conn)?;
 
     let needs_files = records
@@ -172,7 +175,6 @@ pub fn compute_assurance_heatmap(
     } else {
         (BTreeMap::new(), None)
     };
-    let space_id = Id::new(CODE_SPACE_ID)?;
     let mut hash_cache = TargetHashCache::default();
     let mut subject_specs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut ledger_records = Vec::with_capacity(records.len());
@@ -191,7 +193,8 @@ pub fn compute_assurance_heatmap(
 
     let subjects: Vec<AssuranceSubject> = callables
         .iter()
-        .filter_map(|(cell_pk, cell_id, label, rel_path)| {
+        .filter_map(|(_cell_pk, cell_id, label, rel_path)| {
+            let cid = Id::new(cell_id).ok()?;
             let mut scope_ids = Vec::new();
             if !rel_path.is_empty() {
                 if let Ok(fid) = Id::new(format!("file:{rel_path}")) {
@@ -206,9 +209,9 @@ pub fn compute_assurance_heatmap(
                 }
             }
             Some(AssuranceSubject {
-                cell_id: Id::new(cell_id).ok()?,
+                static_tested: tested_ids.contains(&cid),
+                cell_id: cid,
                 label: label.clone(),
-                static_tested: tested_pks.contains(cell_pk),
                 scope_ids,
             })
         })
@@ -217,7 +220,10 @@ pub fn compute_assurance_heatmap(
         .into_iter()
         .map(|(_, cid, _, rp)| (cid, rp))
         .collect();
-    let current_digests = BTreeMap::from([("fresh".to_owned(), "ok".to_owned())]);
+    let current_digests = BTreeMap::from([
+        ("required".to_owned(), "ok".to_owned()),
+        ("file_ctx".to_owned(), "ok".to_owned()),
+    ]);
     let report = evaluate_assurance(
         &subjects,
         &ledger_records,
@@ -377,13 +383,6 @@ fn load_prod_callables(
         .map_err(Into::into)
 }
 
-fn load_tested_pks(conn: &rusqlite::Connection) -> Result<BTreeSet<i64>> {
-    let mut stmt = conn.prepare("SELECT DISTINCT target_pk FROM dbsp_test_reach")?;
-    let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
-    rows.collect::<rusqlite::Result<BTreeSet<_>>>()
-        .map_err(Into::into)
-}
-
 fn load_all_evidence_records(conn: &rusqlite::Connection) -> Result<Vec<EvidenceRecord>> {
     let mut stmt = conn.prepare(
         "SELECT evidence_id, kind, subject_cell_id, target_cell_id, confidence, source_uri, witness_json, recorded_at
@@ -411,12 +410,10 @@ fn push_ledger(
     out: &mut Vec<LedgerEvidenceRecord>,
     space_id: &Id,
     rec: &EvidenceRecord,
-    evidence_id: &str,
-    subject_id: &str,
-    verdict: EvidenceVerdict,
-    scope: VerificationScope,
+    target: (&str, &str),
+    outcome: (EvidenceVerdict, VerificationScope),
     conf: Confidence,
-    fresh: bool,
+    freshness: FreshnessState,
     obs_count: Option<u64>,
     prop_scopes: Vec<Id>,
 ) {
@@ -425,25 +422,31 @@ fn push_ledger(
     } else {
         rec.source_uri.as_str()
     };
-    let (Ok(subj), Ok(wm)) = (
-        Id::new(subject_id),
-        Watermark::new("fresh", if fresh { "ok" } else { "stale" }),
-    ) else {
+    let Ok(subj) = Id::new(target.1) else {
+        return;
+    };
+    let Ok(watermarks) = (match freshness {
+        FreshnessState::Stale => Watermark::new("required", "stale").map(|r| vec![r]),
+        FreshnessState::Fresh => Watermark::new("required", "ok")
+            .and_then(|r| Watermark::context_hint("file_ctx", "ok").map(|c| vec![r, c])),
+        FreshnessState::ContextChanged => Watermark::new("required", "ok")
+            .and_then(|r| Watermark::context_hint("file_ctx", "changed").map(|c| vec![r, c])),
+    }) else {
         return;
     };
     if let Ok(mut lr) = LedgerEvidenceRecord::unreviewed(
-        evidence_id,
+        target.0,
         space_id.clone(),
         &rec.kind,
         subj,
-        verdict,
-        scope,
+        outcome.0,
+        outcome.1,
         conf,
         source_uri,
         rec.recorded_at,
     ) {
         lr = lr
-            .with_watermarks(vec![wm])
+            .with_watermarks(watermarks)
             .with_propagation_scopes(prop_scopes);
         if let Some(n) = obs_count {
             lr = lr.with_observation_count(n);
@@ -473,7 +476,7 @@ fn append_ledger_records(
         if w.schema == "xiryu-diff/v1" {
             return;
         }
-        let fresh = !is_xiryu_record_stale(db, indexed_files, repo_root, rec, &w, hash_cache);
+        let freshness = xiryu_record_freshness(db, indexed_files, repo_root, rec, &w, hash_cache);
         let mut prop_scopes = Vec::new();
         if let Some(sr) = resolve_spec_rel_path(indexed_files, repo_root, rec, &w) {
             subject_specs
@@ -484,7 +487,7 @@ fn append_ledger_records(
                 prop_scopes.push(sid);
             }
         }
-        let (verdict, scope) = match (w.status.as_str(), w.scope_kind.as_str()) {
+        let outcome = match (w.status.as_str(), w.scope_kind.as_str()) {
             ("VIOLATION", _) => (EvidenceVerdict::Violated, VerificationScope::Unspecified),
             ("VERIFIED", "unbounded_proof") => {
                 (EvidenceVerdict::Verified, VerificationScope::UnboundedProof)
@@ -498,12 +501,10 @@ fn append_ledger_records(
             out,
             space_id,
             rec,
-            &rec.evidence_id,
-            &rec.subject_cell_id,
-            verdict,
-            scope,
+            (&rec.evidence_id, &rec.subject_cell_id),
+            outcome,
             conf,
-            fresh,
+            freshness,
             None,
             prop_scopes,
         );
@@ -518,16 +519,16 @@ fn append_ledger_records(
         .into_iter()
         .enumerate()
         {
+            let ev_id = format!("{}#{i}", rec.evidence_id);
+            let outcome = (EvidenceVerdict::Observed, VerificationScope::ExecutionTrace);
             push_ledger(
                 out,
                 space_id,
                 rec,
-                &format!("{}#{i}", rec.evidence_id),
-                &cid,
-                EvidenceVerdict::Observed,
-                VerificationScope::ExecutionTrace,
+                (&ev_id, &cid),
+                outcome,
                 conf,
-                true,
+                FreshnessState::Fresh,
                 Some(1),
                 Vec::new(),
             );
@@ -549,47 +550,57 @@ fn append_ledger_records(
             exp,
             hash_cache,
         );
+        let state = if fresh {
+            FreshnessState::Fresh
+        } else {
+            FreshnessState::Stale
+        };
+        let outcome = (
+            EvidenceVerdict::Observed,
+            VerificationScope::CoverageSnapshot,
+        );
         push_ledger(
             out,
             space_id,
             rec,
-            &rec.evidence_id,
-            &rec.subject_cell_id,
-            EvidenceVerdict::Observed,
-            VerificationScope::CoverageSnapshot,
+            (&rec.evidence_id, &rec.subject_cell_id),
+            outcome,
             conf,
-            fresh,
+            state,
             Some(hits),
             Vec::new(),
         );
     }
 }
 
-fn is_xiryu_record_stale(
+fn xiryu_record_freshness(
     db: &CodeGraphDb,
     indexed_files: &BTreeMap<String, IndexedFileRecord>,
     repo_root: Option<&str>,
     rec: &EvidenceRecord,
     witness: &XiryuWitness,
     hash_cache: &mut TargetHashCache,
-) -> bool {
+) -> FreshnessState {
     if check_stale(indexed_files, repo_root, rec, witness).is_some() {
-        return true;
+        return FreshnessState::Stale;
     }
     if let Some(expected_spec_sha) = witness.spec_sha256.as_deref() {
         let Some(rel) = resolve_spec_rel_path(indexed_files, repo_root, rec, witness) else {
-            return true;
+            return FreshnessState::Stale;
         };
-        let actual_sha = hash_cache.file_sha256(indexed_files, repo_root, &rel);
-        if actual_sha.as_deref() != Some(expected_spec_sha) {
-            return true;
+        if hash_cache
+            .file_sha256(indexed_files, repo_root, &rel)
+            .as_deref()
+            != Some(expected_spec_sha)
+        {
+            return FreshnessState::Stale;
         }
     }
     if witness.matched_ref.is_some()
         || witness.target_code_sha256.is_some()
         || witness.target_symbol_sha256.is_some()
     {
-        return target_code_freshness(
+        return match target_code_freshness(
             db,
             indexed_files,
             repo_root,
@@ -599,9 +610,13 @@ fn is_xiryu_record_stale(
             witness.target_symbol_sha256.as_deref(),
             witness.target_file_norm_sha256.as_deref(),
             hash_cache,
-        ) != CodeFreshness::Fresh;
+        ) {
+            CodeFreshness::Fresh => FreshnessState::Fresh,
+            CodeFreshness::SymbolFreshFileChanged => FreshnessState::ContextChanged,
+            CodeFreshness::Stale => FreshnessState::Stale,
+        };
     }
-    false
+    FreshnessState::Fresh
 }
 
 /// Builds `ReviewStatus::Unreviewed` completion candidates for custom `xiryu` obstructions.

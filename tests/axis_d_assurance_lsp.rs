@@ -1018,23 +1018,27 @@ fn n3_dynamic_coverage_and_trace_fail_closed() {
 }
 
 #[test]
-fn hg_v015_schema_v4_evidence_ledger_and_mat_view_integration() {
-    use higher_graphen_core::{Confidence, Id};
+fn hg_v016_schema_v5_mat_views_morphisms_drift_and_subgraph_integration() {
+    use higher_graphen_core::{Confidence, Id, Provenance, ReviewStatus, SourceKind, SourceRef};
     use higher_graphen_evidence::ledger::{
-        EvidenceQuery, EvidenceVerdict, LedgerEvidenceRecord, VerificationScope,
+        evaluate_record_freshness, is_record_fresh, AssuranceEvalConfig, EvidenceQuery,
+        EvidenceVerdict, FreshnessState, LedgerEvidenceRecord, VerificationScope, Watermark,
     };
-    use higher_graphen_store_sqlite::{MaterializedReachSpec, SQLITE_SCHEMA_VERSION};
+    use higher_graphen_reasoning::correspondence::{detect_functorial_drift, DriftDirection};
+    use higher_graphen_store_sqlite::SQLITE_SCHEMA_VERSION;
+    use higher_graphen_structure::morphism::{Morphism, MorphismType};
     use higher_graphen_structure::space::{
-        Cell, Incidence, IncidenceOrientation, SpacePatch, SpaceWriter,
+        extract_k_hop_store_in, Space, SpaceWriter, SubgraphExtractInput, TraversalDirection,
     };
+    use std::collections::{BTreeMap, BTreeSet};
 
-    assert_eq!(SQLITE_SCHEMA_VERSION, "4");
-    let dir = make_temp_dir("hg_v015_schema_v4");
+    assert_eq!(SQLITE_SCHEMA_VERSION, "5");
+    let dir = make_temp_dir("hg_v016_schema_v5");
     let db_path = dir.join("index.db");
     write_file(
         &dir,
         "src/lib.rs",
-        "pub fn alpha() {}\npub fn beta() { alpha(); }\n",
+        "pub fn alpha() {}\npub fn beta() { alpha(); }\n#[test]\nfn t_beta() { beta(); }\n",
     );
     sync_repository(&dir, &db_path, &AnalyzerRegistry::with_defaults()).expect("sync");
 
@@ -1044,21 +1048,64 @@ fn hg_v015_schema_v4_evidence_ledger_and_mat_view_integration() {
             .get_meta("hg_sqlite_schema_version")
             .expect("meta")
             .as_deref(),
-        Some("4")
+        Some("5")
     );
     let sp = Id::new(codegraphen::sync::CODE_SPACE_ID).expect("space id");
+
+    // 1. Verify `codegraphen:test_reach` is automatically registered with v0.16 view filters.
+    let views = db
+        .space_store()
+        .list_materialized_reach_views(&sp)
+        .expect("list views");
+    let reach_view = views
+        .iter()
+        .find(|v| v.view_id == codegraphen::storage::TEST_REACH_VIEW_ID)
+        .expect("test_reach view registered");
+    assert_eq!(reach_view.priority_relation_types, vec!["calls"]);
+    assert_eq!(
+        reach_view.source_context_id.as_ref().map(Id::as_str),
+        Some("context:test")
+    );
+    assert_eq!(
+        reach_view.source_cell_types,
+        vec!["code.function", "code.method"]
+    );
+    assert_eq!(
+        reach_view.exclude_target_contexts,
+        vec![Id::new("context:test").expect("ctx")]
+    );
+    assert_eq!(reach_view.max_depth, 6);
+    assert_eq!(reach_view.max_visited_per_source, Some(256));
+
+    let alpha_id = Id::new(find_cell_id(&db_path, "alpha")).expect("alpha id");
+    let test_id = Id::new(find_cell_id(&db_path, "t_beta")).expect("test id");
+    let reach_to_alpha = db
+        .space_store()
+        .query_materialized_reach_to_with_priority(
+            &sp,
+            codegraphen::storage::TEST_REACH_VIEW_ID,
+            &alpha_id,
+        )
+        .expect("reach to alpha");
+    assert_eq!(reach_to_alpha, vec![(test_id.clone(), 2, true)]);
+
+    // 2. Verify `hg_evidence` roundtrip + 3-state watermark freshness (ContextChanged fails closed).
     let ev = LedgerEvidenceRecord::unreviewed(
-        "ev:hg:v15",
+        "ev:hg:v16",
         sp.clone(),
         "xiryu",
-        Id::new("fn:alpha").expect("id"),
-        EvidenceVerdict::Observed,
-        VerificationScope::StaticReach,
+        alpha_id.clone(),
+        EvidenceVerdict::Verified,
+        VerificationScope::BoundedCheck,
         Confidence::new(0.9).expect("conf"),
         "specs/demo.xry",
         1,
     )
-    .expect("ev");
+    .expect("ev")
+    .with_watermarks(vec![
+        Watermark::new("required", "ok").expect("wm req"),
+        Watermark::context_hint("file_ctx", "changed").expect("wm ctx"),
+    ]);
     db.space_store_mut().upsert_evidence(&ev).expect("upsert");
     assert_eq!(
         db.space_store()
@@ -1067,53 +1114,87 @@ fn hg_v015_schema_v4_evidence_ledger_and_mat_view_integration() {
             .len(),
         1
     );
-
-    let spec = MaterializedReachSpec::new("hg_v15_reach", sp.clone(), 2)
-        .with_relation_types(vec!["calls".to_owned()]);
-    db.space_store_mut()
-        .register_materialized_reach_view(&spec)
-        .expect("register view");
-    let patch = SpacePatch::new(sp.clone())
-        .upsert_cell(Cell {
-            id: Id::new("cg:v15:a").expect("id"),
-            space_id: sp.clone(),
-            dimension: 0,
-            cell_type: "code.function".to_owned(),
-            label: Some("a".to_owned()),
-            provenance: None,
-            boundary: vec![],
-            coboundary: vec![],
-            context_ids: vec![],
-        })
-        .upsert_cell(Cell {
-            id: Id::new("cg:v15:b").expect("id"),
-            space_id: sp.clone(),
-            dimension: 0,
-            cell_type: "code.function".to_owned(),
-            label: Some("b".to_owned()),
-            provenance: None,
-            boundary: vec![],
-            coboundary: vec![],
-            context_ids: vec![],
-        })
-        .upsert_incidence(Incidence {
-            id: Id::new("cg:v15:e").expect("id"),
-            space_id: sp.clone(),
-            from_cell_id: Id::new("cg:v15:a").expect("id"),
-            to_cell_id: Id::new("cg:v15:b").expect("id"),
-            relation_type: "calls".to_owned(),
-            orientation: IncidenceOrientation::Directed,
-            weight: None,
-            provenance: None,
-        });
-    db.space_store_mut()
-        .apply_space_patch(patch)
-        .expect("apply patch");
+    let current = BTreeMap::from([
+        ("required".to_owned(), "ok".to_owned()),
+        ("file_ctx".to_owned(), "ok".to_owned()),
+    ]);
+    let cfg = AssuranceEvalConfig::default();
     assert_eq!(
-        db.space_store()
-            .query_materialized_reach_from(&sp, "hg_v15_reach", &Id::new("cg:v15:a").expect("id"))
-            .expect("query"),
-        vec![(Id::new("cg:v15:b").expect("id"), 1)]
+        evaluate_record_freshness(&ev, &current, &cfg),
+        FreshnessState::ContextChanged
+    );
+    assert!(!is_record_fresh(&ev, &current, &cfg));
+
+    // 3. Verify bounded k-hop subgraph extraction directly from SqliteSpaceStore.
+    let full_extract = extract_k_hop_store_in(
+        db.space_store(),
+        &SubgraphExtractInput::new(sp.clone())
+            .with_seed_cell_ids([alpha_id.clone()])
+            .with_relation_types(["calls"])
+            .expect("rels")
+            .in_direction(TraversalDirection::Both)
+            .with_max_depth(3)
+            .with_max_cells(16),
+    )
+    .expect("full extract");
+    assert!(!full_extract.truncated);
+    assert!(full_extract.admitted_cell_ids.contains(&alpha_id));
+    let capped_extract = extract_k_hop_store_in(
+        db.space_store(),
+        &SubgraphExtractInput::new(sp.clone())
+            .with_seed_cell_ids([alpha_id.clone()])
+            .with_relation_types(["calls"])
+            .expect("rels")
+            .in_direction(TraversalDirection::Both)
+            .with_max_depth(3)
+            .with_max_cells(1),
+    )
+    .expect("capped extract");
+    assert!(capped_extract.truncated);
+    assert_eq!(capped_extract.admitted_cell_ids.len(), 1);
+
+    // 4. Verify `hg_morphisms` persistence + `detect_functorial_drift` (Unreviewed invariant).
+    let spec_space = Id::new("space:spec:demo").expect("spec space");
+    db.space_store_mut()
+        .create_space(Space::new(spec_space.clone(), "Demo Spec"))
+        .expect("create spec space");
+    let spec_cell = Id::new("spec:alpha").expect("spec cell");
+    let prov = Provenance::new(
+        SourceRef::new(SourceKind::Code)
+            .with_uri("specs/demo.xry")
+            .expect("uri"),
+        Confidence::new(0.8).expect("conf"),
+    )
+    .with_review_status(ReviewStatus::Accepted);
+    let m = Morphism {
+        id: Id::new("morph:v16:demo").expect("mid"),
+        source_space_id: spec_space,
+        target_space_id: sp.clone(),
+        name: "demo-spec-code".to_owned(),
+        morphism_type: MorphismType::Custom("spec_code".to_owned()),
+        cell_mapping: BTreeMap::from([(spec_cell.clone(), alpha_id.clone())]),
+        relation_mapping: BTreeMap::new(),
+        preserved_invariant_ids: Vec::new(),
+        lost_structure: Vec::new(),
+        distortion: Vec::new(),
+        composable_with: Vec::new(),
+        provenance: prov.clone(),
+    };
+    db.space_store_mut().upsert_morphism(&m).expect("upsert m");
+    let listed = db
+        .space_store()
+        .list_morphisms(None, Some(&sp))
+        .expect("list m");
+    assert!(listed.iter().any(|x| x.id == m.id));
+    let drift = detect_functorial_drift(&m, &BTreeSet::from([spec_cell]), &BTreeSet::new(), &prov)
+        .expect("drift");
+    assert!(!drift.commutative);
+    assert_eq!(drift.findings.len(), 1);
+    assert_eq!(drift.findings[0].direction, DriftDirection::SourceOnly);
+    assert_eq!(drift.obstructions.len(), 1);
+    assert_eq!(
+        drift.obstructions[0].provenance.review_status,
+        ReviewStatus::Unreviewed
     );
     let _ = fs::remove_dir_all(dir);
 }
