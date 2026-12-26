@@ -196,6 +196,70 @@ impl CodeGraphDb {
         Ok(Self { store })
     }
 
+    /// Returns true when `codegraphen:test_reach` is registered in `hg_mat_views`.
+    #[must_use]
+    pub fn has_test_reach_view(&self, space_id: &Id) -> bool {
+        self.store
+            .connection()
+            .query_row(
+                "SELECT 1 FROM hg_mat_views v
+                 JOIN hg_spaces s ON s.space_pk = v.space_pk
+                 WHERE s.space_id = ?1 AND v.view_id = ?2
+                 LIMIT 1",
+                params![space_id.as_str(), TEST_REACH_VIEW_ID],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    /// Registers `codegraphen:test_reach` on upgraded databases where `hg_mat_views`
+    /// does not yet have it, dropping the legacy `dbsp_test_reach` table.
+    pub fn ensure_test_reach_view(&mut self, space_id: &Id) -> Result<bool> {
+        if self.has_test_reach_view(space_id) {
+            return Ok(false);
+        }
+        let sp = space_id.clone();
+        let inserted = self.store.with_transaction(|tx| {
+            let exists: Option<i64> = tx
+                .connection()
+                .query_row(
+                    "SELECT 1 FROM hg_mat_views v
+                     JOIN hg_spaces s ON s.space_pk = v.space_pk
+                     WHERE s.space_id = ?1 AND v.view_id = ?2
+                     LIMIT 1",
+                    params![sp.as_str(), TEST_REACH_VIEW_ID],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|err| {
+                    higher_graphen_core::CoreError::storage_failure(
+                        "check_mat_view",
+                        err.to_string(),
+                    )
+                })?;
+            if exists.is_some() {
+                return Ok(false);
+            }
+            let spec = test_reach_view_spec(&sp).map_err(|err| {
+                higher_graphen_core::CoreError::storage_failure("test_reach_spec", err.to_string())
+            })?;
+            tx.register_materialized_reach_view(&spec)?;
+            tx.connection()
+                .execute_batch("DROP TABLE IF EXISTS dbsp_test_reach;")
+                .map_err(|err| {
+                    higher_graphen_core::CoreError::storage_failure(
+                        "drop_legacy_dbsp_test_reach",
+                        err.to_string(),
+                    )
+                })?;
+            Ok(true)
+        })?;
+        Ok(inserted)
+    }
+
     /// Returns a shared reference to the underlying HigherGraphen [`SqliteSpaceStore`].
     #[must_use]
     pub fn space_store(&self) -> &SqliteSpaceStore {

@@ -479,7 +479,7 @@ fn federation_persists_hg_morphisms_and_detects_functorial_drift_in_diff_impact(
     write_file(
         &upstream,
         "crates/mycore/src/lib.rs",
-        "pub fn special_patch_api() -> i32 { 1 }\n",
+        "pub struct Wrap;\nimpl Wrap { pub fn is_empty(&self) -> bool { true } }\nimpl std::str::FromStr for Wrap { type Err = (); fn from_str(_: &str) -> Result<Self, ()> { Ok(Wrap) } }\npub fn special_patch_api() -> i32 { 1 }\n",
     );
     write_file(
         &upstream,
@@ -489,7 +489,7 @@ fn federation_persists_hg_morphisms_and_detects_functorial_drift_in_diff_impact(
     write_file(
         &downstream,
         "src/main.rs",
-        "use mycore::special_patch_api;\npub fn consumer() -> i32 { special_patch_api() }\n",
+        "use mycore::special_patch_api;\nstruct D;\nimpl D { fn is_empty(&self) -> bool { false } fn from_str(_: &str) {} }\npub fn consumer() -> i32 { let d = D; let _ = d.is_empty(); D::from_str(\"\"); special_patch_api() }\n",
     );
 
     // Sync downstream first so upstream sync persists `morph:fed:downstream`.
@@ -511,6 +511,30 @@ fn federation_persists_hg_morphisms_and_detects_functorial_drift_in_diff_impact(
             .any(|k| k.as_str().contains("special_patch_api")),
         "expected upstream cell mapping, got {:?}",
         fed.cell_mapping
+    );
+    assert!(
+        fed.cell_mapping
+            .keys()
+            .all(|k| !k.as_str().contains("is_empty") && !k.as_str().contains("from_str")),
+        "generic/trait methods must not be falsely mapped: {:?}",
+        fed.cell_mapping
+    );
+    let fp = up_db
+        .space_store()
+        .get_meta("fed_sync_fingerprint")
+        .unwrap()
+        .expect("expected fed_sync_fingerprint meta");
+    assert!(!fp.is_empty());
+    // Re-sync with no changes keeps fingerprint intact.
+    sync_repository(&upstream, &up_db_path, &reg).unwrap();
+    assert_eq!(
+        CodeGraphDb::open(&up_db_path)
+            .unwrap()
+            .space_store()
+            .get_meta("fed_sync_fingerprint")
+            .unwrap()
+            .as_deref(),
+        Some(fp.as_str())
     );
 
     let q = CodeGraphQuery::open(&up_db_path).unwrap();
@@ -587,6 +611,45 @@ fn federation_persists_hg_morphisms_and_detects_functorial_drift_in_diff_impact(
     );
 
     std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn noop_sync_registers_test_reach_view_on_upgraded_db() {
+    use higher_graphen_core::Id;
+
+    let root = temp_dir("ensure_test_reach");
+    let db_path = root.join(".codegraphen/index.db");
+    let reg = AnalyzerRegistry::with_defaults();
+    write_file(
+        &root,
+        "src/lib.rs",
+        "pub fn leaf() -> i32 { 1 }\n#[test]\nfn t_leaf() { assert_eq!(leaf(), 1); }\n",
+    );
+    sync_repository(&root, &db_path, &reg).unwrap();
+
+    let sp = Id::new(codegraphen::sync::CODE_SPACE_ID).unwrap();
+    {
+        let mut db = CodeGraphDb::open(&db_path).unwrap();
+        assert!(db.has_test_reach_view(&sp));
+        db.space_store_mut()
+            .remove_materialized_reach_view(&sp, codegraphen::storage::TEST_REACH_VIEW_ID)
+            .unwrap();
+        assert!(!db.has_test_reach_view(&sp));
+    }
+
+    // No-op sync with 0 changed files must re-register `codegraphen:test_reach`.
+    sync_repository(&root, &db_path, &reg).unwrap();
+    let db = CodeGraphDb::open(&db_path).unwrap();
+    assert!(db.has_test_reach_view(&sp));
+    assert!(
+        !db.space_store()
+            .list_materialized_reach_targets(&sp, codegraphen::storage::TEST_REACH_VIEW_ID)
+            .unwrap()
+            .is_empty(),
+        "expected populated hg_mat_reach after upgrade no-op sync"
+    );
+
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]

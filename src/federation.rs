@@ -14,13 +14,25 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 const FED_MORPH_PREFIX: &str = "morph:fed:";
+const FED_FINGERPRINT_META_KEY: &str = "fed_sync_fingerprint";
 
-const IGNORED_SHORT_NAMES: &[&str] = &[
-    "new", "get", "set", "id", "run", "len", "map", "fmt", "add", "ok", "err", "read", "open",
-    "load", "save", "init", "test", "main", "from", "into", "drop", "next", "push", "pop",
-    "insert", "remove", "delete", "update", "create", "build", "parse", "write", "close", "reset",
-    "clear", "count", "check", "apply", "clone", "default",
-];
+const IGNORED_SHORT_NAMES: &str = concat!(
+    "new get set id run len map fmt add ok err read open load save init test main from into ",
+    "drop next push pop insert remove delete update create build parse write close reset clear ",
+    "count check apply clone default is_empty as_str from_str to_string status output join empty ",
+    "filter path iter into_iter keys values contains extend retain drain split trim sort dedup ",
+    "first last take skip unwrap expect display format name kind label value error result report ",
+    "summary entry index items nodes edges cells lines bytes chars text data info meta config ",
+    "state mode role scope level score depth limit total valid exists finish start stop flush ",
+    "send recv poll wait lock unlock push_str",
+);
+
+fn is_ignored_short_name(name: &str) -> bool {
+    name.len() < 4
+        || IGNORED_SHORT_NAMES
+            .split_ascii_whitespace()
+            .any(|w| w.eq_ignore_ascii_case(name))
+}
 
 fn normalize_short_name(label: &str) -> &str {
     label.rsplit("::").next().unwrap_or(label).trim()
@@ -149,8 +161,11 @@ fn load_upstream_export_symbols(
     let mut out = Vec::new();
     for row in rows {
         let (cell_id, label, rel_path) = row?;
+        if label.contains('[') {
+            continue;
+        }
         let short = normalize_short_name(&label).to_owned();
-        if short.len() < 4 || IGNORED_SHORT_NAMES.contains(&short.to_ascii_lowercase().as_str()) {
+        if is_ignored_short_name(&short) {
             continue;
         }
         let crate_hint = rel_path
@@ -160,6 +175,54 @@ fn load_upstream_export_symbols(
         out.push((cell_id, short, crate_hint));
     }
     Ok(out)
+}
+
+fn file_stamp(path: &Path) -> (u64, u128) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return (0, 0);
+    };
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    (meta.len(), mtime)
+}
+
+fn compute_fed_fingerprint(repo_root: &Path, linked_repos: &[String]) -> String {
+    let mut parts = Vec::with_capacity(linked_repos.len());
+    for raw in linked_repos {
+        let root = resolve_linked_path(Some(repo_root), raw);
+        let db = file_stamp(&root.join(".codegraphen/index.db"));
+        let wal = file_stamp(&root.join(".codegraphen/index.db-wal"));
+        parts.push(format!("{raw}:{}:{}:{}:{}", db.0, db.1, wal.0, wal.1));
+    }
+    parts.join("|")
+}
+
+fn load_linked_short_name_index(linked_db: &CodeGraphDb) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let Ok(mut stmt) = linked_db.space_store().connection().prepare(
+        "SELECT c.cell_id, COALESCE(c.label, c.cell_id)
+         FROM hg_cells c
+         JOIN hg_spaces s ON s.space_pk = c.space_pk
+         WHERE s.space_id = 'space:codegraphen'
+         ORDER BY c.cell_id",
+    ) else {
+        return out;
+    };
+    let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+    else {
+        return out;
+    };
+    for (cell_id, label) in rows.flatten() {
+        let short = normalize_short_name(&label).to_owned();
+        if is_ignored_short_name(&short) {
+            continue;
+        }
+        out.entry(short).or_default().push(cell_id);
+    }
+    out
 }
 
 fn match_symbol_mapping(
@@ -205,13 +268,33 @@ fn match_symbol_mapping(
 }
 
 /// Returns true when at least one `morph:fed:*` row exists in `hg_morphisms` for `space_id`.
-pub(crate) fn has_federated_morphisms(db: &CodeGraphDb, space_id: &Id) -> bool {
+fn has_federated_morphisms(db: &CodeGraphDb, space_id: &Id) -> bool {
     db.space_store()
         .list_morphisms(Some(space_id), None)
         .is_ok_and(|ms| {
             ms.iter()
                 .any(|m| m.id.as_str().starts_with(FED_MORPH_PREFIX))
         })
+}
+
+/// Read-only check verifying persisted federated morphisms match current `linked_repos`
+/// and linked database file timestamps/sizes.
+pub(crate) fn federation_in_sync(
+    db: &CodeGraphDb,
+    space_id: &Id,
+    repo_root: &Path,
+    linked_repos: &[String],
+) -> bool {
+    if linked_repos.is_empty() {
+        return !has_federated_morphisms(db, space_id);
+    }
+    let expected = compute_fed_fingerprint(repo_root, linked_repos);
+    db.space_store()
+        .get_meta(FED_FINGERPRINT_META_KEY)
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some(expected.as_str())
 }
 
 /// Synchronizes persistent `morph:fed:*` [`Morphism`] rows in `hg_morphisms` for all
@@ -230,8 +313,16 @@ pub fn sync_federated_morphisms(
         .map(|m| m.id)
         .collect();
     if linked_repos.is_empty() {
+        let had_fp = db
+            .space_store()
+            .get_meta(FED_FINGERPRINT_META_KEY)?
+            .is_some_and(|v| !v.is_empty());
         for mid in existing {
             let _ = db.space_store_mut().remove_morphism(&mid)?;
+        }
+        if had_fp {
+            db.space_store_mut()
+                .set_meta(FED_FINGERPRINT_META_KEY, "")?;
         }
         return Ok(0);
     }
@@ -249,22 +340,45 @@ pub fn sync_federated_morphisms(
             continue;
         };
         let repo_name = repo_name_from_path(&linked_root, raw_repo);
+        let short_idx = load_linked_short_name_index(&linked_db);
+        let mut incoming_cache: BTreeMap<String, Vec<(String, Option<String>)>> = BTreeMap::new();
         let mut mapping: BTreeMap<Id, Id> = BTreeMap::new();
         let mut cache: BTreeMap<String, bool> = BTreeMap::new();
         for (cell_id, short, crate_hint) in &upstream {
+            let Some(hits) = short_idx.get(short) else {
+                continue;
+            };
+            let Ok(src_id) = Id::new(cell_id.clone()) else {
+                continue;
+            };
             let hints = crate_hint
                 .as_ref()
                 .map(|c| build_crate_hints(std::slice::from_ref(c)))
                 .unwrap_or_default();
-            match_symbol_mapping(
-                &linked_db,
-                &linked_root,
-                cell_id,
-                short,
-                &hints,
-                &mut cache,
-                &mut mapping,
-            );
+            'hits: for hit_id in hits {
+                let callers = incoming_cache.entry(hit_id.clone()).or_insert_with(|| {
+                    linked_db
+                        .load_typed_incoming(
+                            hit_id,
+                            &["calls", "possible_calls", "references", "implements_method"],
+                        )
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|(cid, _, _, _, rp, _, _, _, _)| (cid, rp))
+                        .collect()
+                });
+                for (cid, rel_path) in callers {
+                    if let Some(ref rp) = rel_path {
+                        if !file_mentions_crate(&linked_root, rp, &hints, &mut cache) {
+                            continue;
+                        }
+                    }
+                    if let Ok(dst_id) = Id::new(cid.clone()) {
+                        mapping.entry(src_id).or_insert(dst_id);
+                        break 'hits;
+                    }
+                }
+            }
         }
         if mapping.is_empty() {
             continue;
@@ -292,6 +406,9 @@ pub fn sync_federated_morphisms(
             let _ = db.space_store_mut().remove_morphism(&mid)?;
         }
     }
+    let fp = compute_fed_fingerprint(repo_root, linked_repos);
+    db.space_store_mut()
+        .set_meta(FED_FINGERPRINT_META_KEY, &fp)?;
     Ok(upserted)
 }
 
@@ -345,9 +462,11 @@ pub fn detect_federated_drift_obstructions(
         let mut mapping: BTreeMap<Id, Id> = BTreeMap::new();
         let mut cache: BTreeMap<String, bool> = BTreeMap::new();
         for (tid, lbl) in target_ids.iter().zip(target_labels.iter()) {
+            if lbl.contains('[') {
+                continue;
+            }
             let short = normalize_short_name(lbl);
-            if short.len() < 4 || IGNORED_SHORT_NAMES.contains(&short.to_ascii_lowercase().as_str())
-            {
+            if is_ignored_short_name(short) {
                 continue;
             }
             match_symbol_mapping(
@@ -426,7 +545,7 @@ pub fn find_federated_callers(
     let wanted_names: BTreeSet<String> = target_labels
         .iter()
         .map(|l| normalize_short_name(l).to_owned())
-        .filter(|n| n.len() >= 4 && !IGNORED_SHORT_NAMES.contains(&n.to_ascii_lowercase().as_str()))
+        .filter(|n| !is_ignored_short_name(n))
         .collect();
     if wanted_names.is_empty() {
         return Vec::new();
