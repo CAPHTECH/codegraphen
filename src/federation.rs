@@ -351,7 +351,7 @@ pub fn sync_federated_morphisms(
     for raw_repo in linked_repos {
         let linked_root = resolve_linked_path(Some(repo_root), raw_repo);
         let db_path = linked_root.join(".codegraphen/index.db");
-        if !db_path.is_file() {
+        if !crate::federation_discover::is_initialized_codegraphen_db_ro(&db_path) {
             continue;
         }
         let Ok(linked_db) = CodeGraphDb::open(&db_path) else {
@@ -485,7 +485,7 @@ pub fn detect_federated_drift_obstructions(
             continue;
         }
         let db_path = linked_root.join(".codegraphen/index.db");
-        if !db_path.is_file() {
+        if !crate::federation_discover::is_initialized_codegraphen_db_ro(&db_path) {
             continue;
         }
         let Ok(linked_db) = CodeGraphDb::open(&db_path) else {
@@ -591,7 +591,7 @@ pub fn find_federated_callers(
     for raw_repo in linked_repos {
         let linked_root = resolve_linked_path(repo_root, raw_repo);
         let db_path = linked_root.join(".codegraphen/index.db");
-        if !db_path.is_file() {
+        if !crate::federation_discover::is_initialized_codegraphen_db_ro(&db_path) {
             continue;
         }
         let Ok(linked_db) = CodeGraphDb::open(&db_path) else {
@@ -681,7 +681,7 @@ pub(crate) fn resolve_effective_linked_repos(
         push_unique(raw.clone());
     }
     if auto_discover {
-        for raw in crate::federation_manifest::discover_auto_linked_repos(repo_root) {
+        for raw in crate::federation_discover::discover_auto_linked_repos(repo_root) {
             push_unique(raw);
         }
     }

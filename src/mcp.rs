@@ -1062,7 +1062,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "codegraph_verify",
-            "description": "Verify forbidden or always_before call invariants.",
+            "description": "Verify forbidden or always_before invariants over call & boundary edges. Supports single symbols or multi-cell selectors (crate:<name>, context:*, path prefix, boundary:config:, boundary:db:, unresolved:*, stdlib side-effect sinks).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

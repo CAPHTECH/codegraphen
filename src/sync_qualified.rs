@@ -398,10 +398,11 @@ impl SymbolIndex {
 }
 
 pub(crate) fn is_external_stdlib_path(path: &str) -> bool {
-    matches!(path, "std" | "core" | "alloc")
-        || path.starts_with("std::")
-        || path.starts_with("core::")
-        || path.starts_with("alloc::")
+    let p = path.trim_start_matches("::");
+    matches!(p, "std" | "core" | "alloc")
+        || p.starts_with("std::")
+        || p.starts_with("core::")
+        || p.starts_with("alloc::")
 }
 
 pub(crate) fn is_stdlib_concrete_type(ty: &str) -> bool {
@@ -416,26 +417,16 @@ pub(crate) fn is_stdlib_concrete_type(ty: &str) -> bool {
             | "BTreeSet"
             | "Path"
             | "PathBuf"
-            | "File"
             | "OsStr"
             | "OsString"
             | "Duration"
-            | "Instant"
-            | "SystemTime"
             | "Option"
             | "Result"
-            | "BufReader"
-            | "BufWriter"
-            | "Command"
             | "Mutex"
             | "RwLock"
             | "Arc"
             | "Rc"
             | "Box"
-            | "Value"
-            | "Regex"
-            | "Client"
-            | "HeaderMap"
     )
 }
 
@@ -443,12 +434,13 @@ pub(crate) fn expand_leading_module_alias(
     name: &str,
     import_aliases: &BTreeMap<String, String>,
 ) -> String {
-    if let Some((first, rest)) = name.split_once("::") {
+    let stripped = name.trim_start_matches("::");
+    if let Some((first, rest)) = stripped.split_once("::") {
         if let Some(target) = import_aliases.get(first) {
             return format!("{target}::{rest}");
         }
     }
-    name.to_owned()
+    stripped.to_owned()
 }
 
 pub(crate) fn filter_prod_candidates<'a>(

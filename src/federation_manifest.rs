@@ -14,11 +14,7 @@ pub(crate) fn discover_upstream_crate_map(repo_root: &Path) -> BTreeMap<String, 
     if let Some(pkg) = parse_package_name(&content) {
         map.insert(String::new(), pkg);
     }
-    for member in parse_workspace_members(&content) {
-        let m_norm = member.trim_matches('/').to_owned();
-        if m_norm.is_empty() || m_norm.contains('*') {
-            continue;
-        }
+    for m_norm in crate::federation_discover::expand_workspace_member_dirs(repo_root, &content) {
         let m_toml = repo_root.join(&m_norm).join("Cargo.toml");
         if let Ok(m_content) = std::fs::read_to_string(&m_toml) {
             if let Some(pkg) = parse_package_name(&m_content) {
@@ -66,11 +62,7 @@ pub(crate) fn discover_downstream_deps(linked_root: &Path) -> Option<BTreeSet<St
     let content = std::fs::read_to_string(&root_toml).ok()?;
     let mut deps = BTreeSet::new();
     collect_deps_from_toml(&content, &mut deps);
-    for member in parse_workspace_members(&content) {
-        let m_norm = member.trim_matches('/');
-        if m_norm.is_empty() || m_norm.contains('*') {
-            continue;
-        }
+    for m_norm in crate::federation_discover::expand_workspace_member_dirs(linked_root, &content) {
         if let Ok(m_content) = std::fs::read_to_string(linked_root.join(m_norm).join("Cargo.toml"))
         {
             collect_deps_from_toml(&m_content, &mut deps);
@@ -402,7 +394,7 @@ fn parse_package_name(content: &str) -> Option<String> {
     None
 }
 
-fn parse_workspace_members(content: &str) -> Vec<String> {
+pub(crate) fn parse_workspace_members(content: &str) -> Vec<String> {
     let mut in_ws = false;
     let mut in_arr = false;
     let mut out = Vec::new();
@@ -480,7 +472,7 @@ fn insert_crate_variants(name: &str, out: &mut BTreeSet<String>) {
     }
 }
 
-fn extract_quoted_strings(text: &str, out: &mut Vec<String>) {
+pub(crate) fn extract_quoted_strings(text: &str, out: &mut Vec<String>) {
     let mut chars = text.chars();
     while let Some(c) = chars.next() {
         if c == '"' || c == '\'' {
@@ -506,139 +498,10 @@ fn is_builtin_root(norm: &str) -> bool {
     matches!(norm, "crate" | "self" | "super" | "std" | "core" | "alloc")
 }
 
-fn is_ident_byte(b: u8) -> bool {
+pub(crate) fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
 fn is_ident(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(is_ident_byte)
-}
-
-/// Discovers external sibling and `Cargo.toml` path-dependency repositories that
-/// already contain a `.codegraphen/index.db` (zero-config federation).
-pub(crate) fn discover_auto_linked_repos(repo_root: &Path) -> Vec<String> {
-    let Ok(root_canon) = repo_root.canonicalize() else {
-        return Vec::new();
-    };
-    let mut found: BTreeMap<std::path::PathBuf, String> = BTreeMap::new();
-
-    // 1. External `path = "..."` dependencies declared in Cargo.toml / workspace members.
-    let mut manifests = vec![repo_root.join("Cargo.toml")];
-    if let Ok(root_toml) = std::fs::read_to_string(&manifests[0]) {
-        for member in parse_workspace_members(&root_toml) {
-            let m_norm = member.trim_matches('/');
-            if !m_norm.is_empty() && !m_norm.contains('*') {
-                manifests.push(repo_root.join(m_norm).join("Cargo.toml"));
-            }
-        }
-    }
-    for manifest in &manifests {
-        let Ok(content) = std::fs::read_to_string(manifest) else {
-            continue;
-        };
-        let Some(base_dir) = manifest.parent() else {
-            continue;
-        };
-        for raw_dep in extract_dep_paths_from_toml(&content) {
-            let dep_dir = base_dir.join(raw_dep);
-            if !dep_dir.join(".codegraphen/index.db").is_file() {
-                continue;
-            }
-            if let Ok(dep_canon) = dep_dir.canonicalize() {
-                if !dep_canon.starts_with(&root_canon) {
-                    found
-                        .entry(dep_canon.clone())
-                        .or_insert_with(|| dep_canon.to_string_lossy().into_owned());
-                }
-            }
-        }
-    }
-
-    // 2. Sibling repositories under the same parent directory whose Cargo.toml depends on ours.
-    let upstream_crates: BTreeSet<String> = discover_upstream_crate_map(repo_root)
-        .into_values()
-        .map(|c| norm_crate_ident(&c))
-        .filter(|c| !c.is_empty())
-        .collect();
-    let tmp_canon = std::env::temp_dir()
-        .canonicalize()
-        .unwrap_or_else(|_| std::env::temp_dir());
-    if !upstream_crates.is_empty() {
-        if let Some(parent) = root_canon.parent() {
-            if parent != tmp_canon && root_canon != tmp_canon {
-                if let Ok(entries) = std::fs::read_dir(parent) {
-                    let mut siblings: Vec<std::path::PathBuf> = entries
-                        .flatten()
-                        .map(|e| e.path())
-                        .filter(|p| p.is_dir())
-                        .collect();
-                    siblings.sort();
-                    for sib in siblings.into_iter().take(64) {
-                        if !sib.join(".codegraphen/index.db").is_file()
-                            || !sib.join("Cargo.toml").is_file()
-                        {
-                            continue;
-                        }
-                        let Ok(sib_canon) = sib.canonicalize() else {
-                            continue;
-                        };
-                        if sib_canon == root_canon {
-                            continue;
-                        }
-                        let Some(deps) = discover_downstream_deps(&sib_canon) else {
-                            continue;
-                        };
-                        if deps.iter().any(|d| upstream_crates.contains(d)) {
-                            found
-                                .entry(sib_canon.clone())
-                                .or_insert_with(|| sib_canon.to_string_lossy().into_owned());
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    found.into_values().collect()
-}
-
-fn extract_dep_paths_from_toml(content: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut in_deps = false;
-    for line in content.lines() {
-        let t = line.split('#').next().unwrap_or("").trim();
-        if t.starts_with('[') && t.ends_with(']') {
-            let sec = t.trim_matches(|c| c == '[' || c == ']').trim();
-            in_deps = matches!(
-                sec,
-                "dependencies"
-                    | "dev-dependencies"
-                    | "build-dependencies"
-                    | "workspace.dependencies"
-            ) || sec.ends_with(".dependencies")
-                || sec.ends_with(".dev-dependencies")
-                || sec.contains(".dependencies.")
-                || sec.contains(".dev-dependencies.");
-            continue;
-        }
-        if !in_deps || t.is_empty() {
-            continue;
-        }
-        let Some(pos) = t.find("path") else {
-            continue;
-        };
-        if pos > 0 && is_ident_byte(t.as_bytes()[pos - 1]) {
-            continue;
-        }
-        let after = t[pos + 4..].trim_start();
-        let Some(eq) = after.strip_prefix('=') else {
-            continue;
-        };
-        let mut quoted = Vec::new();
-        extract_quoted_strings(eq, &mut quoted);
-        if let Some(p) = quoted.first() {
-            out.push(p.clone());
-        }
-    }
-    out
 }

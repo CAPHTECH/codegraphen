@@ -93,8 +93,11 @@ pub fn call_external() {
             .any(|id| id.contains("ext_crate::compute")),
         "external non-stdlib crate call must remain unresolved, got: {unresolved:?}"
     );
+    assert!(
+        unresolved.iter().any(|id| id.contains("fs::write")),
+        "side-effecting stdlib I/O sink (fs::write) must remain unresolved for verify gates, got: {unresolved:?}"
+    );
     for forbidden in [
-        "std::",
         "Vec::",
         "String::",
         "BTreeMap::",
@@ -370,4 +373,206 @@ fn auto_discovers_sibling_federation_without_config_and_respects_opt_out() {
             .any(|m| m.id.as_str() == "morph:fed:downstream"),
         "auto_discover = false must drop auto-discovered morphism"
     );
+}
+
+#[test]
+fn m1_m3_auto_evidence_prunes_stale_and_separates_witness_files() {
+    let dir = temp_dir("m1_m3_evidence");
+    let _guard = TempGuard(dir.clone());
+    let db_path = dir.join(".codegraphen/index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write_file(&dir, "src/lib.rs", "pub fn a() {}\npub fn b() {}\n");
+    write_file(
+        &dir,
+        ".codegraphen/evidence/x.json",
+        r#"[{"subject":"a","confidence":0.9}]"#,
+    );
+    write_file(
+        &dir,
+        ".codegraphen/evidence/y.json",
+        r#"[{"subject":"a","confidence":0.8}]"#,
+    );
+    sync_repository(&dir, &db_path, &registry).expect("sync 1");
+    let conn = Connection::open(&db_path).expect("open");
+    let cnt1: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM hg_evidence WHERE kind = 'witness'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count 1");
+    assert_eq!(
+        cnt1, 2,
+        "M3: x.json and y.json must not collide on evidence_id"
+    );
+
+    // Delete x.json -> stale row must be pruned (M1).
+    fs::remove_file(dir.join(".codegraphen/evidence/x.json")).expect("rm x.json");
+    sync_repository(&dir, &db_path, &registry).expect("sync 2");
+    let cnt2: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM hg_evidence WHERE kind = 'witness'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count 2");
+    assert_eq!(cnt2, 1, "M1: deleted x.json evidence must be pruned");
+
+    // Opt-out -> all auto-ingested evidence pruned (M1).
+    write_file(&dir, ".codegraphen.toml", "[sync]\nauto_discover = false\n");
+    sync_repository(&dir, &db_path, &registry).expect("sync opt-out");
+    let cnt3: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM hg_evidence WHERE kind = 'witness'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count 3");
+    assert_eq!(cnt3, 0, "M1: opt-out must prune auto-ingested evidence");
+}
+
+#[test]
+fn m4_m5_excludes_git_worktrees_and_never_mutates_uninitialized_sibling_db() {
+    let parent = temp_dir("m4_m5_sib");
+    let _guard = TempGuard(parent.clone());
+    let up = parent.join("upstream");
+    let uninit = parent.join("uninit_sib");
+    let wt = parent.join("upstream_wt");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write_file(
+        &up,
+        "Cargo.toml",
+        "[package]\nname = \"up_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(&up, "src/lib.rs", "pub fn shared() {}\n");
+    fs::create_dir_all(up.join(".git")).expect("fake .git dir");
+    sync_repository(&up, &up.join(".codegraphen/index.db"), &registry).expect("sync up 1");
+
+    // M5: sibling with an empty (uninitialized) index.db must NOT be modified or get .gitignore.
+    write_file(
+        &uninit,
+        "Cargo.toml",
+        "[package]\nname = \"uninit_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nup_lib = { path = \"../upstream\" }\n",
+    );
+    write_file(&uninit, ".codegraphen/index.db", "");
+
+    // M4: sibling git worktree sharing upstream's common git dir must be excluded.
+    write_file(
+        &wt,
+        "Cargo.toml",
+        "[package]\nname = \"up_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nup_lib = { path = \"../upstream\" }\n",
+    );
+    write_file(&wt, "src/lib.rs", "pub fn shared() {}\n");
+    let wt_gitdir = up.join(".git/worktrees/upstream_wt");
+    fs::create_dir_all(&wt_gitdir).expect("wt gitdir");
+    fs::write(wt_gitdir.join("commondir"), "../..\n").expect("commondir");
+    fs::write(
+        wt.join(".git"),
+        format!("gitdir: {}\n", wt_gitdir.display()),
+    )
+    .expect(".git file");
+    sync_repository(&wt, &wt.join(".codegraphen/index.db"), &registry).expect("sync wt");
+
+    sync_repository(&up, &up.join(".codegraphen/index.db"), &registry).expect("sync up 2");
+    assert_eq!(
+        fs::metadata(uninit.join(".codegraphen/index.db"))
+            .expect("meta")
+            .len(),
+        0,
+        "M5: uninitialized sibling DB must not be mutated"
+    );
+    assert!(
+        !uninit.join(".codegraphen/.gitignore").exists(),
+        "M5: must not create .gitignore in uninitialized sibling"
+    );
+    let conn = Connection::open(up.join(".codegraphen/index.db")).expect("open up");
+    let morphs: i64 = conn
+        .query_row("SELECT count(*) FROM hg_morphisms", [], |r| r.get(0))
+        .expect("count morphs");
+    assert_eq!(
+        morphs, 0,
+        "M4/M5: neither worktree nor uninit sibling should be federated"
+    );
+}
+
+#[test]
+fn m1_lcov_auto_evidence_prunes_on_update_delete_and_opt_out() {
+    let dir = temp_dir("m1_lcov");
+    let _guard = TempGuard(dir.clone());
+    let db_path = dir.join(".codegraphen/index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write_file(&dir, "src/lib.rs", "pub fn a() {}\npub fn b() {}\n");
+    write_file(
+        &dir,
+        ".codegraphen/lcov.info",
+        "TN:\nSF:src/lib.rs\nFN:1,a\nFNDA:1,a\nFN:2,b\nFNDA:1,b\nDA:1,1\nDA:2,1\nend_of_record\n",
+    );
+    sync_repository(&dir, &db_path, &registry).expect("sync 1");
+    let conn = Connection::open(&db_path).expect("open");
+    let c1: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM hg_evidence WHERE kind = 'coverage'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("c1");
+    assert_eq!(c1, 2);
+
+    // Shrink lcov to only `a` -> `b` must be pruned.
+    write_file(
+        &dir,
+        ".codegraphen/lcov.info",
+        "TN:\nSF:src/lib.rs\nFN:1,a\nFNDA:1,a\nDA:1,1\nend_of_record\n",
+    );
+    sync_repository(&dir, &db_path, &registry).expect("sync 2");
+    let c2: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM hg_evidence WHERE kind = 'coverage'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("c2");
+    assert_eq!(c2, 1, "M1 lcov: removed function coverage must be pruned");
+
+    // Delete lcov.info -> 0 rows left.
+    fs::remove_file(dir.join(".codegraphen/lcov.info")).expect("rm lcov");
+    sync_repository(&dir, &db_path, &registry).expect("sync 3");
+    let c3: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM hg_evidence WHERE kind = 'coverage'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("c3");
+    assert_eq!(c3, 0, "M1 lcov: deleted lcov must leave 0 rows");
+
+    // Recreate lcov.info with `a`, then opt out via `.codegraphen.toml` -> 0 rows left.
+    write_file(
+        &dir,
+        ".codegraphen/lcov.info",
+        "TN:\nSF:src/lib.rs\nFN:1,a\nFNDA:1,a\nDA:1,1\nend_of_record\n",
+    );
+    sync_repository(&dir, &db_path, &registry).expect("sync 4");
+    let c4: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM hg_evidence WHERE kind = 'coverage'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("c4");
+    assert_eq!(c4, 1, "M1 lcov: recreated lcov should be ingested");
+
+    write_file(&dir, ".codegraphen.toml", "[sync]\nauto_discover = false\n");
+    sync_repository(&dir, &db_path, &registry).expect("sync 5");
+    let c5: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM hg_evidence WHERE kind = 'coverage'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("c5");
+    assert_eq!(c5, 0, "M1 lcov: opt-out must prune auto-ingested coverage");
 }

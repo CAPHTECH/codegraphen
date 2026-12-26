@@ -2,11 +2,9 @@
 
 use clap::{Parser, Subcommand};
 use codegraphen::{
-    format, mcp, sync_repository_with_options, worktree, AnalyzerRegistry, CodeGraphQuery, Result,
-    SyncOptions, DEFAULT_IMPACT_MAX_CALLERS,
+    format, hook, mcp, sync_repository_with_options, verify, worktree, AnalyzerRegistry,
+    CodeGraphQuery, Result, SyncOptions, DEFAULT_IMPACT_MAX_CALLERS,
 };
-use serde_json::Value;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Parser)]
@@ -34,7 +32,8 @@ enum Command {
     /// Index a repository directory (same incremental engine as sync).
     Index {
         /// Repository root directory (defaults to `--repo` or `.`).
-        repo: Option<PathBuf>,
+        #[arg(value_name = "REPO")]
+        repo_path: Option<PathBuf>,
         /// Skip files with syntax or UTF-8 errors instead of failing the sync.
         #[arg(long)]
         lenient: bool,
@@ -45,7 +44,8 @@ enum Command {
     /// Incrementally synchronize changes in a repository directory.
     Sync {
         /// Repository root directory (defaults to `--repo` or `.`).
-        repo: Option<PathBuf>,
+        #[arg(value_name = "REPO")]
+        repo_path: Option<PathBuf>,
         /// Skip files with syntax or UTF-8 errors instead of failing the sync.
         #[arg(long)]
         lenient: bool,
@@ -165,6 +165,9 @@ enum Command {
         /// Maximum number of cycles to report.
         #[arg(long, default_value_t = 20)]
         max_cycles: usize,
+        /// Exit with non-zero status when one or more cycles are detected.
+        #[arg(long)]
+        fail_on_cycles: bool,
     },
     /// Show summary statistics for the indexed graph.
     Stats,
@@ -291,15 +294,15 @@ enum Command {
         #[arg(long)]
         relation: Option<String>,
     },
-    /// Verify reachability (`forbidden`) or ordering (`always_before`) with HigherGraphen ModelChecker.
+    /// Verify reachability (`forbidden`) or ordering (`always_before`) over call & boundary edges.
     Verify {
-        /// Entry symbol cell ID or short name.
+        /// Entry symbol cell ID, short name, or selector (`crate:<name>`, `context:*`, path prefix).
         #[arg(long)]
         from: String,
-        /// Optional required guard symbol that must precede `--target` on all paths.
+        /// Optional required guard symbol/selector that must precede `--target` on all paths.
         #[arg(long)]
         before: Option<String>,
-        /// Forbidden sink (without `--before`) or guarded target (with `--before`).
+        /// Forbidden sink/target (symbol, `boundary:config:`, `boundary:db:`, `unresolved:*`, or stdlib sink like `std::fs::` / `Command::new`).
         #[arg(long)]
         target: String,
         /// Maximum path depth explored.
@@ -308,12 +311,18 @@ enum Command {
         /// Include ambiguous `possible_calls` edges during verification.
         #[arg(long)]
         include_possible: bool,
+        /// Exit with non-zero status when status is `unsafe`, `violated`, or `unknown`.
+        #[arg(long)]
+        fail_on_unsafe: bool,
     },
     /// Run a HigherGraphen `IncidenceConsistencyEngine` audit across the repository.
     Audit {
         /// Emit `UncoveredRegion` obstructions for production callables without test callers.
         #[arg(long)]
         check_test_coverage: bool,
+        /// Exit with non-zero status when `math_summary.layer_order_violations > 0`.
+        #[arg(long)]
+        fail_on_layer_violation: bool,
     },
     /// Run a warm JSON-RPC 2.0 MCP server over stdio.
     Mcp {
@@ -433,16 +442,16 @@ fn run() -> Result<()> {
 
     match cli.command {
         Command::Index {
-            repo,
+            repo_path,
             lenient,
             spec_ext,
         }
         | Command::Sync {
-            repo,
+            repo_path,
             lenient,
             spec_ext,
         } => {
-            let repo_root = resolve_sync_repo(repo.or(cli.repo));
+            let repo_root = resolve_sync_repo(repo_path.or(cli.repo));
             let db_path = resolve_db_path(cli.db.as_deref(), Some(&repo_root));
             let report = sync_repository_with_options(
                 &repo_root,
@@ -620,17 +629,23 @@ fn run() -> Result<()> {
         Command::Cycles {
             relation,
             max_cycles,
+            fail_on_cycles,
         } => {
+            verify::validate_relation_type(&relation)?;
             let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
+            verify::ensure_db_exists(&db_path)?;
             let query = CodeGraphQuery::open(&db_path)?;
             let cycles = query.cycles(&relation, max_cycles)?;
             if cli.json {
                 print_json(&cycles)?;
             } else {
                 println!("cycles found: {}", cycles.len());
-                for cycle in cycles {
+                for cycle in &cycles {
                     println!("  {}", cycle.vertex_cell_ids.join(" -> "));
                 }
+            }
+            if fail_on_cycles && !cycles.is_empty() {
+                std::process::exit(1);
             }
         }
         Command::Stats => {
@@ -899,8 +914,10 @@ fn run() -> Result<()> {
             target,
             max_depth,
             include_possible,
+            fail_on_unsafe,
         } => {
             let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
+            verify::ensure_db_exists(&db_path)?;
             let query = CodeGraphQuery::open(&db_path)?;
             let report = query.verify(
                 &from,
@@ -914,9 +931,14 @@ fn run() -> Result<()> {
             } else {
                 println!("{}", format::format_verify(&report));
             }
+            if fail_on_unsafe && matches!(report.status.as_str(), "unsafe" | "violated" | "unknown")
+            {
+                std::process::exit(1);
+            }
         }
         Command::Audit {
             check_test_coverage,
+            fail_on_layer_violation,
         } => {
             let repo_root = cli
                 .repo
@@ -928,12 +950,21 @@ fn run() -> Result<()> {
                         .and_then(|cwd| worktree::find_repo_root(&cwd))
                 });
             let db_path = resolve_db_path(cli.db.as_deref(), repo_root.as_deref());
+            verify::ensure_db_exists(&db_path)?;
             let query = CodeGraphQuery::open(&db_path)?;
             let report = query.audit_with_repo(repo_root.as_deref(), check_test_coverage)?;
             if cli.json {
                 print_json(&report)?;
             } else {
                 println!("{}", format::format_audit(&report));
+            }
+            if fail_on_layer_violation
+                && report
+                    .math_summary
+                    .as_ref()
+                    .is_none_or(|m| m.layer_order_violations > 0)
+            {
+                std::process::exit(1);
             }
         }
         Command::Mcp {
@@ -961,73 +992,10 @@ fn run() -> Result<()> {
             )?;
         }
         Command::Hook { lenient } => {
-            run_hook(cli.db.as_deref(), cli.repo.as_deref(), lenient, &registry);
+            hook::run_hook(cli.db.as_deref(), cli.repo.as_deref(), lenient, &registry);
         }
     }
     Ok(())
-}
-
-fn run_hook(
-    explicit_db: Option<&Path>,
-    fallback_repo: Option<&Path>,
-    lenient: bool,
-    registry: &AnalyzerRegistry,
-) {
-    let mut input = String::new();
-    let _ = std::io::stdin().read_to_string(&mut input);
-    let target_path = extract_hook_target_path(&input)
-        .or_else(|| fallback_repo.map(Path::to_path_buf))
-        .or_else(|| std::env::current_dir().ok());
-
-    if let Some(path) = target_path {
-        let maybe_repo_root = if fallback_repo.is_some() || explicit_db.is_some() {
-            Some(worktree::resolve_repo_root(&path))
-        } else {
-            worktree::find_repo_root(&path)
-        };
-        if let Some(repo_root) = maybe_repo_root {
-            let db_path = explicit_db
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| repo_root.join(".codegraphen").join("index.db"));
-            if let Err(err) = sync_repository_with_options(
-                &repo_root,
-                &db_path,
-                registry,
-                SyncOptions {
-                    lenient,
-                    spec_extensions: Vec::new(),
-                },
-            ) {
-                eprintln!("codegraphen hook warning: {err}");
-            }
-        }
-    }
-    println!("{{}}");
-}
-
-fn extract_hook_target_path(raw: &str) -> Option<PathBuf> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let val: Value = serde_json::from_str(trimmed).ok()?;
-    let candidates = [
-        val.pointer("/toolCall/args/Path"),
-        val.pointer("/toolCall/args/path"),
-        val.pointer("/toolCall/args/file_path"),
-        val.pointer("/toolCall/args/TargetFile"),
-        val.pointer("/tool_input/file_path"),
-        val.pointer("/tool_input/path"),
-        val.get("cwd"),
-        val.pointer("/workspacePaths/0"),
-    ];
-    let found = candidates
-        .into_iter()
-        .flatten()
-        .find_map(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from);
-    found
 }
 
 fn print_json<T: serde::Serialize>(value: &T) -> Result<()> {

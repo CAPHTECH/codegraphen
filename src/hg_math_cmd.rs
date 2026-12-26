@@ -1640,6 +1640,14 @@ fn parse_json_evidence(
         .or_else(|| val.get("records").and_then(Value::as_array).cloned())
         .unwrap_or_default();
     let mut out = Vec::new();
+    let uri_hash = {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(uri.as_bytes());
+        format!(
+            "{:02x}{:02x}{:02x}{:02x}",
+            digest[0], digest[1], digest[2], digest[3]
+        )
+    };
     for (idx, item) in items.iter().enumerate() {
         let Some(subj_raw) = item
             .get("subject")
@@ -1662,7 +1670,7 @@ fn parse_json_evidence(
             .unwrap_or(0.85)
             .clamp(0.0, 1.0);
         out.push(EvidenceRecord {
-            evidence_id: format!("ev:{fmt}:{idx}:{subject_cell_id}"),
+            evidence_id: format!("ev:{fmt}:{uri_hash}:{idx}:{subject_cell_id}"),
             kind: fmt.to_owned(),
             subject_cell_id,
             target_cell_id,

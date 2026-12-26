@@ -4,7 +4,9 @@ use crate::analyzer::common::{
     clean_simple_type, first_error_hint, is_ident, node_name, node_text, normalize_inline,
     parse_tree, qualify, starts_uppercase, FileBuilder,
 };
-use crate::analyzer::rust_use::collect_use_aliases;
+use crate::analyzer::rust_use::{
+    collect_block_local_aliases, collect_use_aliases, expand_local_alias,
+};
 use crate::analyzer::LanguageAnalyzer;
 use crate::error::{CodeGraphenError, Result};
 use crate::model::{ExtractedFile, SymbolKind, SymbolRefTarget};
@@ -196,8 +198,9 @@ fn visit_items<'a>(
                     item_test,
                 ) {
                     if let Some(value) = child.child_by_field_name("value") {
-                        let empty_locals = BTreeSet::new();
-                        collect_value_ref(builder, value, &const_id, owner_type, &empty_locals);
+                        let (t, l, a) = (BTreeMap::new(), BTreeSet::new(), BTreeMap::new());
+                        let ctx = CallCtx::new(&const_id, owner_type, &t, &l, &a);
+                        collect_value_ref(builder, value, &ctx);
                     }
                 }
             }
@@ -213,8 +216,10 @@ fn visit_items<'a>(
                     item_test,
                 ) {
                     if let Some(value) = child.child_by_field_name("value") {
-                        let empty_locals = BTreeSet::new();
-                        collect_value_ref(builder, value, &static_id, owner_type, &empty_locals);
+                        let (t, l, a) = (BTreeMap::new(), BTreeSet::new(), BTreeMap::new());
+                        let ctx = CallCtx::new(&static_id, owner_type, &t, &l, &a);
+                        collect_calls(builder, value, &ctx);
+                        collect_value_ref(builder, value, &ctx);
                     }
                 }
             }
@@ -286,7 +291,9 @@ fn record_named_item(
             }
             collect_let_types(body, builder.source, &mut var_types);
             let local_vars = collect_local_var_names(params, body, builder.source);
-            collect_calls(builder, body, &sym_id, owner_type, &var_types, &local_vars);
+            let empty_aliases = BTreeMap::new();
+            let ctx = CallCtx::new(&sym_id, owner_type, &var_types, &local_vars, &empty_aliases);
+            collect_calls(builder, body, &ctx);
         }
     }
     Some(sym_id)
@@ -323,34 +330,63 @@ fn visit_impl(
     }
 }
 
-fn collect_calls(
-    builder: &mut FileBuilder<'_>,
-    node: Node<'_>,
-    caller_id: &str,
-    owner_type: Option<&str>,
-    var_types: &BTreeMap<String, String>,
-    local_vars: &BTreeSet<String>,
-) {
+struct CallCtx<'a> {
+    caller: &'a str,
+    owner: Option<&'a str>,
+    types: &'a BTreeMap<String, String>,
+    locals: &'a BTreeSet<String>,
+    aliases: &'a BTreeMap<String, String>,
+}
+
+impl<'a> CallCtx<'a> {
+    fn new(
+        caller: &'a str,
+        owner: Option<&'a str>,
+        types: &'a BTreeMap<String, String>,
+        locals: &'a BTreeSet<String>,
+        aliases: &'a BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            caller,
+            owner,
+            types,
+            locals,
+            aliases,
+        }
+    }
+    fn with_aliases<'b>(&'b self, aliases: &'b BTreeMap<String, String>) -> CallCtx<'b> {
+        CallCtx { aliases, ..*self }
+    }
+}
+
+fn collect_calls(builder: &mut FileBuilder<'_>, node: Node<'_>, ctx: &CallCtx<'_>) {
     match node.kind() {
         "call_expression" => {
             if let Some(func) = node.child_by_field_name("function") {
-                if let Some(target) = extract_callee(func, builder.source, owner_type, var_types) {
-                    if let Some(indirect) =
+                if let Some(mut target) = extract_callee(func, builder.source, ctx.owner, ctx.types)
+                {
+                    if let Some(mut indirect) =
                         extract_indirect_conversion_hint(func, builder.source, &target)
                     {
-                        builder.add_ref(caller_id, "references", indirect);
+                        expand_local_alias(&mut indirect, ctx.aliases);
+                        builder.add_ref(ctx.caller, "references", indirect);
                     }
-                    builder.add_ref(caller_id, "calls", target);
+                    expand_local_alias(&mut target, ctx.aliases);
+                    builder.add_ref(ctx.caller, "calls", target);
                 }
             }
             if let Some(args) = node.child_by_field_name("arguments") {
                 let mut cursor = args.walk();
                 for arg in args.named_children(&mut cursor) {
-                    collect_value_ref(builder, arg, caller_id, owner_type, local_vars);
+                    collect_value_ref(builder, arg, ctx);
                 }
             }
         }
         "block" => {
+            let scoped =
+                collect_block_local_aliases(node, builder.source, ctx.aliases, builder, ctx.caller);
+            let active = scoped.as_ref().map(|a| ctx.with_aliases(a));
+            let c = active.as_ref().unwrap_or(ctx);
             if let Some(last) = last_named_non_comment_child(node) {
                 if !matches!(
                     last.kind(),
@@ -368,47 +404,44 @@ fn collect_calls(
                         | "type_item"
                         | "attribute_item"
                 ) {
-                    collect_value_ref(builder, last, caller_id, owner_type, local_vars);
+                    collect_value_ref(builder, last, c);
                 }
             }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                collect_calls(builder, child, c);
+            }
+            return;
         }
         "return_expression" => {
             if let Some(val) = node.named_child(0) {
-                collect_value_ref(builder, val, caller_id, owner_type, local_vars);
+                collect_value_ref(builder, val, ctx);
             }
         }
-        "let_declaration" => {
+        "use_declaration" => {
+            // Handled per-block by `collect_block_local_aliases` (B1); never mutate file aliases.
+            return;
+        }
+        "let_declaration" | "field_initializer" | "match_arm" => {
             if let Some(val) = node.child_by_field_name("value") {
-                collect_value_ref(builder, val, caller_id, owner_type, local_vars);
+                collect_value_ref(builder, val, ctx);
             }
         }
         "assignment_expression" => {
             if let Some(right) = node.child_by_field_name("right") {
-                collect_value_ref(builder, right, caller_id, owner_type, local_vars);
-            }
-        }
-        "field_initializer" => {
-            if let Some(val) = node.child_by_field_name("value") {
-                collect_value_ref(builder, val, caller_id, owner_type, local_vars);
-            }
-        }
-        "match_arm" => {
-            if let Some(val) = node.child_by_field_name("value") {
-                collect_value_ref(builder, val, caller_id, owner_type, local_vars);
+                collect_value_ref(builder, right, ctx);
             }
         }
         "closure_expression" => {
             if let Some(body) = node.child_by_field_name("body") {
-                collect_value_ref(builder, body, caller_id, owner_type, local_vars);
+                collect_value_ref(builder, body, ctx);
             }
         }
         "macro_invocation" => {
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 if child.kind() == "token_tree" {
-                    collect_macro_calls(
-                        builder, child, caller_id, owner_type, var_types, local_vars,
-                    );
+                    collect_macro_calls(builder, child, ctx);
                 }
             }
             return;
@@ -417,7 +450,7 @@ fn collect_calls(
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_calls(builder, child, caller_id, owner_type, var_types, local_vars);
+        collect_calls(builder, child, ctx);
     }
 }
 
@@ -428,33 +461,25 @@ fn last_named_non_comment_child(node: Node<'_>) -> Option<Node<'_>> {
         .last()
 }
 
-fn collect_value_ref(
-    builder: &mut FileBuilder<'_>,
-    expr: Node<'_>,
-    caller_id: &str,
-    owner_type: Option<&str>,
-    local_vars: &BTreeSet<String>,
-) {
+fn collect_value_ref(builder: &mut FileBuilder<'_>, expr: Node<'_>, ctx: &CallCtx<'_>) {
     match expr.kind() {
         "identifier" => {
             let name = normalize_inline(node_text(expr, builder.source));
             if !name.is_empty()
                 && !matches!(name.as_str(), "self" | "Self")
                 && !starts_uppercase(&name)
-                && !local_vars.contains(&name)
+                && !ctx.locals.contains(&name)
                 && !is_rust_ignored_macro_ident(&name)
             {
-                builder.add_ref(
-                    caller_id,
-                    "references",
-                    SymbolRefTarget {
-                        name,
-                        is_self_call: false,
-                        is_method_call: false,
-                        receiver_type_hint: None,
-                        owner_type: owner_type.map(str::to_owned),
-                    },
-                );
+                let mut target = SymbolRefTarget {
+                    name,
+                    is_self_call: false,
+                    is_method_call: false,
+                    receiver_type_hint: None,
+                    owner_type: ctx.owner.map(str::to_owned),
+                };
+                expand_local_alias(&mut target, ctx.aliases);
+                builder.add_ref(ctx.caller, "references", target);
             }
         }
         "scoped_identifier" => {
@@ -462,14 +487,14 @@ fn collect_value_ref(
             if !raw.is_empty() {
                 if let Some(tail) = raw.strip_prefix("Self::") {
                     builder.add_ref(
-                        caller_id,
+                        ctx.caller,
                         "references",
                         SymbolRefTarget {
                             name: tail.to_owned(),
                             is_self_call: true,
                             is_method_call: false,
-                            receiver_type_hint: owner_type.map(str::to_owned),
-                            owner_type: owner_type.map(str::to_owned),
+                            receiver_type_hint: ctx.owner.map(str::to_owned),
+                            owner_type: ctx.owner.map(str::to_owned),
                         },
                     );
                     return;
@@ -479,57 +504,54 @@ fn collect_value_ref(
                     .map(|(prefix, _)| prefix.rsplit("::").next().unwrap_or(prefix))
                     .filter(|ty| starts_uppercase(ty))
                     .map(str::to_owned);
-                builder.add_ref(
-                    caller_id,
-                    "references",
-                    SymbolRefTarget {
-                        name: raw,
-                        is_self_call: false,
-                        is_method_call: false,
-                        receiver_type_hint,
-                        owner_type: owner_type.map(str::to_owned),
-                    },
-                );
+                let mut target = SymbolRefTarget {
+                    name: raw,
+                    is_self_call: false,
+                    is_method_call: false,
+                    receiver_type_hint,
+                    owner_type: ctx.owner.map(str::to_owned),
+                };
+                expand_local_alias(&mut target, ctx.aliases);
+                builder.add_ref(ctx.caller, "references", target);
             }
         }
         "generic_function" => {
             if let Some(func) = expr.child_by_field_name("function") {
-                collect_value_ref(builder, func, caller_id, owner_type, local_vars);
+                collect_value_ref(builder, func, ctx);
             }
         }
         "reference_expression" | "type_cast_expression" => {
             if let Some(inner) = expr.child_by_field_name("value") {
-                collect_value_ref(builder, inner, caller_id, owner_type, local_vars);
+                collect_value_ref(builder, inner, ctx);
             }
         }
-        "parenthesized_expression" => {
+        "parenthesized_expression" | "else_clause" => {
             if let Some(inner) = expr.named_child(0) {
-                collect_value_ref(builder, inner, caller_id, owner_type, local_vars);
+                collect_value_ref(builder, inner, ctx);
             }
         }
         "tuple_expression" | "array_expression" => {
             let mut cursor = expr.walk();
             for item in expr.named_children(&mut cursor) {
-                collect_value_ref(builder, item, caller_id, owner_type, local_vars);
+                collect_value_ref(builder, item, ctx);
             }
         }
         "if_expression" => {
             if let Some(cons) = expr.child_by_field_name("consequence") {
-                collect_value_ref(builder, cons, caller_id, owner_type, local_vars);
+                collect_value_ref(builder, cons, ctx);
             }
             if let Some(alt) = expr.child_by_field_name("alternative") {
-                collect_value_ref(builder, alt, caller_id, owner_type, local_vars);
-            }
-        }
-        "else_clause" => {
-            if let Some(inner) = expr.named_child(0) {
-                collect_value_ref(builder, inner, caller_id, owner_type, local_vars);
+                collect_value_ref(builder, alt, ctx);
             }
         }
         "block" => {
+            let scoped =
+                collect_block_local_aliases(expr, builder.source, ctx.aliases, builder, ctx.caller);
+            let active = scoped.as_ref().map(|a| ctx.with_aliases(a));
+            let c = active.as_ref().unwrap_or(ctx);
             if let Some(last) = last_named_non_comment_child(expr) {
                 if !matches!(last.kind(), "expression_statement" | "let_declaration") {
-                    collect_value_ref(builder, last, caller_id, owner_type, local_vars);
+                    collect_value_ref(builder, last, c);
                 }
             }
         }
@@ -594,14 +616,7 @@ fn collect_pattern_idents(node: Node<'_>, source: &str, out: &mut BTreeSet<Strin
     }
 }
 
-fn collect_macro_calls(
-    builder: &mut FileBuilder<'_>,
-    tree: Node<'_>,
-    caller_id: &str,
-    owner_type: Option<&str>,
-    var_types: &BTreeMap<String, String>,
-    local_vars: &BTreeSet<String>,
-) {
+fn collect_macro_calls(builder: &mut FileBuilder<'_>, tree: Node<'_>, ctx: &CallCtx<'_>) {
     let mut cursor = tree.walk();
     let children: Vec<Node<'_>> = tree.children(&mut cursor).collect();
     let mut idx = 0usize;
@@ -626,29 +641,29 @@ fn collect_macro_calls(
                                 name: prev_text,
                                 is_self_call: true,
                                 is_method_call: true,
-                                receiver_type_hint: owner_type.map(str::to_owned),
-                                owner_type: owner_type.map(str::to_owned),
+                                receiver_type_hint: ctx.owner.map(str::to_owned),
+                                owner_type: ctx.owner.map(str::to_owned),
                             }
                         } else {
-                            let hint = var_types.get(recv_clean).cloned();
+                            let hint = ctx.types.get(recv_clean).cloned();
                             SymbolRefTarget {
                                 name: prev_text,
                                 is_self_call: false,
                                 is_method_call: true,
                                 receiver_type_hint: hint,
-                                owner_type: owner_type.map(str::to_owned),
+                                owner_type: ctx.owner.map(str::to_owned),
                             }
                         };
-                        builder.add_ref(caller_id, "calls", target);
+                        builder.add_ref(ctx.caller, "calls", target);
                     } else if sep == Some("::") && idx >= 3 {
                         let ty = normalize_inline(node_text(children[idx - 3], builder.source));
-                        let target = if ty == "Self" {
+                        let mut target = if ty == "Self" {
                             SymbolRefTarget {
                                 name: prev_text,
                                 is_self_call: true,
                                 is_method_call: false,
-                                receiver_type_hint: owner_type.map(str::to_owned),
-                                owner_type: owner_type.map(str::to_owned),
+                                receiver_type_hint: ctx.owner.map(str::to_owned),
+                                owner_type: ctx.owner.map(str::to_owned),
                             }
                         } else if is_ident(&ty) {
                             let hint = starts_uppercase(&ty).then_some(ty.clone());
@@ -657,28 +672,27 @@ fn collect_macro_calls(
                                 is_self_call: false,
                                 is_method_call: false,
                                 receiver_type_hint: hint,
-                                owner_type: owner_type.map(str::to_owned),
+                                owner_type: ctx.owner.map(str::to_owned),
                             }
                         } else {
                             SymbolRefTarget::plain(prev_text)
                         };
-                        builder.add_ref(caller_id, "calls", target);
+                        expand_local_alias(&mut target, ctx.aliases);
+                        builder.add_ref(ctx.caller, "calls", target);
                     } else if !is_rust_ignored_macro_ident(&prev_text) {
-                        builder.add_ref(
-                            caller_id,
-                            "calls",
-                            SymbolRefTarget {
-                                name: prev_text,
-                                is_self_call: false,
-                                is_method_call: false,
-                                receiver_type_hint: None,
-                                owner_type: owner_type.map(str::to_owned),
-                            },
-                        );
+                        let mut target = SymbolRefTarget {
+                            name: prev_text,
+                            is_self_call: false,
+                            is_method_call: false,
+                            receiver_type_hint: None,
+                            owner_type: ctx.owner.map(str::to_owned),
+                        };
+                        expand_local_alias(&mut target, ctx.aliases);
+                        builder.add_ref(ctx.caller, "calls", target);
                     }
                 }
             }
-            collect_macro_calls(builder, child, caller_id, owner_type, var_types, local_vars);
+            collect_macro_calls(builder, child, ctx);
             idx += 1;
             continue;
         }
@@ -712,13 +726,13 @@ fn collect_macro_calls(
                 let after_tok = after.map(|n| node_text(n, builder.source));
                 if !after_is_call && after_tok != Some("!") && segs.len() >= 2 {
                     let raw = segs.join("::");
-                    let target = if let Some(tail) = raw.strip_prefix("Self::") {
+                    let mut target = if let Some(tail) = raw.strip_prefix("Self::") {
                         SymbolRefTarget {
                             name: tail.to_owned(),
                             is_self_call: true,
                             is_method_call: false,
-                            receiver_type_hint: owner_type.map(str::to_owned),
-                            owner_type: owner_type.map(str::to_owned),
+                            receiver_type_hint: ctx.owner.map(str::to_owned),
+                            owner_type: ctx.owner.map(str::to_owned),
                         }
                     } else {
                         let hint = segs
@@ -730,10 +744,11 @@ fn collect_macro_calls(
                             is_self_call: false,
                             is_method_call: false,
                             receiver_type_hint: hint,
-                            owner_type: owner_type.map(str::to_owned),
+                            owner_type: ctx.owner.map(str::to_owned),
                         }
                     };
-                    builder.add_ref(caller_id, "references", target);
+                    expand_local_alias(&mut target, ctx.aliases);
+                    builder.add_ref(ctx.caller, "references", target);
                 }
                 idx = end + 1;
                 continue;
@@ -745,21 +760,19 @@ fn collect_macro_calls(
                 && !matches!(next_tok, Some("!" | ":" | "::"))
                 && !ident.is_empty()
                 && !starts_uppercase(&ident)
-                && !local_vars.contains(&ident)
+                && !ctx.locals.contains(&ident)
                 && !is_rust_ignored_macro_ident(&ident)
                 && !is_rust_keyword(&ident)
             {
-                builder.add_ref(
-                    caller_id,
-                    "references",
-                    SymbolRefTarget {
-                        name: ident,
-                        is_self_call: false,
-                        is_method_call: false,
-                        receiver_type_hint: None,
-                        owner_type: owner_type.map(str::to_owned),
-                    },
-                );
+                let mut target = SymbolRefTarget {
+                    name: ident,
+                    is_self_call: false,
+                    is_method_call: false,
+                    receiver_type_hint: None,
+                    owner_type: ctx.owner.map(str::to_owned),
+                };
+                expand_local_alias(&mut target, ctx.aliases);
+                builder.add_ref(ctx.caller, "references", target);
             }
         }
         idx += 1;
