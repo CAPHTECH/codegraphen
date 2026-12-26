@@ -1,5 +1,33 @@
 # Release Notes
 
+## v0.19.0 (2026-12-27)
+
+Delivers major end-to-end performance optimizations across cold and incremental
+`sync`, `diff-impact`, scoped and unscoped `audit`, `impact --summary` /
+`callees`, and `--release` binary packaging — cutting total benchmark suite
+wall time by **2.14×** (`65.12 s` → `30.42 s`) while preserving **100% SQLite
+Schema v6 compatibility**, **zero new external dependencies**, MCP preset
+counts at **`core` = 6 / `full` = 20**, and **`ReviewStatus::Unreviewed`**.
+
+### Highlights
+
+1. **Cold & Incremental `sync` — Eliminate $O(N^2)$ Resolution & Fresh-Build Overhead (PR #31)**:
+   - Replaces quadratic symbol-resolution scans and redundant fresh-build work with indexed symbol lookups, cached crate-root matching, and streamlined sync phases (`src/sync_resolve.rs`, `src/sync_qualified.rs`, `src/sync_phases.rs`, `src/sync.rs`, `src/storage_sync.rs`).
+   - Cold `sync` (2,500 files / 118K LOC): `6,974.26 ms` (358.5 files/s) → **`1,505.07 ms`** (1,661.1 files/s, **4.63× faster**); real repo (122 files): `595.70 ms` → **`447.07 ms`** (**1.33× faster**).
+   - Incremental `sync` (2,500 files no-op / 1-file edit): `192.31 ms` / `909.67 ms` → **`54.14 ms`** / **`586.64 ms`** (**3.55×** / **1.55× faster**).
+2. **`diff-impact` — Parallel Diff Extraction & $O(V + E)$ Tarjan Subgraph Analytics (PR #31)**:
+   - Parallelizes git diff extraction with cross-extension rename/copy handling and deterministic panic propagation (`src/hg_diff_git.rs`, `src/hg_diff_impact.rs`), bounds reverse call graph loading, and computes articulation points and bridges in $O(V + E)$ (`src/subgraph_fast.rs`).
+   - `diff-impact` (10 commits, `scripts/bench-ab.py`): `3,523.7 ms` → **`937.4 ms`** (**3.76× faster**).
+3. **Scoped & Unscoped `audit` — Indexed Scoped SQLite Loading (PR #31)**:
+   - Replaces full-space materialization with direct SQLite-indexed scoped loaders and batched metadata reads (`src/storage_scope.rs`, `src/storage_fast.rs`, `src/reasoning.rs`, `src/reasoning_scoped.rs`, `src/hg_math_cmd.rs`).
+   - Scoped `audit --path` (2,500 files): `132.68 ms` → **`26.58 ms`** (**4.99× faster**); real repo (`intersecting` / `closed`): `31.59 ms` / `30.15 ms` → **`8.21 ms`** / **`7.23 ms`** (**3.85×** / **4.17× faster**); unscoped `audit` (real repo): `140.15 ms` → **`57.59 ms`** (**2.43× faster**).
+4. **`impact --summary` & `callees` — Dense-Indexed Bounded Local Subgraph & Batched Reads (PR #31)**:
+   - Introduces dense-indexed local subgraph expansion (`src/subgraph_fast.rs`) and batched SQLite metadata queries (`src/storage_fast.rs`, `src/storage_query.rs`) avoiding full-space scans and quadratic `BTreeMap` cloning, backed by parity and regression coverage in `tests/perf_parity.rs`.
+   - `impact --summary` (real repo JSON): `85.91 ms` → **`10.31 ms`** (**8.33× faster**); 2,500 files: `184.67 ms` → **`28.20 ms`** (**6.55× faster**); `callees` (2,500 files): `16.55 ms` → **`3.00 ms`** (**5.52× faster**).
+5. **Stripped `--release` Binary Profile (PR #31)**:
+   - Adds `[profile.release]` (`strip = true`, `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`) in `Cargo.toml`.
+   - Release binary size: `40.72 MiB` (`42,695,440 B`) → **`34.50 MiB`** (`36,175,944 B`, **-6.22 MiB / -15.3%**).
+
 ## v0.18.0 (2026-12-26)
 
 Upgrades the `higher-graphen` crate family to **`0.18.0`** and adds two new
