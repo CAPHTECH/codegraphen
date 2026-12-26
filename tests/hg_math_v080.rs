@@ -351,6 +351,56 @@ fn diff_impact_contract_deltas_and_all_topology_modes_work() {
 }
 
 #[test]
+fn topology_target_uses_bounded_k_hop_subgraph_isolation() {
+    let root = temp_dir("topology_khop_isolation");
+    let db_path = root.join(".codegraphen/index.db");
+    let reg = AnalyzerRegistry::with_defaults();
+
+    write_file(
+        &root,
+        "src/cluster_a.rs",
+        "pub fn a_leaf() -> usize { std::fs::read_to_string(\"a\").unwrap_or_default().len() }\npub fn a_entry() -> usize { a_leaf() }\n",
+    );
+    write_file(
+        &root,
+        "src/cluster_b.rs",
+        "pub fn b_leaf() -> usize { 1 }\npub fn b_clone1() -> usize { b_leaf() }\npub fn b_clone2() -> usize { b_leaf() }\n",
+    );
+    write_file(
+        &root,
+        "src/lib.rs",
+        "pub mod cluster_a;\npub mod cluster_b;\n",
+    );
+    sync_repository(&root, &db_path, &reg).unwrap();
+    let q = CodeGraphQuery::open(&db_path).unwrap();
+
+    let egraph = q
+        .topology("egraph", Some("b_leaf"), None, &[], &[], &[], 20)
+        .unwrap();
+    assert!(
+        egraph.summary.contains("(1 collapsed)") || egraph.summary.contains("3->"),
+        "expected isolated cluster_b quotient, got {}",
+        egraph.summary
+    );
+    assert!(
+        !egraph.details.iter().any(|d| d.contains("a_")),
+        "cluster_a leaked into target=b_leaf egraph: {:?}",
+        egraph.details
+    );
+
+    let sheaf = q
+        .topology("sheaf", Some("a_leaf"), None, &[], &[], &[], 20)
+        .unwrap();
+    assert!(
+        !sheaf.details.iter().any(|d| d.contains("b_")),
+        "cluster_b leaked into target=a_leaf sheaf: {:?}",
+        sheaf.details
+    );
+
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[test]
 fn mcp_keeps_20_tools_and_exposes_v080_enums() {
     let bin = env!("CARGO_BIN_EXE_codegraphen");
     let root = temp_dir("mcp_v080");

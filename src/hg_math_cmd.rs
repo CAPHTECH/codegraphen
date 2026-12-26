@@ -13,6 +13,7 @@
 //! - Evidence ingestion & Bayesian summary (`evidence`)
 
 use crate::error::{CodeGraphenError, Result};
+use crate::hg_math_extract::{build_dbsp_report, extract_call_edges, CallExtractSpec};
 use crate::model::{
     AuditMathSummary, EvidenceRecord, EvidenceSummaryReport, MdlOverviewReport, ScenarioReport,
     TopologyDriftSummary, TopologyReport, WhyChain,
@@ -37,8 +38,8 @@ use higher_graphen_structure::space::{
     hodge_decompose_1_chains, local_ppr_in, solve_semiring_paths_in, summarize_graph_mdl_in, Cell,
     CochangeInput, CommitHyperedge, Complex, ComplexType, EffectiveResistanceInput,
     FiniteOrderRelationSet, FormalContext, HodgeDecompositionInput, InMemorySpaceStore,
-    IncrementalTransitiveClosure, LocalPprInput, MdlSummaryInput, OrderRelation, OrientedEdge,
-    OrientedFace, SemiringPathInput, Space, SpaceReader, TraversalDirection, WhyProvenance, ZSet,
+    LocalPprInput, MdlSummaryInput, OrderRelation, OrientedEdge, OrientedFace, SemiringPathInput,
+    Space, SpaceReader, TraversalDirection, WhyProvenance, ZSet,
 };
 use higher_graphen_structure::topology::{
     analyze_dowker_complex, persistence_distance, summarize_filtration, DowkerInput,
@@ -573,9 +574,7 @@ pub fn compute_topology_drift(
     space_id: &Id,
     base_ref: Option<&str>,
 ) -> Result<TopologyDriftSummary> {
-    let (mut mem, complex_id, stage_base_cells, stage_full_cells) =
-        build_crate_complex(db, space_id)?;
-    let _ = &mut mem;
+    let (mem, complex_id, stage_base_cells, stage_full_cells) = build_crate_complex(db, space_id)?;
     let stage_ids = vec![Id::new("stage:base")?, Id::new("stage:full")?];
     let stages = vec![
         FiltrationStage::new(stage_ids[0].clone(), stage_base_cells.clone()),
@@ -893,7 +892,7 @@ pub fn compute_topology(
         }
         "sheaf" => {
             let (h0, h1, viol_count, lock_cycles, details, truncated) =
-                build_typed_sheaf(db, space_id, limit.clamp(16, 80))?;
+                build_typed_sheaf(db, space_id, target, limit.clamp(16, 80))?;
             Ok(TopologyReport {
                 analysis: "sheaf".to_owned(),
                 summary: format!(
@@ -906,7 +905,7 @@ pub fn compute_topology(
         "dowker" => {
             let max_objs = limit.clamp(8, 32);
             let (b0, b1, b2, euler, nv, ne, nt, details, truncated) =
-                build_dowker_report(db, max_objs)?;
+                build_dowker_report(db, space_id, target, max_objs)?;
             Ok(TopologyReport {
                 analysis: "dowker".to_owned(),
                 summary: format!(
@@ -918,14 +917,15 @@ pub fn compute_topology(
         }
         "egraph" => {
             let max_cells = limit.clamp(8, 64);
-            let (orig, quot, collapsed, details) = build_egraph_report(db, max_cells)?;
+            let (orig, quot, collapsed, details, truncated) =
+                build_egraph_report(db, space_id, target, max_cells)?;
             Ok(TopologyReport {
                 analysis: "egraph".to_owned(),
                 summary: format!(
                     "egraph quotient {orig}->{quot} cells ({collapsed} collapsed)"
                 ),
                 details,
-                truncated: orig >= max_cells,
+                truncated,
             })
         }
         "cochange" => {
@@ -943,15 +943,15 @@ pub fn compute_topology(
         }
         "dbsp" => {
             let max_edges = limit.clamp(16, 200);
-            let (edges_cnt, reach_cnt, delta_added, delta_removed, parity_ok, details) =
-                build_dbsp_report(db, max_edges)?;
+            let (edges_cnt, reach_cnt, delta_added, delta_removed, parity_ok, details, truncated) =
+                build_dbsp_report(db, space_id, target, max_edges)?;
             Ok(TopologyReport {
                 analysis: "dbsp".to_owned(),
                 summary: format!(
                     "dbsp edges={edges_cnt} reach={reach_cnt} delta(+{delta_added}/-{delta_removed}) parity={parity_ok}"
                 ),
                 details,
-                truncated: edges_cnt >= max_edges,
+                truncated,
             })
         }
         "fca" => {
@@ -1149,12 +1149,26 @@ type TypedSheafSummary = (usize, usize, usize, usize, Vec<String>, bool);
 fn build_typed_sheaf(
     db: &CodeGraphDb,
     space_id: &Id,
+    target: Option<&str>,
     max_edges: usize,
 ) -> Result<TypedSheafSummary> {
-    let all_edges = db.load_typed_edges_by_types(&["calls"])?;
+    let sub = extract_call_edges(
+        db,
+        space_id,
+        target,
+        CallExtractSpec {
+            top_n: 8,
+            dir_top: TraversalDirection::Both,
+            depth_target: 3,
+            depth_top: 2,
+            cap: max_edges.clamp(16, 128),
+            fallback: target.is_none(),
+        },
+    )?;
+    let (all_edges, sub_trunc) = (sub.edges, sub.truncated);
     let mut selected = Vec::new();
     let mut node_ids = BTreeSet::new();
-    for (from, to, _, _) in all_edges {
+    for (from, to) in all_edges {
         if from.starts_with("unresolved:") || to.starts_with("unresolved:") || from == to {
             continue;
         }
@@ -1165,7 +1179,7 @@ fn build_typed_sheaf(
             break;
         }
     }
-    let truncated = selected.len() >= max_edges;
+    let truncated = sub_trunc || selected.len() >= max_edges;
     if selected.is_empty() {
         return Ok((0, 0, 0, 0, Vec::new(), false));
     }
@@ -1249,19 +1263,43 @@ type DowkerSummary = (
     bool,
 );
 
-fn build_dowker_report(db: &CodeGraphDb, max_objects: usize) -> Result<DowkerSummary> {
-    let top = db.load_top_symbol_metrics(max_objects)?;
-    let top_set: BTreeSet<String> = top.into_iter().map(|r| r.0).collect();
+fn build_dowker_report(
+    db: &CodeGraphDb,
+    space_id: &Id,
+    target: Option<&str>,
+    max_objects: usize,
+) -> Result<DowkerSummary> {
+    let cap = if target.is_some() {
+        max_objects.saturating_mul(6).clamp(32, 256)
+    } else {
+        max_objects.saturating_mul(12).clamp(64, 512)
+    };
+    let sub = extract_call_edges(
+        db,
+        space_id,
+        target,
+        CallExtractSpec {
+            top_n: max_objects,
+            dir_top: TraversalDirection::Outgoing,
+            depth_target: 2,
+            depth_top: 1,
+            cap,
+            fallback: false,
+        },
+    )?;
+    let (edges, sub_trunc, seeds) = (sub.edges, sub.truncated, sub.seed_ids);
+    let top_set: Option<BTreeSet<String>> = target.is_none().then(|| seeds.into_iter().collect());
     let mut map: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
-    for (from, to, _, _) in db.load_typed_edges_by_types(&["calls"])? {
-        if top_set.contains(&from) && !to.starts_with("unresolved:") && from != to {
+    for (from, to) in edges {
+        let keep = top_set.as_ref().is_none_or(|s| s.contains(&from));
+        if keep && !to.starts_with("unresolved:") && from != to {
             if let (Ok(f), Ok(t)) = (Id::new(from), Id::new(to)) {
                 map.entry(f).or_default().insert(t);
             }
         }
     }
     if map.is_empty() {
-        return Ok((0, 0, 0, 0, 0, 0, 0, Vec::new(), false));
+        return Ok((0, 0, 0, 0, 0, 0, 0, Vec::new(), sub_trunc));
     }
     let rep = analyze_dowker_complex(&DowkerInput {
         context: FormalContext::new(map),
@@ -1293,26 +1331,56 @@ fn build_dowker_report(db: &CodeGraphDb, max_objects: usize) -> Result<DowkerSum
         rep.edge_count,
         rep.triangle_count,
         details,
-        rep.truncated,
+        rep.truncated || sub_trunc,
     ))
 }
 
 fn build_egraph_report(
     db: &CodeGraphDb,
+    space_id: &Id,
+    target: Option<&str>,
     max_cells: usize,
-) -> Result<(usize, usize, usize, Vec<String>)> {
-    let top = db.load_top_symbol_metrics(max_cells)?;
-    let top_set: BTreeSet<String> = top.iter().map(|r| r.0.clone()).collect();
+) -> Result<(usize, usize, usize, Vec<String>, bool)> {
+    let cap = if target.is_some() {
+        max_cells.saturating_mul(6).clamp(32, 256)
+    } else {
+        max_cells.saturating_mul(12).clamp(64, 512)
+    };
+    let sub = extract_call_edges(
+        db,
+        space_id,
+        target,
+        CallExtractSpec {
+            top_n: max_cells,
+            dir_top: TraversalDirection::Outgoing,
+            depth_target: 2,
+            depth_top: 1,
+            cap,
+            fallback: false,
+        },
+    )?;
+    let (edges, sub_trunc, seed_ids) = (sub.edges, sub.truncated, sub.seed_ids);
+    let cell_ids: Vec<String> = if target.is_some() {
+        let mut nodes: BTreeSet<String> = seed_ids.into_iter().collect();
+        for (f, t) in &edges {
+            nodes.insert(f.clone());
+            nodes.insert(t.clone());
+        }
+        nodes.into_iter().take(max_cells).collect()
+    } else {
+        seed_ids
+    };
+    let cell_set: BTreeSet<String> = cell_ids.iter().cloned().collect();
     let mut callees_by_sym: BTreeMap<String, Vec<Id>> = BTreeMap::new();
-    for (from, to, _, _) in db.load_typed_edges_by_types(&["calls"])? {
-        if top_set.contains(&from) && !to.starts_with("unresolved:") && from != to {
+    for (from, to) in edges {
+        if cell_set.contains(&from) && !to.starts_with("unresolved:") && from != to {
             if let Ok(tid) = Id::new(to) {
                 callees_by_sym.entry(from).or_default().push(tid);
             }
         }
     }
     let mut signatures: BTreeMap<Id, (String, Vec<Id>)> = BTreeMap::new();
-    for (cid, _, _, _) in top {
+    for cid in cell_ids {
         let Ok(id) = Id::new(cid.clone()) else {
             continue;
         };
@@ -1326,7 +1394,7 @@ fn build_egraph_report(
         signatures.insert(id, (kind, children));
     }
     if signatures.is_empty() {
-        return Ok((0, 0, 0, Vec::new()));
+        return Ok((0, 0, 0, Vec::new(), sub_trunc));
     }
     let rep = compute_quotient_from_signatures(&signatures, &[]);
     let details: Vec<String> = rep
@@ -1350,6 +1418,7 @@ fn build_egraph_report(
         rep.quotient_cell_count,
         rep.collapsed_cell_count,
         details,
+        sub_trunc || rep.original_cell_count >= max_cells,
     ))
 }
 
@@ -1466,64 +1535,6 @@ fn build_cochange_report(db: &CodeGraphDb, max_pairs: usize) -> Result<CochangeS
         rep.caveat,
         details,
         rep.truncated,
-    ))
-}
-
-type DbspSummary = (usize, usize, usize, usize, bool, Vec<String>);
-
-fn build_dbsp_report(db: &CodeGraphDb, max_edges: usize) -> Result<DbspSummary> {
-    let mut sample_edges = Vec::new();
-    for (from, to, _, _) in db.load_typed_edges_by_types(&["calls"])? {
-        if from.starts_with("unresolved:") || to.starts_with("unresolved:") || from == to {
-            continue;
-        }
-        if let (Ok(fid), Ok(tid)) = (Id::new(from), Id::new(to)) {
-            sample_edges.push((fid, tid));
-            if sample_edges.len() >= max_edges {
-                break;
-            }
-        }
-    }
-    if sample_edges.is_empty() {
-        return Ok((0, 0, 0, 0, true, Vec::new()));
-    }
-    let edges_cnt = sample_edges.len();
-    let split = edges_cnt.saturating_sub(1).max(1);
-    let base_edges = &sample_edges[..split];
-    let probe_edge = sample_edges.last().cloned();
-    let mut tc = IncrementalTransitiveClosure::from_edges(3, base_edges.iter().cloned());
-    let mut delta_added = 0usize;
-    let mut delta_removed = 0usize;
-    let mut parity_ok = true;
-    let mut details = Vec::new();
-    if let Some(edge) = probe_edge {
-        let mut ins = ZSet::empty();
-        ins.add_weight(edge.clone(), 1);
-        delta_added = tc.apply_edge_delta(&ins).len();
-        let full_with = IncrementalTransitiveClosure::from_edges(3, sample_edges.iter().cloned());
-        parity_ok = tc.reach_counts == full_with.reach_counts;
-        if edges_cnt > 1 {
-            let mut del = ZSet::empty();
-            del.add_weight(edge.clone(), -1);
-            delta_removed = tc.apply_edge_delta(&del).len();
-            let full_without =
-                IncrementalTransitiveClosure::from_edges(3, base_edges.iter().cloned());
-            parity_ok = parity_ok && (tc.reach_counts == full_without.reach_counts);
-            let _ = tc.apply_edge_delta(&ins);
-        }
-        details.push(format!(
-            "probe={} -> {} (insert_delta={delta_added}, delete_delta={delta_removed}, parity={parity_ok})",
-            edge.0, edge.1
-        ));
-    }
-    let reach_cnt = tc.reach_counts.len();
-    Ok((
-        edges_cnt,
-        reach_cnt,
-        delta_added,
-        delta_removed,
-        parity_ok,
-        details,
     ))
 }
 
