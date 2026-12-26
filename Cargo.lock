@@ -238,6 +238,7 @@ name = "codegraphen"
 version = "0.16.0"
 dependencies = [
  "clap",
+ "globset",
  "higher-graphen-core",
  "higher-graphen-evidence",
  "higher-graphen-projection",

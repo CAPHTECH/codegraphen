@@ -13,6 +13,7 @@ exclude = [".github", ".codegraphen"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+globset = "0.4"
 higher-graphen-core = "0.17.0"
 higher-graphen-evidence = "0.17.0"
 higher-graphen-projection = "0.17.0"
