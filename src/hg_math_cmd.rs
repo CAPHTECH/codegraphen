@@ -20,6 +20,7 @@ use crate::model::{
     WhyChain,
 };
 use crate::storage::CodeGraphDb;
+pub use crate::topo_v018_host::TopologyOptions;
 use higher_graphen_core::Id;
 use higher_graphen_reasoning::optimization::{
     solve_pareto_optimization, solve_submodular_knapsack, Objective, ObjectiveDirection,
@@ -984,7 +985,30 @@ fn git_changed_symbols(db: &CodeGraphDb, repo_root: &Path, git_ref: &str) -> Res
     Ok(ids.into_iter().collect())
 }
 
-/// Runs `codegraphen topology` across 7 mathematical modes.
+/// Runs `codegraphen topology` with extended options (`curvature`, `tropical`, and all legacy modes).
+pub fn compute_topology_with_options(
+    db: &CodeGraphDb,
+    space_id: &Id,
+    opts: &TopologyOptions,
+) -> Result<TopologyReport> {
+    match opts.analysis.as_str() {
+        "curvature" => crate::topo_v018_host::compute_curvature_report(db, opts),
+        "tropical" => crate::topo_v018_host::compute_tropical_report(db, opts),
+        _ => compute_topology(
+            db,
+            space_id,
+            &opts.analysis,
+            opts.target.as_deref(),
+            opts.base_ref.as_deref(),
+            &opts.high_sources,
+            &opts.low_sinks,
+            &opts.sanitizers,
+            opts.limit,
+        ),
+    }
+}
+
+/// Runs `codegraphen topology` across 13 mathematical modes.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_topology(
     db: &CodeGraphDb,
@@ -998,6 +1022,19 @@ pub fn compute_topology(
     limit: usize,
 ) -> Result<TopologyReport> {
     match analysis {
+        "curvature" | "tropical" => {
+            let opts = TopologyOptions {
+                analysis: analysis.to_owned(),
+                target: target.map(str::to_owned),
+                base_ref: base_ref.map(str::to_owned),
+                high_sources: high_sources.to_vec(),
+                low_sinks: low_sinks.to_vec(),
+                sanitizers: sanitizers.to_vec(),
+                limit,
+                ..Default::default()
+            };
+            compute_topology_with_options(db, space_id, &opts)
+        }
         "homology" => {
             let drift = compute_topology_drift(db, space_id, base_ref)?;
             Ok(TopologyReport {
@@ -1018,6 +1055,7 @@ pub fn compute_topology(
                     ),
                 ],
                 truncated: false,
+                ..Default::default()
             })
         }
         "hodge" => {
@@ -1031,6 +1069,7 @@ pub fn compute_topology(
                 ),
                 details: top,
                 truncated: nf >= 32,
+                ..Default::default()
             })
         }
         "sheaf" => {
@@ -1043,6 +1082,7 @@ pub fn compute_topology(
                 ),
                 details,
                 truncated,
+                ..Default::default()
             })
         }
         "dowker" => {
@@ -1056,6 +1096,7 @@ pub fn compute_topology(
                 ),
                 details,
                 truncated,
+                ..Default::default()
             })
         }
         "egraph" => {
@@ -1069,6 +1110,7 @@ pub fn compute_topology(
                 ),
                 details,
                 truncated,
+                ..Default::default()
             })
         }
         "cochange" => {
@@ -1082,6 +1124,7 @@ pub fn compute_topology(
                 ),
                 details,
                 truncated,
+                ..Default::default()
             })
         }
         "dbsp" => {
@@ -1095,6 +1138,7 @@ pub fn compute_topology(
                 ),
                 details,
                 truncated,
+                ..Default::default()
             })
         }
         "fca" => {
@@ -1107,6 +1151,7 @@ pub fn compute_topology(
                 ),
                 details: clusters,
                 truncated: false,
+                ..Default::default()
             })
         }
         "mdl" => {
@@ -1141,6 +1186,7 @@ pub fn compute_topology(
                 ),
                 details,
                 truncated: mdl.truncated,
+                ..Default::default()
             })
         }
         "slice" => {
@@ -1185,6 +1231,7 @@ pub fn compute_topology(
                     ),
                     details,
                     truncated: ni.truncated,
+                    ..Default::default()
                 });
             }
             let tgt = target.ok_or_else(|| {
@@ -1218,6 +1265,7 @@ pub fn compute_topology(
                 ),
                 details,
                 truncated: sl.truncated,
+                ..Default::default()
             })
         }
         "zset" => {
@@ -1237,10 +1285,11 @@ pub fn compute_topology(
                 summary: format!("zset support={} cached symbol metrics", z.distinct()),
                 details,
                 truncated: false,
+                ..Default::default()
             })
         }
         other => Err(CodeGraphenError::InvalidInput(format!(
-            "unknown topology analysis {other:?}: expected homology|hodge|sheaf|fca|mdl|slice|zset|dowker|egraph|cochange|dbsp"
+            "unknown topology analysis {other:?}: expected homology|hodge|sheaf|fca|mdl|slice|zset|dowker|egraph|cochange|dbsp|curvature|tropical"
         ))),
     }
 }

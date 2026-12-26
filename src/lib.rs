@@ -59,6 +59,7 @@ pub(crate) mod sync_sinks;
 pub(crate) mod sync_workspace;
 pub(crate) mod test_cmd;
 pub mod topo_v018_conformance;
+pub mod topo_v018_host;
 pub mod topo_v018_spec;
 pub mod verify;
 pub mod worktree;
@@ -72,14 +73,14 @@ pub use config::{InvariantRuleConfig, RepoConfig};
 pub use error::{CodeGraphenError, Result};
 pub use model::{
     AuditMathSummary, AuditReport, CallPathResult, CandidateCaller, CorrespondenceFinding,
-    CutReport, CycleWitness, DiffImpactReport, EvidenceRecord, EvidenceSummaryReport,
-    ExtractedFile, ExtractedRelation, ExtractedSymbol, FederatedCaller, GraphStats, HopNode,
-    ImpactReport, InvariantViolation, MdlOverviewReport, MinimalTestPlan, OverviewEntry,
-    OverviewLossMetrics, OverviewReport, ParseWarning, PathStepNode, RecommendedObservation,
-    RelationEdge, RelationTarget, ResolutionMutationResult, ResolutionRecord, ScenarioReport,
-    SearchHit, SelectedTest, SoundnessCertificate, SpecLink, SymbolBrief, SymbolContext,
-    SymbolKind, SymbolPayload, SymbolRefTarget, SyncReport, TopologyDriftSummary, TopologyReport,
-    VerifyReport, WhyChain,
+    CurvatureTopologyData, CutReport, CycleWitness, DiffImpactReport, EvidenceRecord,
+    EvidenceSummaryReport, ExtractedFile, ExtractedRelation, ExtractedSymbol, FederatedCaller,
+    GraphStats, HopNode, ImpactReport, InvariantViolation, MdlOverviewReport, MinimalTestPlan,
+    OverviewEntry, OverviewLossMetrics, OverviewReport, ParseWarning, PathStepNode,
+    RecommendedObservation, RelationEdge, RelationTarget, ResolutionMutationResult,
+    ResolutionRecord, ScenarioReport, SearchHit, SelectedTest, SoundnessCertificate, SpecLink,
+    SymbolBrief, SymbolContext, SymbolKind, SymbolPayload, SymbolRefTarget, SyncReport,
+    TopologyDriftSummary, TopologyReport, TropicalTopologyData, VerifyReport, WhyChain,
 };
 pub use query::CodeGraphQuery;
 pub use reasoning::DEFAULT_IMPACT_MAX_CALLERS;
@@ -88,3 +89,4 @@ pub use sync::{
     sync_repository, sync_repository_with_options, SyncOptions, CODE_SPACE_ID, EXTRACTOR_VERSION,
     UNRESOLVED_SOURCE_URI,
 };
+pub use topo_v018_host::TopologyOptions;

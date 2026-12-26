@@ -16,6 +16,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 impl CodeGraphQuery {
+    /// Runs HigherGraphen topology/math analysis with extended options
+    /// (`curvature`, `tropical`, and all legacy topology modes).
+    pub fn topology_with_options(
+        &self,
+        opts: &crate::topo_v018_host::TopologyOptions,
+    ) -> Result<crate::model::TopologyReport> {
+        crate::hg_math_cmd::compute_topology_with_options(&self.db, &self.space_id, opts)
+    }
+
     /// Audits repository consistency optionally scoped to `--path` / `paths` globs.
     pub fn audit_scoped(
         &self,

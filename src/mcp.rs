@@ -653,13 +653,23 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
         }
         "codegraph_topology" => {
             let analysis = req_str(args, "analysis")?;
-            let target = opt_str(args, "target");
-            let base_ref = opt_str(args, "base_ref");
-            let limit = opt_usize(args, "limit", 24);
-            let hs = opt_str_vec(args, "high_sources");
-            let ls = opt_str_vec(args, "low_sinks");
-            let san = opt_str_vec(args, "sanitizers");
-            let report = query.topology(analysis, target, base_ref, &hs, &ls, &san, limit)?;
+            let opts = crate::topo_v018_host::TopologyOptions {
+                analysis: analysis.to_owned(),
+                target: opt_str(args, "target").map(str::to_owned),
+                base_ref: opt_str(args, "base_ref").map(str::to_owned),
+                high_sources: opt_str_vec(args, "high_sources"),
+                low_sinks: opt_str_vec(args, "low_sinks"),
+                sanitizers: opt_str_vec(args, "sanitizers"),
+                limit: opt_usize(args, "limit", 24),
+                method: opt_str(args, "method").map(str::to_owned),
+                level: opt_str(args, "level").map(str::to_owned),
+                weight: opt_str(args, "weight").map(str::to_owned),
+                max_nodes: args
+                    .get("max_nodes")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize),
+            };
+            let report = query.topology_with_options(&opts)?;
             Ok(format::format_topology(&report))
         }
 

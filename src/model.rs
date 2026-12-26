@@ -1068,10 +1068,10 @@ pub struct ScenarioReport {
     pub affected_callers: Vec<String>,
 }
 
-/// Result of `codegraphen topology` across 7 mathematical modes.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+/// Result of `codegraphen topology` across 13 mathematical modes.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct TopologyReport {
-    /// Analysis mode (`homology`, `hodge`, `sheaf`, `fca`, `mdl`, `slice`, `zset`).
+    /// Analysis mode (`homology`, `hodge`, `sheaf`, `fca`, `mdl`, `slice`, `zset`, `dowker`, `egraph`, `cochange`, `dbsp`, `curvature`, `tropical`).
     pub analysis: String,
     /// Concise headline summary.
     pub summary: String,
@@ -1080,6 +1080,13 @@ pub struct TopologyReport {
     pub details: Vec<String>,
     /// True if bounded limits truncated the computation.
     pub truncated: bool,
+    /// Structured curvature metrics when `analysis == "curvature"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curvature: Option<CurvatureTopologyData>,
+    /// Structured tropical critical-path / cycle-mean metrics when `analysis == "tropical"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tropical: Option<TropicalTopologyData>,
 }
 
 pub use crate::model_evidence::{EvidenceRecord, EvidenceSummaryReport};
+pub use crate::topo_v018_spec::{CurvatureTopologyData, TropicalTopologyData};
