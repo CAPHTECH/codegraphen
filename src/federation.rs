@@ -1,6 +1,10 @@
 //! Cross-repository workspace federation backed by HigherGraphen `Morphism`.
 
 use crate::error::Result;
+use crate::federation_manifest::{
+    crate_for_rel_path, discover_downstream_deps, discover_upstream_crate_map,
+    manifest_fingerprint_part, norm_crate_ident, FileImportIndex,
+};
 use crate::model::FederatedCaller;
 use crate::storage::CodeGraphDb;
 use higher_graphen_core::{Confidence, Id, Provenance, ReviewStatus, SourceKind, SourceRef};
@@ -16,22 +20,23 @@ use std::path::{Path, PathBuf};
 const FED_MORPH_PREFIX: &str = "morph:fed:";
 const FED_FINGERPRINT_META_KEY: &str = "fed_sync_fingerprint";
 
-const IGNORED_SHORT_NAMES: &str = concat!(
-    "new get set id run len map fmt add ok err read open load save init test main from into ",
-    "drop next push pop insert remove delete update create build parse write close reset clear ",
-    "count check apply clone default is_empty as_str from_str to_string status output join empty ",
-    "filter path iter into_iter keys values contains extend retain drain split trim sort dedup ",
-    "first last take skip unwrap expect display format name kind label value error result report ",
-    "summary entry index items nodes edges cells lines bytes chars text data info meta config ",
-    "state mode role scope level score depth limit total valid exists finish start stop flush ",
-    "send recv poll wait lock unlock push_str",
-);
+const IGNORED_SHORT_NAMES: &str = "new default clone fmt from into drop eq cmp hash from_str";
 
 fn is_ignored_short_name(name: &str) -> bool {
     name.len() < 4
         || IGNORED_SHORT_NAMES
             .split_ascii_whitespace()
             .any(|w| w.eq_ignore_ascii_case(name))
+}
+
+fn receiver_type_from_label(label: &str) -> Option<&str> {
+    let (recv, _) = label.rsplit_once("::")?;
+    let recv = recv.trim();
+    if recv.is_empty() || recv.contains('[') {
+        None
+    } else {
+        Some(recv.rsplit("::").next().unwrap_or(recv).trim())
+    }
 }
 
 fn normalize_short_name(label: &str) -> &str {
@@ -115,27 +120,31 @@ fn build_federated_morphism(
     })
 }
 
-fn file_mentions_crate(
+fn file_imports_symbol(
     linked_root: &Path,
     rel_path: &str,
     crate_hints: &BTreeSet<String>,
-    cache: &mut BTreeMap<String, bool>,
+    short_name: &str,
+    receiver_type: Option<&str>,
+    cache: &mut BTreeMap<String, FileImportIndex>,
 ) -> bool {
     if crate_hints.is_empty() {
         return true;
     }
-    *cache.entry(rel_path.to_owned()).or_insert_with(|| {
-        let content = std::fs::read_to_string(linked_root.join(rel_path))
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        crate_hints.iter().any(|h| content.contains(h))
-    })
+    let idx = cache
+        .entry(rel_path.to_owned())
+        .or_insert_with(|| FileImportIndex::from_file(&linked_root.join(rel_path)));
+    idx.matches_symbol(crate_hints, short_name, receiver_type)
 }
+
+type UpstreamExport = (String, String, Option<String>, Option<String>);
 
 fn load_upstream_export_symbols(
     db: &CodeGraphDb,
     space_id: &Id,
-) -> Result<Vec<(String, String, Option<String>)>> {
+    repo_root: &Path,
+) -> Result<Vec<UpstreamExport>> {
+    let crate_map = discover_upstream_crate_map(repo_root);
     let mut stmt = db.space_store().connection().prepare(
         "SELECT c.cell_id, COALESCE(c.label, c.cell_id), COALESCE(p.rel_path, '')
          FROM hg_cells c
@@ -168,11 +177,9 @@ fn load_upstream_export_symbols(
         if is_ignored_short_name(&short) {
             continue;
         }
-        let crate_hint = rel_path
-            .strip_prefix("crates/")
-            .and_then(|r| r.split('/').next())
-            .map(str::to_owned);
-        out.push((cell_id, short, crate_hint));
+        let recv = receiver_type_from_label(&label).map(str::to_owned);
+        let crate_name = crate_for_rel_path(&crate_map, &rel_path);
+        out.push((cell_id, short, recv, crate_name));
     }
     Ok(out)
 }
@@ -190,12 +197,14 @@ fn file_stamp(path: &Path) -> (u64, u128) {
 }
 
 fn compute_fed_fingerprint(repo_root: &Path, linked_repos: &[String]) -> String {
-    let mut parts = Vec::with_capacity(linked_repos.len());
+    let mut parts = Vec::with_capacity(linked_repos.len() + 1);
+    parts.push(format!("up:{}", manifest_fingerprint_part(repo_root)));
     for raw in linked_repos {
         let root = resolve_linked_path(Some(repo_root), raw);
         let db = file_stamp(&root.join(".codegraphen/index.db"));
         let wal = file_stamp(&root.join(".codegraphen/index.db-wal"));
-        parts.push(format!("{raw}:{}:{}:{}:{}", db.0, db.1, wal.0, wal.1));
+        let mf = manifest_fingerprint_part(&root);
+        parts.push(format!("{raw}:{}:{}:{}:{}:{mf}", db.0, db.1, wal.0, wal.1));
     }
     parts.join("|")
 }
@@ -225,13 +234,15 @@ fn load_linked_short_name_index(linked_db: &CodeGraphDb) -> BTreeMap<String, Vec
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn match_symbol_mapping(
     linked_db: &CodeGraphDb,
     linked_root: &Path,
     src_cell_id: &str,
     short_name: &str,
+    receiver_type: Option<&str>,
     crate_hints: &BTreeSet<String>,
-    cache: &mut BTreeMap<String, bool>,
+    cache: &mut BTreeMap<String, FileImportIndex>,
     mapping: &mut BTreeMap<Id, Id>,
 ) {
     let Ok(src_id) = Id::new(src_cell_id.to_owned()) else {
@@ -255,7 +266,14 @@ fn match_symbol_mapping(
         };
         for (cid, _kind, _label, _rel, rel_path, _line, _conf, _is_test, _ctx) in inc_callers {
             if let Some(ref rp) = rel_path {
-                if !file_mentions_crate(linked_root, rp, crate_hints, cache) {
+                if !file_imports_symbol(
+                    linked_root,
+                    rp,
+                    crate_hints,
+                    short_name,
+                    receiver_type,
+                    cache,
+                ) {
                     continue;
                 }
             }
@@ -327,7 +345,7 @@ pub fn sync_federated_morphisms(
         return Ok(0);
     }
 
-    let upstream = load_upstream_export_symbols(db, space_id)?;
+    let upstream = load_upstream_export_symbols(db, space_id, repo_root)?;
     let mut active_ids = BTreeSet::new();
     let mut upserted = 0usize;
     for raw_repo in linked_repos {
@@ -340,18 +358,25 @@ pub fn sync_federated_morphisms(
             continue;
         };
         let repo_name = repo_name_from_path(&linked_root, raw_repo);
+        let downstream_deps = discover_downstream_deps(&linked_root);
         let short_idx = load_linked_short_name_index(&linked_db);
         let mut incoming_cache: BTreeMap<String, Vec<(String, Option<String>)>> = BTreeMap::new();
         let mut mapping: BTreeMap<Id, Id> = BTreeMap::new();
-        let mut cache: BTreeMap<String, bool> = BTreeMap::new();
-        for (cell_id, short, crate_hint) in &upstream {
+        let mut cache: BTreeMap<String, FileImportIndex> = BTreeMap::new();
+        for (cell_id, short, recv, crate_name) in &upstream {
+            if let (Some(ref deps), Some(ref cname)) = (&downstream_deps, crate_name) {
+                let norm = norm_crate_ident(cname);
+                if !deps.contains(&norm) && !deps.contains(&cname.to_ascii_lowercase()) {
+                    continue;
+                }
+            }
             let Some(hits) = short_idx.get(short) else {
                 continue;
             };
             let Ok(src_id) = Id::new(cell_id.clone()) else {
                 continue;
             };
-            let hints = crate_hint
+            let hints = crate_name
                 .as_ref()
                 .map(|c| build_crate_hints(std::slice::from_ref(c)))
                 .unwrap_or_default();
@@ -369,7 +394,14 @@ pub fn sync_federated_morphisms(
                 });
                 for (cid, rel_path) in callers {
                     if let Some(ref rp) = rel_path {
-                        if !file_mentions_crate(&linked_root, rp, &hints, &mut cache) {
+                        if !file_imports_symbol(
+                            &linked_root,
+                            rp,
+                            &hints,
+                            short,
+                            recv.as_deref(),
+                            &mut cache,
+                        ) {
                             continue;
                         }
                     }
@@ -460,7 +492,7 @@ pub fn detect_federated_drift_obstructions(
             continue;
         };
         let mut mapping: BTreeMap<Id, Id> = BTreeMap::new();
-        let mut cache: BTreeMap<String, bool> = BTreeMap::new();
+        let mut cache: BTreeMap<String, FileImportIndex> = BTreeMap::new();
         for (tid, lbl) in target_ids.iter().zip(target_labels.iter()) {
             if lbl.contains('[') {
                 continue;
@@ -474,6 +506,7 @@ pub fn detect_federated_drift_obstructions(
                 &linked_root,
                 tid,
                 short,
+                receiver_type_from_label(lbl),
                 &crate_hints,
                 &mut cache,
                 &mut mapping,
@@ -565,7 +598,7 @@ pub fn find_federated_callers(
             continue;
         };
         let repo_name = repo_name_from_path(&linked_root, raw_repo);
-        let mut crate_match_cache: BTreeMap<String, bool> = BTreeMap::new();
+        let mut crate_match_cache: BTreeMap<String, FileImportIndex> = BTreeMap::new();
 
         for name in &wanted_names {
             let Ok(hits) = linked_db.search_cells(name, None, None, true, 16) else {
@@ -581,14 +614,17 @@ pub fn find_federated_callers(
                 ) else {
                     continue;
                 };
+                let recv = receiver_type_from_label(&hit.label);
                 for (_cid, _kind, label, rel, rel_path, start_line, _conf, _is_test, _ctx) in
                     inc_callers
                 {
                     if let Some(ref rp) = rel_path {
-                        if !file_mentions_crate(
+                        if !file_imports_symbol(
                             &linked_root,
                             rp,
                             &crate_hints,
+                            name,
+                            recv,
                             &mut crate_match_cache,
                         ) {
                             continue;

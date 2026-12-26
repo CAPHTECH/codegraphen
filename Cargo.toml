@@ -13,12 +13,12 @@ exclude = [".github", ".codegraphen"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-higher-graphen-core = "0.16.0"
-higher-graphen-evidence = "0.16.0"
-higher-graphen-projection = "0.16.0"
-higher-graphen-reasoning = "0.16.0"
-higher-graphen-store-sqlite = "0.16.0"
-higher-graphen-structure = "0.16.0"
+higher-graphen-core = "0.17.0"
+higher-graphen-evidence = "0.17.0"
+higher-graphen-projection = "0.17.0"
+higher-graphen-reasoning = "0.17.0"
+higher-graphen-store-sqlite = "0.17.0"
+higher-graphen-structure = "0.17.0"
 ignore = "0.4"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

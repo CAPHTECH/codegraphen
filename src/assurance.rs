@@ -1,4 +1,4 @@
-//! Per-symbol assurance heatmap computed from persisted `evidence_records`
+//! Per-symbol assurance heatmap computed from persisted `hg_evidence`
 //! and materialized `hg_mat_reach` (`codegraphen:test_reach`) without forging `ReviewStatus::Accepted`.
 
 use crate::error::Result;
@@ -165,7 +165,7 @@ pub fn compute_assurance_heatmap(
     let tested_ids = db
         .space_store()
         .list_materialized_reach_targets(&space_id, crate::storage::TEST_REACH_VIEW_ID)?;
-    let records = load_all_evidence_records(conn)?;
+    let records = db.list_all_evidence_records()?;
 
     let needs_files = records
         .iter()
@@ -311,7 +311,7 @@ pub(crate) fn build_evidence_summary(
     promoted_edges: usize,
     cleared_possible_edges: usize,
 ) -> Result<EvidenceSummaryReport> {
-    let records = load_all_evidence_records(db.space_store().connection())?;
+    let records = db.list_all_evidence_records()?;
     let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
     let mut syms = BTreeSet::new();
     let mut hotspots = Vec::new();
@@ -347,7 +347,7 @@ pub(crate) fn build_evidence_summary(
     })
 }
 
-/// Returns compact assurance counts for `audit` ONLY when `evidence_records` is non-empty,
+/// Returns compact assurance counts for `audit` ONLY when `hg_evidence` is non-empty,
 /// avoiding overhead and output bloat on non-evidence repositories.
 pub fn compute_audit_assurance(db: &CodeGraphDb) -> Result<Option<AssuranceCounts>> {
     if db.count_evidence_records()? == 0 {
@@ -378,28 +378,6 @@ fn load_prod_callables(
     )?;
     let rows = stmt.query_map(params![sp_pk], |r| {
         Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-    })?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(Into::into)
-}
-
-fn load_all_evidence_records(conn: &rusqlite::Connection) -> Result<Vec<EvidenceRecord>> {
-    let mut stmt = conn.prepare(
-        "SELECT evidence_id, kind, subject_cell_id, target_cell_id, confidence, source_uri, witness_json, recorded_at
-         FROM evidence_records
-         ORDER BY evidence_id",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok(EvidenceRecord {
-            evidence_id: r.get(0)?,
-            kind: r.get(1)?,
-            subject_cell_id: r.get(2)?,
-            target_cell_id: r.get(3)?,
-            confidence: r.get(4)?,
-            source_uri: r.get(5)?,
-            witness_json: r.get(6)?,
-            recorded_at: r.get(7)?,
-        })
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
         .map_err(Into::into)
