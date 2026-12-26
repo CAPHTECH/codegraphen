@@ -1,5 +1,28 @@
 # Release Notes
 
+## v0.18.0 (2026-12-26)
+
+Upgrades the `higher-graphen` crate family to **`0.18.0`** and adds two new
+structural topology analysis modes — **`topology curvature`** (Forman-Ricci &
+bounded Ollivier-Ricci discrete curvature) and **`topology tropical`** (tropical
+critical-path, sole-bottleneck, and Karp maximum cycle mean analysis) — across
+both the CLI and MCP server while keeping MCP preset counts at **`core` = 6 /
+`full` = 20** and strictly preserving **`ReviewStatus::Unreviewed`**.
+
+### Highlights
+
+1. **`higher-graphen 0.18.0` Upgrade (PR #29)**:
+   - Upgrades all six `higher-graphen-*` crates (`core`, `evidence`, `projection`, `reasoning`, `store-sqlite`, `structure`) to `0.18.0`.
+2. **`topology curvature` — Discrete Ricci Curvature Analysis (PR #29)**:
+   - Adds `codegraphen topology curvature` supporting combinatorial Forman-Ricci (`--method forman`, default) and bounded Ollivier-Ricci (`--method ollivier|both`, `--max-nodes` clamped to `4..=64`, default `64`) to surface negative-curvature architectural bottlenecks and positive-curvature cohesive cores.
+   - Supports `--level auto|crates|files` granularity selection and optional `--target` scoping.
+3. **`topology tropical` — Tropical Critical-Path & Cycle-Mean Analysis (PR #29)**:
+   - Adds `codegraphen topology tropical` computing DAG critical paths with `is_sole_bottleneck` witnesses and cyclic `karp_max_cycle_mean` over dependency graphs.
+   - Supports `--weight coupling|unit`, `--level auto|crates|files`, and optional `--target` scoping.
+4. **MCP Integration & BoDD Architecture (PR #29)**:
+   - Exposes `curvature` and `tropical` analysis modes along with `method`, `level`, `weight`, and `max_nodes` parameters on MCP topology tools across both `full` and `core` presets without changing preset tool counts (`core` = 6 / `full` = 20).
+   - Implements the v0.18 topology boundary and analyzers via BoDD (`src/topo_v018_spec.rs`, `src/topo_v018_conformance.rs`, `src/hg_curvature.rs`, `src/hg_tropical.rs`, `src/topo_v018_host.rs`) backed by conformance and end-to-end integration test suites.
+
 ## v0.17.0 (2026-12-26)
 
 Adds first-class path/slice scoping (`--path <GLOB>`, `--scope-mode intersecting|closed`)
