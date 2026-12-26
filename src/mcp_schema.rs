@@ -98,6 +98,9 @@ pub(crate) fn core_tool_definitions() -> Value {
                     "level": { "type": "string" },
                     "budget": { "type": "integer" },
                     "analysis": { "type": "string" },
+                    "method": { "type": "string" },
+                    "weight": { "type": "string" },
+                    "max_nodes": { "type": "integer" },
                     "target": { "type": "string" },
                     "action": { "type": "string" },
                     "format": { "type": "string" },
@@ -398,17 +401,21 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "codegraph_topology",
-            "description": "Math analysis: homology, hodge, sheaf, fca, mdl, slice, zset, dowker, egraph, cochange, dbsp.",
+            "description": "Math analysis: homology, hodge, sheaf, fca, mdl, slice, zset, dowker, egraph, cochange, dbsp, curvature, tropical.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "repo": repo_prop(),
-                    "analysis": { "type": "string", "enum": ["homology", "hodge", "sheaf", "fca", "mdl", "slice", "zset", "dowker", "egraph", "cochange", "dbsp"] },
+                    "analysis": { "type": "string", "enum": ["homology", "hodge", "sheaf", "fca", "mdl", "slice", "zset", "dowker", "egraph", "cochange", "dbsp", "curvature", "tropical"] },
                     "target": { "type": "string" },
                     "base_ref": { "type": "string" },
                     "high_sources": { "type": "array", "items": { "type": "string" } },
                     "low_sinks": { "type": "array", "items": { "type": "string" } },
                     "sanitizers": { "type": "array", "items": { "type": "string" } },
+                    "method": { "type": "string", "enum": ["forman", "ollivier", "both"] },
+                    "level": { "type": "string", "enum": ["auto", "crates", "files"] },
+                    "weight": { "type": "string", "enum": ["coupling", "unit"] },
+                    "max_nodes": { "type": "integer" },
                     "limit": { "type": "integer" }
                 },
                 "required": ["analysis"]

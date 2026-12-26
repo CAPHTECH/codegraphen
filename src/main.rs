@@ -1,5 +1,7 @@
 //! CLI entrypoint for `codegraphen`.
 
+mod cli_topology;
+
 use clap::{Parser, Subcommand};
 use codegraphen::{
     format, hook, mcp, scope_spec::CycleScopeMode, sync_repository_with_options, verify, worktree,
@@ -363,29 +365,8 @@ enum Command {
         #[arg(long)]
         ref_b: Option<String>,
     },
-    /// Run HigherGraphen topology/math analysis (`homology|hodge|sheaf|fca|mdl|slice|zset|dowker|egraph|cochange|dbsp`).
-    Topology {
-        /// Analysis kind (`homology`, `hodge`, `sheaf`, `fca`, `mdl`, `slice`, `zset`, `dowker`, `egraph`, `cochange`, `dbsp`).
-        analysis: String,
-        /// Optional target symbol (for `mdl` or `slice`).
-        #[arg(long)]
-        target: Option<String>,
-        /// Optional base git ref (for `homology` drift).
-        #[arg(long)]
-        base_ref: Option<String>,
-        /// High-sensitivity sources for noninterference check (`slice` mode).
-        #[arg(long = "high-source", value_delimiter = ',')]
-        high_sources: Vec<String>,
-        /// Low-sensitivity sinks for noninterference check (`slice` mode).
-        #[arg(long = "low-sink", value_delimiter = ',')]
-        low_sinks: Vec<String>,
-        /// Sanitizer symbols blocking taint flow (`slice` mode).
-        #[arg(long = "sanitizer", value_delimiter = ',')]
-        sanitizers: Vec<String>,
-        /// Maximum output items / subgraph cap.
-        #[arg(long, default_value_t = 24)]
-        limit: usize,
-    },
+    /// Run HigherGraphen topology/math analysis (`homology|hodge|sheaf|fca|mdl|slice|zset|dowker|egraph|cochange|dbsp|curvature|tropical`).
+    Topology(cli_topology::TopologyArgs),
     /// Ingest LCOV/SCIP/witness/xiryu evidence, run on-demand LSP disambiguation, or summarize records.
     Evidence {
         /// Action: `ingest`, `summary`, or `lsp-resolve`.
@@ -835,31 +816,9 @@ fn run() -> Result<()> {
                 println!("{}", format::format_scenario(&report));
             }
         }
-        Command::Topology {
-            analysis,
-            target,
-            base_ref,
-            high_sources,
-            low_sinks,
-            sanitizers,
-            limit,
-        } => {
+        Command::Topology(args) => {
             let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
-            let query = CodeGraphQuery::open(&db_path)?;
-            let report = query.topology(
-                &analysis,
-                target.as_deref(),
-                base_ref.as_deref(),
-                &high_sources,
-                &low_sinks,
-                &sanitizers,
-                limit,
-            )?;
-            if cli.json {
-                print_json(&report)?;
-            } else {
-                println!("{}", format::format_topology(&report));
-            }
+            cli_topology::run_topology(&db_path, cli.json, &args)?;
         }
         Command::Evidence {
             action,
