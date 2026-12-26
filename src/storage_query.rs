@@ -1,7 +1,7 @@
 //! Cell search, target/selector resolution, neighborhood loading,
 //! and integer-keyed bidirectional BFS path queries for [`CodeGraphDb`].
 
-use crate::error::{CodeGraphenError, Result};
+use crate::error::Result;
 use crate::model::{HopNode, RelationEdge, SearchHit};
 use crate::storage::{
     is_test_rel_path, CodeGraphDb, CONTEXT_ID_EXPR, IS_TEST_EXPR, IS_UNRESOLVED_EXPR,
@@ -360,84 +360,7 @@ impl CodeGraphDb {
 
     /// Resolves a full `cell_id` or a short symbol name to a unique `cell_id`.
     pub fn resolve_target_cell(&self, query: &str) -> Result<String> {
-        let trimmed = query.trim();
-        if let Some(info) = self.load_cell_info(trimmed)? {
-            return Ok(info.id);
-        }
-
-        let Some(sp_pk) = self.code_space_pk()? else {
-            return Err(CodeGraphenError::InvalidInput(format!(
-                "cell not found: {trimmed}"
-            )));
-        };
-        let sql = format!(
-            "SELECT c.cell_id, COALESCE(c.label, c.cell_id), {IS_TEST_EXPR}, p.name, p.rel_path, p.start_line
-             FROM hg_cells c
-             LEFT JOIN hg_uris u ON u.uri_pk = c.uri_pk
-             LEFT JOIN symbol_payloads p ON p.cell_id = c.cell_id
-             WHERE c.space_pk = ?3
-               AND NOT {IS_UNRESOLVED_EXPR}
-               AND c.cell_type NOT IN ('code.file', 'code.crate', 'spec.file')
-               AND (COALESCE(c.label, c.cell_id) = ?1 OR p.name = ?1 OR COALESCE(c.label, c.cell_id) LIKE ?2)
-             ORDER BY COALESCE(c.label, c.cell_id), c.cell_id"
-        );
-        let mut stmt = self.store.connection().prepare(&sql)?;
-        let suffix_pattern = format!("%::{trimmed}");
-        let rows = stmt.query_map(params![trimmed, suffix_pattern, sp_pk], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)? != 0,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<i64>>(5)?,
-            ))
-        })?;
-
-        let mut exact_label = Vec::new();
-        let mut suffix_match = Vec::new();
-        let mut short_name = Vec::new();
-        for row in rows {
-            let item = row?;
-            let is_test = item.2 || item.4.as_deref().is_some_and(is_test_rel_path);
-            if item.1 == trimmed {
-                exact_label.push((is_test, item));
-            } else if item.1.ends_with(&format!("::{trimmed}")) {
-                suffix_match.push((is_test, item));
-            } else if item.3.as_deref() == Some(trimmed) {
-                short_name.push((is_test, item));
-            }
-        }
-
-        for bucket in [exact_label, suffix_match, short_name] {
-            if bucket.is_empty() {
-                continue;
-            }
-            if bucket.len() == 1 {
-                return Ok(bucket[0].1 .0.clone());
-            }
-            let non_test: Vec<_> = bucket.iter().filter(|(is_test, _)| !*is_test).collect();
-            if non_test.len() == 1 {
-                return Ok(non_test[0].1 .0.clone());
-            }
-            let preview: Vec<String> = bucket
-                .iter()
-                .take(10)
-                .map(|(_, (id, _, _, _, path, line))| match (path, line) {
-                    (Some(p), Some(l)) => format!("  - {id} ({p}:{l})"),
-                    _ => format!("  - {id}"),
-                })
-                .collect();
-            return Err(CodeGraphenError::InvalidInput(format!(
-                "ambiguous symbol {trimmed:?} ({} matches):\n{}",
-                bucket.len(),
-                preview.join("\n")
-            )));
-        }
-
-        Err(CodeGraphenError::InvalidInput(format!(
-            "cell not found: {trimmed}"
-        )))
+        self.resolve_target_cell_fast(query)
     }
 
     /// Resolves a target symbol optionally narrowed by a repository-relative `path_filter`.

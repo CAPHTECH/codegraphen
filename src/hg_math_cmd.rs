@@ -611,8 +611,8 @@ fn build_fca_clusters_scoped(
         scoped_top = in_scope_cells.iter().take(24).cloned().collect();
     }
     let mut map: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
-    for (from, to, _, _) in db.load_typed_edges_by_types(&["calls"])? {
-        if scoped_top.contains(&from) && !to.starts_with("unresolved:") && from != to {
+    for (from, to) in db.load_outgoing_calls_for_cells(&scoped_top)? {
+        if !to.starts_with("unresolved:") && from != to {
             if let (Ok(f), Ok(t)) = (Id::new(from), Id::new(to)) {
                 map.entry(f).or_default().insert(t);
             }
@@ -653,34 +653,9 @@ pub fn compute_audit_math_summary_scoped(
     mode: crate::scope_spec::CycleScopeMode,
 ) -> Result<AuditMathSummary> {
     use crate::scope_impl::DefaultScopedLayerOrderEngine;
-    use crate::scope_spec::{CrateDepEvidence, ScopedLayerOrderEngine, ScopedLayerOrderInput};
+    use crate::scope_spec::{ScopedLayerOrderEngine, ScopedLayerOrderInput};
 
-    let mut file_to_crate: BTreeMap<String, String> = BTreeMap::new();
-    for (crate_id, rel_path) in db.load_crate_file_memberships()? {
-        file_to_crate.insert(rel_path, crate_id);
-    }
-
-    let mut evidences = Vec::new();
-    for (from, to, _, _) in db.load_typed_edges_by_types(&["depends_on"])? {
-        let (Some(from_file), Some(to_file)) =
-            (from.strip_prefix("file:"), to.strip_prefix("file:"))
-        else {
-            continue;
-        };
-        if let (Some(from_crate), Some(to_crate)) =
-            (file_to_crate.get(from_file), file_to_crate.get(to_file))
-        {
-            if from_crate != to_crate {
-                evidences.push(CrateDepEvidence {
-                    from_file: from_file.to_owned(),
-                    to_file: to_file.to_owned(),
-                    from_crate: from_crate.clone(),
-                    to_crate: to_crate.clone(),
-                });
-            }
-        }
-    }
-
+    let evidences = db.load_scoped_crate_dep_evidences(in_scope_files, mode)?;
     let layer_res =
         DefaultScopedLayerOrderEngine.compute_scoped_layer_violations(&ScopedLayerOrderInput {
             evidences,
@@ -692,13 +667,16 @@ pub fn compute_audit_math_summary_scoped(
     let (sheaf_h1, _) = build_crate_sheaf_from_edges(space_id, &layer_res.scoped_crate_edges)?;
     let fca_clusters = build_fca_clusters_scoped(db, 5, in_scope_cells)?;
     let spec_cells = db.load_spec_cell_ids()?;
-    let spec_pullback_matched = db
-        .load_typed_edges_by_types(&["corresponds_to", "references"])?
-        .into_iter()
-        .filter(|(f, t, _, _)| {
-            spec_cells.contains(f) && (in_scope_cells.contains(f) || in_scope_cells.contains(t))
-        })
-        .count();
+    let spec_pullback_matched = if spec_cells.is_empty() {
+        0
+    } else {
+        db.load_typed_edges_by_types(&["corresponds_to", "references"])?
+            .into_iter()
+            .filter(|(f, t, _, _)| {
+                spec_cells.contains(f) && (in_scope_cells.contains(f) || in_scope_cells.contains(t))
+            })
+            .count()
+    };
     let evidence_count = db.count_evidence_records_for_cells(in_scope_cells)?;
     Ok(AuditMathSummary {
         hodge_gradient_ratio: grad_r,
@@ -1292,10 +1270,6 @@ pub fn compute_topology(
             "unknown topology analysis {other:?}: expected homology|hodge|sheaf|fca|mdl|slice|zset|dowker|egraph|cochange|dbsp|curvature|tropical"
         ))),
     }
-}
-
-pub(crate) fn infer_effect_bits(db: &CodeGraphDb, cell_id: &str) -> u32 {
-    infer_effect_and_locks(db, cell_id).0
 }
 
 fn infer_effect_and_locks(db: &CodeGraphDb, cell_id: &str) -> (u32, Vec<u32>, u32) {

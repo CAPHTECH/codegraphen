@@ -6,9 +6,10 @@
 //! `VIOLATION` verdicts, and unmodeled `EFFECT_DB` / `EFFECT_IO` or diff-target boundaries.
 
 use crate::error::{CodeGraphenError, Result};
-use crate::hg_math_cmd::{infer_effect_bits, EFFECT_DB, EFFECT_IO};
+use crate::hg_math_cmd::{EFFECT_DB, EFFECT_IO};
 use crate::model::EvidenceRecord;
 use crate::storage::{CodeGraphDb, IndexedFileRecord};
+use crate::storage_fast::infer_io_db_effect_bits_cached;
 pub use crate::xiryu_contract::build_xiryu_completion_candidates;
 pub(crate) use crate::xiryu_contract::{
     compute_target_hashes, has_xiryu_presence, match_indexed_path, normalize_path,
@@ -20,7 +21,7 @@ use higher_graphen_reasoning::obstruction::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Evidence record kind stored in `evidence_records.kind` for `xiryu` outputs.
 pub const XIRYU_EVIDENCE_KIND: &str = "xiryu";
@@ -245,51 +246,56 @@ pub fn collect_xiryu_audit_obstructions(
     prod_callables: &[String],
     prov: &Provenance,
 ) -> Result<Vec<Obstruction>> {
-    let indexed_files = db.load_indexed_files()?;
-    let records = db.list_evidence_records_by_kind(XIRYU_EVIDENCE_KIND)?;
-    if !has_xiryu_presence(&indexed_files, &records) {
+    let files = db.load_indexed_files()?;
+    collect_xiryu_audit_obstructions_with_files(db, space_id, prod_callables, prov, &files)
+}
+
+/// Variant of [`collect_xiryu_audit_obstructions`] reusing preloaded `indexed_files`.
+pub(crate) fn collect_xiryu_audit_obstructions_with_files(
+    db: &CodeGraphDb,
+    space_id: &Id,
+    prod_callables: &[String],
+    prov: &Provenance,
+    files: &BTreeMap<String, IndexedFileRecord>,
+) -> Result<Vec<Obstruction>> {
+    let recs = db.list_evidence_records_by_kind(XIRYU_EVIDENCE_KIND)?;
+    if !has_xiryu_presence(files, &recs) {
         return Ok(Vec::new());
     }
-    let repo_root = db.load_repo_root()?;
-
-    let mut obstructions = Vec::new();
-    let mut covered_cells = BTreeSet::new();
+    let root = db.load_repo_root()?;
+    let (mut obs, mut cov, mut fc) = (Vec::new(), BTreeSet::new(), HashMap::new());
     collect_record_obstructions(
         space_id,
-        &indexed_files,
-        repo_root.as_deref(),
-        &records,
+        files,
+        root.as_deref(),
+        &recs,
         None,
         prov,
-        &mut covered_cells,
-        &mut obstructions,
+        &mut cov,
+        &mut obs,
     )?;
-
-    let mut emitted = 0usize;
-    for cell_id in prod_callables {
-        if emitted >= MAX_AUDIT_UNMODELED_BOUNDARIES {
+    let base_obs = obs.len();
+    for cid in prod_callables {
+        if obs.len() - base_obs >= MAX_AUDIT_UNMODELED_BOUNDARIES {
             break;
         }
-        let eff_bits = infer_effect_bits(db, cell_id) & (EFFECT_DB | EFFECT_IO);
-        if eff_bits == 0 || is_boundary_covered(db, cell_id, &covered_cells)? {
+        let eff = infer_io_db_effect_bits_cached(db, cid, root.as_deref(), &mut fc);
+        if eff == 0 || is_boundary_covered(db, cid, &cov)? {
             continue;
         }
-        let summary = format_unmodeled_summary(db, cell_id, eff_bits, false);
-        obstructions.push(build_unmodeled_obstruction(
+        let s = format_unmodeled_summary(db, cid, eff, false);
+        obs.push(build_unmodeled_obstruction(
             space_id,
-            cell_id,
-            summary,
+            cid,
+            s,
             Severity::Medium,
             prov.clone(),
         )?);
-        emitted += 1;
     }
-    obstructions.extend(
-        crate::xiryu_diff::collect_unmodeled_caller_entry_obstructions(
-            db, space_id, &records, prov,
-        )?,
+    obs.extend(
+        crate::xiryu_diff::collect_unmodeled_caller_entry_obstructions(db, space_id, &recs, prov)?,
     );
-    Ok(obstructions)
+    Ok(obs)
 }
 
 /// Collects stale-evidence, violation, and unmodeled changed-target boundary obstructions
@@ -309,7 +315,7 @@ pub fn collect_xiryu_diff_obstructions(
 
     let mut relevant: BTreeSet<String> = target_ids.iter().cloned().collect();
     for tid in target_ids {
-        if let Ok(Some(p)) = db.load_payload(tid) {
+        if let Ok(Some(p)) = db.load_payload_meta(tid) {
             relevant.insert(format!("file:{}", p.rel_path));
         }
     }
@@ -328,10 +334,11 @@ pub fn collect_xiryu_diff_obstructions(
     )?;
 
     let spec_cells = db.load_spec_cell_ids()?;
+    let mut file_cache: HashMap<String, Option<String>> = HashMap::new();
     for tid in target_ids {
         if spec_cells.contains(tid)
             || db
-                .load_payload(tid)
+                .load_payload_meta(tid)
                 .ok()
                 .flatten()
                 .is_some_and(|p| p.is_test)
@@ -339,7 +346,8 @@ pub fn collect_xiryu_diff_obstructions(
         {
             continue;
         }
-        let eff_bits = infer_effect_bits(db, tid) & (EFFECT_DB | EFFECT_IO);
+        let eff_bits =
+            infer_io_db_effect_bits_cached(db, tid, repo_root.as_deref(), &mut file_cache);
         let severity = if eff_bits != 0 {
             Severity::High
         } else {
@@ -464,7 +472,7 @@ fn format_unmodeled_summary(
     eff_bits: u32,
     changed: bool,
 ) -> String {
-    let (label, rel_path) = match db.load_payload(cell_id).ok().flatten() {
+    let (label, rel_path) = match db.load_payload_meta(cell_id).ok().flatten() {
         Some(p) => (p.qualified_name, p.rel_path),
         None => (cell_id.to_owned(), String::new()),
     };
@@ -511,7 +519,7 @@ fn is_boundary_covered(
     if covered_cells.contains(cell_id) {
         return Ok(true);
     }
-    if let Ok(Some(p)) = db.load_payload(cell_id) {
+    if let Ok(Some(p)) = db.load_payload_meta(cell_id) {
         if covered_cells.contains(&format!("file:{}", p.rel_path)) {
             return Ok(true);
         }

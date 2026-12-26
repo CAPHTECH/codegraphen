@@ -2,11 +2,40 @@
 
 use crate::error::Result;
 use crate::storage::CodeGraphDb;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
-pub(crate) fn extract_contract_deltas(repo_root: &Path, git_ref: Option<&str>) -> Vec<String> {
+pub(crate) fn collect_git_diff_text(repo_root: &Path, git_ref: Option<&str>) -> Result<String> {
+    let trimmed_ref = git_ref.map(str::trim).filter(|s| !s.is_empty());
+    let invocations: Vec<Vec<&str>> = match trimmed_ref {
+        Some(r) => vec![vec!["diff", "--unified=0", r]],
+        None => vec![
+            vec!["diff", "--unified=0"],
+            vec!["diff", "--unified=0", "--cached"],
+        ],
+    };
+    let mut combined = String::new();
+    for args in invocations {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .args(&args)
+            .output()?;
+        if !output.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&text);
+    }
+    Ok(combined)
+}
+
+pub(crate) fn extract_contract_deltas_from_diff(text: &str) -> Vec<String> {
     const MARKERS: &[&str] = &[
         "pub fn ",
         "pub struct ",
@@ -18,67 +47,45 @@ pub(crate) fn extract_contract_deltas(repo_root: &Path, git_ref: Option<&str>) -
         "SCHEMA_VERSION",
         "EXTRACTOR_VERSION",
     ];
-    let trimmed_ref = git_ref.map(str::trim).filter(|s| !s.is_empty());
-    let invocations: Vec<Vec<&str>> = match trimmed_ref {
-        Some(r) => vec![vec!["diff", "--unified=0", r]],
-        None => vec![
-            vec!["diff", "--unified=0"],
-            vec!["diff", "--unified=0", "--cached"],
-        ],
-    };
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
-    for args in invocations {
-        let Ok(output) = Command::new("git")
-            .arg("-C")
-            .arg(repo_root)
-            .args(&args)
-            .output()
-        else {
-            continue;
-        };
-        if !output.status.success() {
+    let mut current_file: Option<String> = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("+++ b/") {
+            let t = rest.trim();
+            current_file = if t == "/dev/null" {
+                None
+            } else {
+                Some(t.to_owned())
+            };
             continue;
         }
-        let text = String::from_utf8_lossy(&output.stdout);
-        let mut current_file: Option<String> = None;
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("+++ b/") {
-                let t = rest.trim();
-                current_file = if t == "/dev/null" {
-                    None
-                } else {
-                    Some(t.to_owned())
-                };
-                continue;
-            }
-            if line.starts_with("+++") || line.starts_with("---") {
-                continue;
-            }
-            let is_delta = line.starts_with('+') || line.starts_with('-');
-            if !is_delta {
-                continue;
-            }
-            let body = line[1..].trim();
-            if !MARKERS.iter().any(|m| body.contains(m)) {
-                continue;
-            }
-            let sign = &line[..1];
-            let compact: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
-            let clipped = if compact.chars().count() > 110 {
-                let mut s: String = compact.chars().take(107).collect();
-                s.push_str("...");
-                s
-            } else {
-                compact
-            };
-            let rel = current_file.as_deref().unwrap_or("unknown");
-            let formatted = format!("{rel}: {sign}{clipped}");
-            if seen.insert(formatted.clone()) {
-                out.push(formatted);
-                if out.len() >= 12 {
-                    return out;
-                }
+        if line.starts_with("+++") || line.starts_with("---") {
+            continue;
+        }
+        let is_delta = line.starts_with('+') || line.starts_with('-');
+        if !is_delta {
+            continue;
+        }
+        let body = line[1..].trim();
+        if !MARKERS.iter().any(|m| body.contains(m)) {
+            continue;
+        }
+        let sign = &line[..1];
+        let compact: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let clipped = if compact.chars().count() > 110 {
+            let mut s: String = compact.chars().take(107).collect();
+            s.push_str("...");
+            s
+        } else {
+            compact
+        };
+        let rel = current_file.as_deref().unwrap_or("unknown");
+        let formatted = format!("{rel}: {sign}{clipped}");
+        if seen.insert(formatted.clone()) {
+            out.push(formatted);
+            if out.len() >= 12 {
+                return out;
             }
         }
     }
@@ -144,10 +151,15 @@ pub(crate) fn compute_structural_commit_diff(
         return (Vec::new(), Vec::new(), BTreeSet::new());
     }
     let reg = crate::analyzer::AnalyzerRegistry::with_defaults();
-    let mut summaries = Vec::new();
-    let mut matched_ids = Vec::new();
-    let mut seen_ids = BTreeSet::new();
     let mut crates = BTreeSet::new();
+
+    struct FileDiffWork {
+        rel: String,
+        before_spec: Option<String>,
+        after_spec: Option<String>,
+    }
+    let mut work_items: Vec<FileDiffWork> = Vec::new();
+    let mut batch_specs: Vec<String> = Vec::new();
 
     for line in String::from_utf8_lossy(&out.stdout).lines().take(40) {
         let mut cols = line.split('\t');
@@ -157,26 +169,70 @@ pub(crate) fn compute_structural_commit_diff(
         let Some(rel_raw) = cols.next() else {
             continue;
         };
-        let rel = if status.starts_with('R') {
-            cols.next().unwrap_or(rel_raw)
+        let is_rename_or_copy = status.starts_with('R') || status.starts_with('C');
+        let old_rel = rel_raw.replace('\\', "/");
+        let rel = if is_rename_or_copy {
+            cols.next().unwrap_or(rel_raw).replace('\\', "/")
         } else {
-            rel_raw
-        }
-        .replace('\\', "/");
+            old_rel.clone()
+        };
         if let Some(c) = rel
             .strip_prefix("crates/")
             .and_then(|r| r.split('/').next())
         {
             crates.insert(c.to_owned());
         }
-        let Some(analyzer) = reg.analyzer_for_path(Path::new(&rel)) else {
+        if reg.analyzer_for_path(Path::new(&rel)).is_none() {
             continue;
+        }
+        let before_spec = if status.starts_with('A') {
+            None
+        } else {
+            let s = format!("{base_ref}:{old_rel}");
+            batch_specs.push(s.clone());
+            Some(s)
         };
-        let before_src = git_show_blob(repo_root, base_ref, &rel);
-        let after_src = git_show_blob(repo_root, head_ref, &rel);
-        let before_syms = before_src
+        let after_spec = if status.starts_with('D') {
+            None
+        } else {
+            let s = format!("{head_ref}:{rel}");
+            batch_specs.push(s.clone());
+            Some(s)
+        };
+        work_items.push(FileDiffWork {
+            rel,
+            before_spec,
+            after_spec,
+        });
+    }
+
+    if work_items.is_empty() {
+        return (Vec::new(), Vec::new(), crates);
+    }
+
+    let blobs = git_show_blobs_batch(repo_root, &batch_specs);
+
+    // Parallelize per-file tree-sitter extraction across CPU cores while preserving
+    // exact deterministic output ordering.
+    type FileDiffResult = (String, Option<String>, Vec<String>);
+    let extract_one = |an_reg: &crate::analyzer::AnalyzerRegistry,
+                       item: &FileDiffWork|
+     -> FileDiffResult {
+        let Some(analyzer) = an_reg.analyzer_for_path(Path::new(&item.rel)) else {
+            return (item.rel.clone(), None, Vec::new());
+        };
+        let before_src = item
+            .before_spec
             .as_deref()
-            .and_then(|s| analyzer.extract_file(&rel, s).ok())
+            .and_then(|s| blobs.get(s))
+            .map(String::as_str);
+        let after_src = item
+            .after_spec
+            .as_deref()
+            .and_then(|s| blobs.get(s))
+            .map(String::as_str);
+        let before_syms = before_src
+            .and_then(|s| analyzer.extract_file(&item.rel, s).ok())
             .map(|f| {
                 f.symbols
                     .into_iter()
@@ -186,8 +242,7 @@ pub(crate) fn compute_structural_commit_diff(
             })
             .unwrap_or_default();
         let after_syms = after_src
-            .as_deref()
-            .and_then(|s| analyzer.extract_file(&rel, s).ok())
+            .and_then(|s| analyzer.extract_file(&item.rel, s).ok())
             .map(|f| {
                 f.symbols
                     .into_iter()
@@ -205,7 +260,7 @@ pub(crate) fn compute_structural_commit_diff(
                     added += 1;
                     changed_names.push(qname.clone());
                 }
-                Some((bsig, bsnip)) if bsig != asig => {
+                Some((bsig, _)) if bsig != asig => {
                     sig_chg += 1;
                     changed_names.push(qname.clone());
                 }
@@ -221,26 +276,79 @@ pub(crate) fn compute_structural_commit_diff(
                 removed += 1;
             }
         }
-        if added + sig_chg + body_chg + removed > 0 {
-            let short = rel.rsplit('/').next().unwrap_or(&rel);
+        let summary = if added + sig_chg + body_chg + removed > 0 {
+            let short = item.rel.rsplit('/').next().unwrap_or(&item.rel);
             let sample: Vec<&str> = changed_names
                 .iter()
                 .take(4)
                 .map(|n| n.rsplit("::").next().unwrap_or(n))
                 .collect();
             if sample.is_empty() {
-                summaries.push(format!(
+                Some(format!(
                     "{short}: +{added} ~sig:{sig_chg} ~body:{body_chg} -{removed}"
-                ));
+                ))
             } else {
-                summaries.push(format!(
+                Some(format!(
                     "{short}: +{added} ~sig:{sig_chg} ~body:{body_chg} -{removed} [{}]",
                     sample.join(", ")
-                ));
+                ))
             }
+        } else {
+            None
+        };
+        (item.rel.clone(), summary, changed_names)
+    };
+
+    let n_threads = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(work_items.len());
+    let parsed_results: Vec<FileDiffResult> = if n_threads <= 1 {
+        work_items
+            .iter()
+            .map(|item| extract_one(&reg, item))
+            .collect()
+    } else {
+        let chunk_size = work_items.len().div_ceil(n_threads);
+        let mut per_chunk: Vec<Vec<FileDiffResult>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = work_items
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        let local_reg = crate::analyzer::AnalyzerRegistry::with_defaults();
+                        chunk
+                            .iter()
+                            .map(|item| extract_one(&local_reg, item))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        let mut flat = Vec::with_capacity(work_items.len());
+        for chunk_res in per_chunk.drain(..) {
+            flat.extend(chunk_res);
         }
+        flat
+    };
+
+    let mut summaries = Vec::new();
+    let mut matched_ids = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    for (rel, summary, changed_names) in parsed_results {
+        if let Some(s) = summary {
+            summaries.push(s);
+        }
+        if changed_names.is_empty() {
+            continue;
+        }
+        let file_syms = db.load_file_symbol_ids_by_qname(&rel).unwrap_or_default();
         for qname in changed_names.into_iter().take(12) {
-            if let Ok(cid) = db.resolve_target_cell(&qname) {
+            let resolved = file_syms
+                .get(&qname)
+                .cloned()
+                .or_else(|| db.resolve_target_cell(&qname).ok());
+            if let Some(cid) = resolved {
                 if seen_ids.insert(cid.clone()) {
                     matched_ids.push(cid);
                 }
@@ -250,17 +358,98 @@ pub(crate) fn compute_structural_commit_diff(
     (summaries, matched_ids, crates)
 }
 
-fn git_show_blob(repo_root: &Path, git_ref: &str, rel_path: &str) -> Option<String> {
-    let spec = format!("{git_ref}:{rel_path}");
-    let out = Command::new("git")
+/// Fetches multiple git blob objects in a single `git cat-file --batch` subprocess,
+/// avoiding `2*N` per-file `git show` spawns.
+pub(crate) fn git_show_blobs_batch(repo_root: &Path, specs: &[String]) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    if specs.is_empty() {
+        return out;
+    }
+    // Deduplicate specs while keeping request order so each response aligns 1:1.
+    let mut unique_specs: Vec<&str> = Vec::with_capacity(specs.len());
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for s in specs {
+        if seen.insert(s.as_str()) {
+            unique_specs.push(s.as_str());
+        }
+    }
+
+    let Ok(mut child) = Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["show", &spec])
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return out;
+    };
+
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.wait();
+        return out;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        drop(stdin);
+        let _ = child.wait();
+        return out;
+    };
+
+    let mut payload = String::new();
+    for s in &unique_specs {
+        payload.push_str(s);
+        payload.push('\n');
+    }
+
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            let _ = stdin.write_all(payload.as_bytes());
+            drop(stdin);
+        });
+
+        let mut reader = BufReader::new(stdout);
+        let mut header = String::new();
+        for &spec in &unique_specs {
+            header.clear();
+            let Ok(n) = reader.read_line(&mut header) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            let trimmed = header.trim_end_matches(['\r', '\n']);
+            if trimmed.ends_with(" missing") || trimmed.ends_with(" ambiguous") {
+                continue;
+            }
+            let mut parts = trimmed.split_ascii_whitespace();
+            let Some(_oid) = parts.next() else {
+                continue;
+            };
+            let Some(obj_type) = parts.next() else {
+                continue;
+            };
+            let Some(size_str) = parts.next() else {
+                continue;
+            };
+            let Ok(size) = size_str.parse::<usize>() else {
+                continue;
+            };
+            let mut buf = vec![0u8; size];
+            if reader.read_exact(&mut buf).is_err() {
+                break;
+            }
+            // Consume the single trailing newline emitted after each object body.
+            let mut nl = [0u8; 1];
+            let _ = reader.read_exact(&mut nl);
+            if obj_type == "blob" {
+                out.insert(spec.to_owned(), String::from_utf8_lossy(&buf).into_owned());
+            }
+        }
+        let _ = writer.join();
+    });
+    let _ = child.wait();
+    out
 }
 
 /// Parses `git diff --unified=0` into changed symbol IDs via `load_symbols_in_line_ranges`.
@@ -287,38 +476,15 @@ fn collect_git_diff_hunks(
     repo_root: &Path,
     git_ref: Option<&str>,
 ) -> Result<BTreeMap<String, Vec<(usize, usize)>>> {
-    let trimmed_ref = git_ref.map(str::trim).filter(|s| !s.is_empty());
-    let mut hunks: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
-    let invocations: Vec<Vec<&str>> = match trimmed_ref {
-        Some(r) => vec![vec!["diff", "--unified=0", r]],
-        None => vec![
-            vec!["diff", "--unified=0"],
-            vec!["diff", "--unified=0", "--cached"],
-        ],
-    };
-    for args in invocations {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(repo_root)
-            .args(&args)
-            .output()?;
-        if !output.status.success() {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&output.stdout);
-        for (rel_path, ranges) in parse_unified_diff_hunks(&text) {
-            hunks.entry(rel_path).or_default().extend(ranges);
-        }
-    }
-    Ok(hunks)
+    let text = collect_git_diff_text(repo_root, git_ref)?;
+    Ok(parse_unified_diff_hunks(&text))
 }
 
-pub(crate) fn resolve_git_diff_breakdown(
+pub(crate) fn resolve_git_diff_breakdown_from_text(
     db: &CodeGraphDb,
-    repo_root: &Path,
-    git_ref: Option<&str>,
+    diff_text: &str,
 ) -> Result<(Vec<String>, BTreeSet<String>)> {
-    let hunks = collect_git_diff_hunks(repo_root, git_ref)?;
+    let hunks = parse_unified_diff_hunks(diff_text);
     let mut all_ids = Vec::new();
     let mut seen_all = BTreeSet::new();
     let mut prod_ids = Vec::new();

@@ -8,8 +8,8 @@ use crate::hg_advanced::{
 };
 use crate::hg_cut_invariants::{compute_spec_correspondences, evaluate_repo_invariants};
 use crate::hg_diff_git::{
-    compute_structural_commit_diff, extract_commit_summary, extract_contract_deltas,
-    resolve_git_diff_breakdown,
+    collect_git_diff_text, compute_structural_commit_diff, extract_commit_summary,
+    extract_contract_deltas_from_diff, resolve_git_diff_breakdown_from_text,
 };
 use crate::hg_min_tests::select_minimal_tests_with_graph;
 use crate::model::{CandidateCaller, DiffImpactReport, FederatedCaller, HopNode, MinimalTestPlan};
@@ -17,9 +17,6 @@ use crate::storage::CodeGraphDb;
 use higher_graphen_core::{Confidence, Id, Provenance, ReviewStatus, SourceKind, SourceRef};
 use higher_graphen_reasoning::completion::{
     detect_obstruction_completion_candidates, ObstructionCompletionInput,
-};
-use higher_graphen_structure::space::{
-    analyze_subgraph_in, SubgraphAnalyticsInput, TraversalDirection,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
@@ -95,6 +92,12 @@ pub fn compute_diff_impact_full(
             (Vec::new(), Vec::new(), BTreeSet::new())
         };
 
+    let cached_diff_text: Option<String> = if let Some(root) = repo_root {
+        Some(collect_git_diff_text(root, effective_ref)?)
+    } else {
+        None
+    };
+
     let (target_ids, co_changed_test_ids, source) = if !explicit_targets.is_empty() {
         let mut ids = Vec::new();
         for t in explicit_targets {
@@ -104,8 +107,8 @@ pub fn compute_diff_impact_full(
             }
         }
         (ids, BTreeSet::new(), "explicit".to_owned())
-    } else if let Some(root) = repo_root {
-        let (mut ids, changed_tests) = resolve_git_diff_breakdown(db, root, effective_ref)?;
+    } else if let Some(diff_text) = cached_diff_text.as_deref() {
+        let (mut ids, changed_tests) = resolve_git_diff_breakdown_from_text(db, diff_text)?;
         for sid in structural_ids {
             if !ids.contains(&sid) {
                 ids.push(sid);
@@ -166,21 +169,17 @@ pub fn compute_diff_impact_full(
     }
 
     let mut targets = Vec::with_capacity(target_ids.len());
-    let mut seed_ids = Vec::with_capacity(target_ids.len());
     for tid in &target_ids {
         targets.push(db.load_hop_node_meta(tid, 0, "changed".to_owned())?);
-        seed_ids.push(Id::new(tid.clone())?);
     }
 
-    let subgraph_input = SubgraphAnalyticsInput::new(space_id.clone())
-        .with_seed_cell_ids(seed_ids)
-        .with_relation_type("calls")?
-        .in_direction(TraversalDirection::Incoming)
-        .with_excluded_cell_type("code.unresolved")?
-        .with_preferred_context_id(Id::new("context:code")?)
-        .with_max_depth(max_depth)
-        .with_max_cells(DIFF_SUBGRAPH_MAX_CELLS);
-    let subgraph = analyze_subgraph_in(db.space_store(), &subgraph_input)?;
+    let subgraph = crate::subgraph_fast::analyze_diff_subgraph(
+        db,
+        space_id,
+        &target_ids,
+        max_depth,
+        DIFF_SUBGRAPH_MAX_CELLS,
+    )?;
 
     let rev_graph = ReverseCallGraph::load(db)?;
     let test_ids = db.load_test_cell_ids()?;
@@ -382,7 +381,7 @@ pub fn compute_diff_impact_full(
         source,
         prod_callers,
         articulation_points,
-        bridge_count: subgraph.bridge_incidence_ids.len(),
+        bridge_count: subgraph.bridge_count,
         minimal_test_plan,
         candidate_callers,
         propagated_possible_callers: abs.propagated_possible_callers,
@@ -394,8 +393,9 @@ pub fn compute_diff_impact_full(
         why_chains,
         pareto_note,
         topology_drift: None,
-        contract_deltas: repo_root
-            .map(|r| extract_contract_deltas(r, effective_ref))
+        contract_deltas: cached_diff_text
+            .as_deref()
+            .map(extract_contract_deltas_from_diff)
             .unwrap_or_default(),
         boundary_contracts: crate::boundary::collect_boundary_contracts(
             db,

@@ -118,6 +118,27 @@ pub fn select_minimal_tests_with_graph(
     max_depth: usize,
     budget: Option<usize>,
 ) -> Result<MinimalTestPlan> {
+    select_minimal_tests_fast(
+        db,
+        Some(rev_graph),
+        target_ids,
+        co_changed_test_ids,
+        max_depth,
+        budget,
+    )
+}
+
+/// Fast variant of [`select_minimal_tests_with_graph`] that avoids loading the
+/// full repository [`ReverseCallGraph`] or full `test_ids` set when `hg_mat_reach`
+/// covers all direct targets, lazily loading them only on cache-miss or adaptive deepening.
+pub(crate) fn select_minimal_tests_fast(
+    db: &CodeGraphDb,
+    preloaded_rev_graph: Option<&ReverseCallGraph>,
+    target_ids: &[String],
+    co_changed_test_ids: &BTreeSet<String>,
+    max_depth: usize,
+    budget: Option<usize>,
+) -> Result<MinimalTestPlan> {
     let mut universe_weights: BTreeMap<String, u32> = BTreeMap::new();
     let mut universe_labels: BTreeMap<String, String> = BTreeMap::new();
     let mut direct_target_ids: BTreeSet<String> = BTreeSet::new();
@@ -165,27 +186,13 @@ pub fn select_minimal_tests_with_graph(
         });
     }
 
-    let test_ids = db.load_test_cell_ids()?;
-    let rev_adj = &rev_graph.rev_calls;
-
-    // Test helpers (functions in `context:test` called by another test) are deprioritized
-    // behind runnable test entrypoints so `minimal tests` selects `#[test]` functions rather
-    // than internal helpers like `call_fix()` or `setup()`.
-    let test_helper_ids: BTreeSet<String> = test_ids
-        .iter()
-        .filter(|tid| {
-            rev_adj
-                .get(*tid)
-                .is_some_and(|callers| callers.iter().any(|(c, _)| test_ids.contains(c)))
-        })
-        .cloned()
-        .collect();
-
     let initial_depth = max_depth.max(6);
     let adaptive_cap = max_depth.max(12);
     let max_nodes = 4_000usize;
     let mut test_reach: BTreeMap<String, BTreeMap<String, ReachInfo>> = BTreeMap::new();
     let mut covered_at_initial: BTreeSet<String> = BTreeSet::new();
+    let mut owned_rev_graph: Option<ReverseCallGraph> = None;
+    let mut cached_test_ids: Option<BTreeSet<String>> = None;
 
     let universe_keys: Vec<String> = universe_weights.keys().cloned().collect();
     if let Some(cached) = db.load_cached_test_reach(&universe_keys, initial_depth)? {
@@ -203,8 +210,29 @@ pub fn select_minimal_tests_with_graph(
             }
         }
     } else {
+        let test_ids = match cached_test_ids.as_ref() {
+            Some(ids) => ids,
+            None => {
+                cached_test_ids = Some(db.load_test_cell_ids()?);
+                cached_test_ids.as_ref().ok_or_else(|| {
+                    crate::error::CodeGraphenError::InvalidInput("test_ids".into())
+                })?
+            }
+        };
+        let rev_adj = match preloaded_rev_graph {
+            Some(g) => &g.rev_calls,
+            None => {
+                owned_rev_graph = Some(ReverseCallGraph::load(db)?);
+                &owned_rev_graph
+                    .as_ref()
+                    .ok_or_else(|| {
+                        crate::error::CodeGraphenError::InvalidInput("rev_graph".into())
+                    })?
+                    .rev_calls
+            }
+        };
         for uid in &universe_keys {
-            let reached = bfs_reach_tests(uid, rev_adj, &test_ids, initial_depth, max_nodes);
+            let reached = bfs_reach_tests(uid, rev_adj, test_ids, initial_depth, max_nodes);
             if !reached.is_empty() {
                 covered_at_initial.insert(uid.clone());
             }
@@ -223,24 +251,35 @@ pub fn select_minimal_tests_with_graph(
         }
     }
 
-    for (tid, uid) in
-        crate::dynamic_evidence::load_dynamic_test_hits(db, &universe_keys, &test_ids)?
-    {
-        covered_at_initial.insert(uid.clone());
-        test_reach
-            .entry(tid)
-            .or_default()
-            .entry(uid)
-            .and_modify(|cur| {
-                cur.min_hops = cur.min_hops.min(1);
-                cur.min_cost = cur.min_cost.min(1);
-                cur.has_definite = true;
-            })
-            .or_insert(ReachInfo {
-                min_hops: 1,
-                min_cost: 1,
-                has_definite: true,
-            });
+    if db.count_evidence_records()? > 0 {
+        let test_ids = match cached_test_ids.as_ref() {
+            Some(ids) => ids,
+            None => {
+                cached_test_ids = Some(db.load_test_cell_ids()?);
+                cached_test_ids.as_ref().ok_or_else(|| {
+                    crate::error::CodeGraphenError::InvalidInput("test_ids".into())
+                })?
+            }
+        };
+        for (tid, uid) in
+            crate::dynamic_evidence::load_dynamic_test_hits(db, &universe_keys, test_ids)?
+        {
+            covered_at_initial.insert(uid.clone());
+            test_reach
+                .entry(tid)
+                .or_default()
+                .entry(uid)
+                .and_modify(|cur| {
+                    cur.min_hops = cur.min_hops.min(1);
+                    cur.min_cost = cur.min_cost.min(1);
+                    cur.has_definite = true;
+                })
+                .or_insert(ReachInfo {
+                    min_hops: 1,
+                    min_cost: 1,
+                    has_definite: true,
+                });
+        }
     }
 
     let uncovered_after_initial: Vec<String> = direct_target_ids
@@ -251,8 +290,31 @@ pub fn select_minimal_tests_with_graph(
 
     let (searched_depth, auto_deepened) =
         if !uncovered_after_initial.is_empty() && initial_depth < adaptive_cap {
+            let test_ids = match cached_test_ids.as_ref() {
+                Some(ids) => ids,
+                None => {
+                    cached_test_ids = Some(db.load_test_cell_ids()?);
+                    cached_test_ids.as_ref().ok_or_else(|| {
+                        crate::error::CodeGraphenError::InvalidInput("test_ids".into())
+                    })?
+                }
+            };
+            let rev_adj = match preloaded_rev_graph {
+                Some(g) => &g.rev_calls,
+                None => {
+                    if owned_rev_graph.is_none() {
+                        owned_rev_graph = Some(ReverseCallGraph::load(db)?);
+                    }
+                    &owned_rev_graph
+                        .as_ref()
+                        .ok_or_else(|| {
+                            crate::error::CodeGraphenError::InvalidInput("rev_graph".into())
+                        })?
+                        .rev_calls
+                }
+            };
             for uid in &uncovered_after_initial {
-                let reached = bfs_reach_tests(uid, rev_adj, &test_ids, adaptive_cap, max_nodes);
+                let reached = bfs_reach_tests(uid, rev_adj, test_ids, adaptive_cap, max_nodes);
                 for (tid, info) in reached {
                     test_reach
                         .entry(tid)
@@ -270,6 +332,16 @@ pub fn select_minimal_tests_with_graph(
         } else {
             (initial_depth, false)
         };
+
+    // Test helpers (functions in `context:test` called by another test) are deprioritized
+    // behind runnable test entrypoints so `minimal tests` selects `#[test]` functions rather
+    // than internal helpers like `call_fix()` or `setup()`.
+    let candidate_tests: BTreeSet<String> = test_reach
+        .keys()
+        .chain(co_changed_test_ids.iter())
+        .cloned()
+        .collect();
+    let test_helper_ids: BTreeSet<String> = db.load_test_helper_ids_for(&candidate_tests)?;
 
     let mut remaining_universe: BTreeMap<String, u32> = universe_weights.clone();
     let mut selected_order: Vec<String> = Vec::new();
