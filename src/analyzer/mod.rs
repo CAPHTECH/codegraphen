@@ -10,6 +10,7 @@ pub mod kotlin;
 pub mod php;
 pub mod python;
 pub mod rust;
+pub(crate) mod rust_use;
 pub mod spec;
 pub mod swift;
 pub mod typescript;

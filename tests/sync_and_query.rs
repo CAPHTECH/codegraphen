@@ -219,7 +219,7 @@ fn accepts_valid_rust_borrowing_variable_named_raw() {
 
     let report = sync_repository(&repo, &db, &registry).expect("sync valid &raw code");
     assert_eq!(report.files_added, 1);
-    assert_eq!(report.unresolved_cells, 1); // String::new is external stdlib
+    assert_eq!(report.unresolved_cells, 0); // String::new stdlib stub is suppressed
 
     let q = CodeGraphQuery::open(&db).expect("open query");
     let ctx = q.context("caller", false, false).expect("caller context");
@@ -828,7 +828,7 @@ fn upgrades_extractor_v3_database_to_v4_with_sqlite_v2_compression() {
 
     let first = sync_repository(&repo, &db, &registry).expect("initial v6 sync");
     assert!(!first.reindexed);
-    assert_eq!(EXTRACTOR_VERSION, "16");
+    assert_eq!(EXTRACTOR_VERSION, "17");
 
     // Simulate a v0.3.0 database with extractor_version = "3" and populated provenance_json.
     {
@@ -853,7 +853,7 @@ fn upgrades_extractor_v3_database_to_v4_with_sqlite_v2_compression() {
             .expect("open db")
             .load_extractor_version()
             .expect("version"),
-        Some("16".to_owned())
+        Some("17".to_owned())
     );
 
     // Verify schema v2 compression: standard cells have provenance_json = NULL and has_undirected = 0.
