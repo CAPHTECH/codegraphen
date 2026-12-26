@@ -304,10 +304,7 @@ impl CodeGraphDb {
             "SELECT subject_cell_id, target_cell_id FROM hg_evidence WHERE space_id = ?1",
         )?;
         let rows = stmt.query_map(params![crate::sync::CODE_SPACE_ID], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-            ))
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
         })?;
         let mut count = 0usize;
         for row in rows {

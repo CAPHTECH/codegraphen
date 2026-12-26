@@ -13,7 +13,9 @@ use std::str::FromStr;
 
 /// Controls whether scoped cycle and dependency analysis includes cross-boundary
 /// paths touching the slice or restricts strictly to the induced subgraph.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum CycleScopeMode {
     /// Include any cycle or cross-crate dependency edge touching at least one

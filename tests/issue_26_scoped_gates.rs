@@ -297,7 +297,12 @@ fn scoped_audit_multi_crate_and_fumizuki_single_bucket_layer_order_gates() {
     ]);
     assert!(!unscoped.status.success());
     let uj: Value = serde_json::from_slice(&unscoped.stdout).expect("unscoped audit json");
-    assert!(uj["math_summary"]["layer_order_violations"].as_u64().unwrap_or(0) > 0);
+    assert!(
+        uj["math_summary"]["layer_order_violations"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
     assert!(
         uj.get("scope").is_none(),
         "unscoped audit JSON must omit `scope`: {uj}"
@@ -361,7 +366,12 @@ fn scoped_audit_multi_crate_and_fumizuki_single_bucket_layer_order_gates() {
         "cyclic slice must fail under --fail-on-layer-violation"
     );
     let dj: Value = serde_json::from_slice(&scoped_dirty.stdout).expect("dirty audit json");
-    assert!(dj["math_summary"]["layer_order_violations"].as_u64().unwrap_or(0) > 0);
+    assert!(
+        dj["math_summary"]["layer_order_violations"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
 
     // Part B: Fumizuki-style single-bucket Swift repo (`Sources/*` -> `crate:Sources`,
     // `App/*` -> `crate:App`), where clean slice files (`Sources/Dict/`, `App/DictWiring/`)
@@ -930,26 +940,14 @@ max_depth = 6
         "src/api/aaa_legacy.rs",
         "pub fn aaa_legacy_api() { crate::db::aaa_legacy::aaa_legacy_db(); }\n",
     );
-    write_file(
-        &dir,
-        "src/db/aaa_legacy.rs",
-        "pub fn aaa_legacy_db() {}\n",
-    );
-    write_file(
-        &dir,
-        "src/auth/guard.rs",
-        "pub fn require_auth() {}\n",
-    );
+    write_file(&dir, "src/db/aaa_legacy.rs", "pub fn aaa_legacy_db() {}\n");
+    write_file(&dir, "src/auth/guard.rs", "pub fn require_auth() {}\n");
     write_file(
         &dir,
         "src/api/zzz_slice.rs",
         "pub fn zzz_slice_api() { crate::db::zzz_slice::zzz_slice_db(); }\n",
     );
-    write_file(
-        &dir,
-        "src/db/zzz_slice.rs",
-        "pub fn zzz_slice_db() {}\n",
-    );
+    write_file(&dir, "src/db/zzz_slice.rs", "pub fn zzz_slice_db() {}\n");
     write_file(
         &dir,
         "src/api/cross_slice.rs",
@@ -960,11 +958,7 @@ max_depth = 6
         "src/mid/outside.rs",
         "pub fn relay() { crate::db::cross_slice::cross_db(); }\n",
     );
-    write_file(
-        &dir,
-        "src/db/cross_slice.rs",
-        "pub fn cross_db() {}\n",
-    );
+    write_file(&dir, "src/db/cross_slice.rs", "pub fn cross_db() {}\n");
 
     assert!(run_cg(&["sync", "--repo", dir_str]).status.success());
 
