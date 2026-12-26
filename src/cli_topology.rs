@@ -43,7 +43,7 @@ pub(crate) struct TopologyArgs {
 
 /// Executes `codegraphen topology` and renders JSON or compact text output.
 pub(crate) fn run_topology(db_path: &Path, json: bool, args: &TopologyArgs) -> Result<()> {
-    let query = CodeGraphQuery::open(db_path)?;
+    let query = CodeGraphQuery::open_read_only(db_path)?;
     let report = query.topology_with_options(&TopologyOptions {
         analysis: args.analysis.clone(),
         target: args.target.clone(),

@@ -56,6 +56,7 @@ pub fn run_evidence_mut(
         } else {
             (0, 0)
         };
+        crate::storage_sync::try_nonblocking_wal_checkpoint(db.space_store().connection());
         return build_evidence_summary(db, "ingest", records.len(), limit, promoted, cleared);
     }
     run_evidence(db, action, format, file_path, limit)

@@ -76,9 +76,11 @@ pub(crate) const IS_TEST_EXPR: &str = "COALESCE(p.is_test, CASE WHEN EXISTS (SEL
 /// Local SQLite database backing `codegraphen`, wrapping HigherGraphen's [`SqliteSpaceStore`].
 pub struct CodeGraphDb {
     pub(crate) store: SqliteSpaceStore,
+    pub(crate) read_only: bool,
+    pub(crate) immutable: bool,
 }
 
-const SIDECAR_SCHEMA_SQL: &str = "
+pub(crate) const SIDECAR_SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS indexed_files (
     rel_path TEXT PRIMARY KEY,
     sha256 TEXT NOT NULL,
@@ -143,43 +145,12 @@ impl CodeGraphDb {
     /// Opens or creates the SQLite database at `path` and ensures both `hg_*`
     /// and `codegraphen` sidecar tables exist without acquiring write locks when
     /// the database is already initialized.
+    ///
+    /// Automatically falls back to read-only mode (and safe `immutable=1` when no
+    /// non-empty `-wal` / `-journal` exists) for read-only URIs or existing
+    /// databases in unwritable directories.
     pub fn open(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                if !parent.exists() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                if !parent.join(".gitignore").exists() {
-                    ensure_self_gitignore(parent)?;
-                }
-            }
-        }
-        let mut store = SqliteSpaceStore::open(path)?;
-        if !sidecar_schema_ready(store.connection())? {
-            store.with_transaction(|tx| {
-                if sidecar_schema_ready(tx.connection()).map_err(to_storage_err)? {
-                    return Ok(());
-                }
-                tx.connection()
-                    .execute_batch(SIDECAR_SCHEMA_SQL)
-                    .map_err(|err| {
-                        higher_graphen_core::CoreError::storage_failure(
-                            "sidecar_schema",
-                            err.to_string(),
-                        )
-                    })?;
-                ensure_column(
-                    tx.connection(),
-                    "symbol_payloads",
-                    "is_test",
-                    "INTEGER NOT NULL DEFAULT 0",
-                )
-                .map_err(to_storage_err)?;
-                migrate_legacy_evidence_records(tx.connection()).map_err(to_storage_err)?;
-                Ok(())
-            })?;
-        }
-        Ok(Self { store })
+        crate::storage_open::open_codegraph_db_auto(path)
     }
     /// Returns a shared reference to the underlying HigherGraphen [`SqliteSpaceStore`].
     #[must_use]
@@ -1163,7 +1134,7 @@ pub(crate) fn to_storage_err(err: CodeGraphenError) -> higher_graphen_core::Core
     higher_graphen_core::CoreError::storage_failure("sidecar_schema", err.to_string())
 }
 
-fn sidecar_schema_ready(conn: &rusqlite::Connection) -> Result<bool> {
+pub(crate) fn sidecar_schema_ready(conn: &rusqlite::Connection) -> Result<bool> {
     let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master
          WHERE (type = 'table' AND name IN ('indexed_files', 'symbol_payloads', 'mod_path_aliases', 'symbol_metrics'))
@@ -1191,7 +1162,7 @@ fn sidecar_schema_ready(conn: &rusqlite::Connection) -> Result<bool> {
     Ok(has_is_test)
 }
 
-fn migrate_legacy_evidence_records(conn: &rusqlite::Connection) -> Result<()> {
+pub(crate) fn migrate_legacy_evidence_records(conn: &rusqlite::Connection) -> Result<()> {
     let has_legacy: Option<i64> = conn
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'evidence_records' LIMIT 1",
@@ -1220,7 +1191,12 @@ fn migrate_legacy_evidence_records(conn: &rusqlite::Connection) -> Result<()> {
     Ok(())
 }
 
-fn ensure_column(conn: &rusqlite::Connection, table: &str, col: &str, decl: &str) -> Result<()> {
+pub(crate) fn ensure_column(
+    conn: &rusqlite::Connection,
+    table: &str,
+    col: &str,
+    decl: &str,
+) -> Result<()> {
     let sql = format!("PRAGMA table_info({table})");
     let mut stmt = conn.prepare(&sql)?;
     let exists = stmt

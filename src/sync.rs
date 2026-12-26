@@ -2,37 +2,42 @@
 //! a single atomic HigherGraphen `SpacePatch`, and row-level SQLite diffs.
 
 use crate::analyzer::AnalyzerRegistry;
-
 use crate::config::RepoConfig;
-
 use crate::error::{CodeGraphenError, Result};
-
 use crate::model::{ExtractedFile, ParseWarning, SyncReport};
-
 use crate::storage::{ensure_self_gitignore, CodeGraphDb, IndexedFileRecord, SyncCommit};
-
 use higher_graphen_core::{Confidence, Id, Provenance, SourceKind, SourceRef};
-
 use higher_graphen_structure::space::{Cell, CellQuery, Incidence, IncidenceQuery, SpaceReader};
-
 use ignore::{DirEntry, WalkBuilder};
-
 use sha2::{Digest, Sha256};
-
 use std::collections::{BTreeMap, BTreeSet};
-
 use std::ffi::OsString;
-
 use std::fs::{File, OpenOptions};
-
 use std::path::Path;
 
 struct SyncLockGuard {
-    _file: File,
+    _file: Option<File>,
 }
 
 fn acquire_sync_lock(db_path: &Path) -> Result<SyncLockGuard> {
-    if let Some(parent) = db_path.parent() {
+    let parsed = crate::storage_open::parse_db_path(db_path)?;
+    if parsed.is_read_only_uri() {
+        return Err(CodeGraphenError::InvalidInput(format!(
+            "cannot sync into read-only database URI: {}",
+            db_path.display()
+        )));
+    }
+    if parsed.disallows_create() && !parsed.fs_path.is_file() {
+        return Err(CodeGraphenError::InvalidInput(format!(
+            "index database not found at {} (URI mode forbids creating a new database)",
+            db_path.display()
+        )));
+    }
+    if parsed.is_memory {
+        return Ok(SyncLockGuard { _file: None });
+    }
+    let fs_path = &parsed.fs_path;
+    if let Some(parent) = fs_path.parent() {
         if !parent.as_os_str().is_empty() {
             if !parent.exists() {
                 std::fs::create_dir_all(parent)?;
@@ -42,7 +47,7 @@ fn acquire_sync_lock(db_path: &Path) -> Result<SyncLockGuard> {
             }
         }
     }
-    let mut lock_os: OsString = db_path.as_os_str().to_os_string();
+    let mut lock_os: OsString = fs_path.as_os_str().to_os_string();
     lock_os.push(".sync.lock");
     let file = OpenOptions::new()
         .create(true)
@@ -51,7 +56,7 @@ fn acquire_sync_lock(db_path: &Path) -> Result<SyncLockGuard> {
         .write(true)
         .open(lock_os)?;
     file.lock()?;
-    Ok(SyncLockGuard { _file: file })
+    Ok(SyncLockGuard { _file: Some(file) })
 }
 
 /// Stable HigherGraphen `Space` identifier used by `codegraphen`.
@@ -131,10 +136,10 @@ pub fn sync_repository_with_options(
     let repo_root_str = canonical_root.to_string_lossy().into_owned();
 
     // Lock-free read-only fast path: skip advisory lock and SQLite writes completely
-    // when an initialized DB is already up to date with disk and metadata.
-    if db_path.is_file() {
+    // when an initialized writable DB is already up to date with disk and metadata.
+    if crate::storage_open::db_file_exists(db_path) {
         let (scanned_initial, unindexed_initial) = scan_files(repo_root, effective_registry)?;
-        let db = CodeGraphDb::open(db_path)?;
+        let db = CodeGraphDb::open_read_write(db_path)?;
         let had_snapshot = db.has_snapshot()?;
         let stored_version = db.load_extractor_version()?;
         if had_snapshot && stored_version.as_deref() == Some(EXTRACTOR_VERSION) {
@@ -161,6 +166,11 @@ pub fn sync_repository_with_options(
                 && db.sync_metadata_matches(&unindexed_initial, &[])?
                 && db.load_repo_root()?.as_deref() == Some(repo_root_str.as_str())
             {
+                if crate::storage_open::has_nonempty_wal_sidecar(db_path) {
+                    crate::storage_sync::try_nonblocking_wal_checkpoint(
+                        db.space_store().connection(),
+                    );
+                }
                 let (_, unresolved_cells) = db.count_cells()?;
                 return Ok(SyncReport {
                     files_unchanged: unchanged,
@@ -174,7 +184,7 @@ pub fn sync_repository_with_options(
     // Serialize mutating syncs and cold/upgrade rebuilds across concurrent agents.
     let _sync_lock = acquire_sync_lock(db_path)?;
     let seeded_from_main = crate::worktree::seed_worktree_db_if_needed(repo_root, db_path);
-    let mut db = CodeGraphDb::open(db_path)?;
+    let mut db = CodeGraphDb::open_read_write(db_path)?;
     let had_snapshot = db.has_snapshot()?;
     let stored_version = db.load_extractor_version()?;
     let version_mismatch = stored_version.as_deref() != Some(EXTRACTOR_VERSION);
@@ -212,6 +222,7 @@ pub fn sync_repository_with_options(
                 &effective_linked,
             );
         }
+        crate::storage_sync::try_nonblocking_wal_checkpoint(db.space_store().connection());
         let (_, unresolved_cells) = db.count_cells()?;
         return Ok(SyncReport {
             files_unchanged: unchanged,
@@ -256,6 +267,7 @@ pub fn sync_repository_with_options(
                 &effective_linked,
             );
         }
+        crate::storage_sync::try_nonblocking_wal_checkpoint(db.space_store().connection());
         let (_, unresolved_cells) = db.count_cells()?;
         return Ok(SyncReport {
             files_unchanged: unchanged,
@@ -570,6 +582,7 @@ pub fn sync_repository_with_options(
         repo_root,
         &effective_linked,
     );
+    crate::storage_sync::try_nonblocking_wal_checkpoint(db.space_store().connection());
 
     let (_, unresolved_cells) = db.count_cells()?;
 

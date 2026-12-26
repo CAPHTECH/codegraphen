@@ -348,16 +348,21 @@ pub fn sync_federated_morphisms(
     let upstream = load_upstream_export_symbols(db, space_id, repo_root)?;
     let mut active_ids = BTreeSet::new();
     let mut upserted = 0usize;
+    let mut incomplete_refresh = false;
     for raw_repo in linked_repos {
         let linked_root = resolve_linked_path(Some(repo_root), raw_repo);
         let db_path = linked_root.join(".codegraphen/index.db");
-        if !crate::federation_discover::is_initialized_codegraphen_db_ro(&db_path) {
-            continue;
-        }
-        let Ok(linked_db) = CodeGraphDb::open(&db_path) else {
-            continue;
-        };
         let repo_name = repo_name_from_path(&linked_root, raw_repo);
+        let linked_db = match crate::federation_discover::open_linked_db_ro(&db_path) {
+            Ok(Some(db)) => db,
+            Ok(None) => continue,
+            Err(()) => {
+                let slug = sanitize_id_slug(&repo_name);
+                active_ids.extend(Id::new(format!("{FED_MORPH_PREFIX}{slug}")).ok());
+                incomplete_refresh = true;
+                continue;
+            }
+        };
         let downstream_deps = discover_downstream_deps(&linked_root);
         let short_idx = load_linked_short_name_index(&linked_db);
         let mut incoming_cache: BTreeMap<String, Vec<(String, Option<String>)>> = BTreeMap::new();
@@ -438,7 +443,11 @@ pub fn sync_federated_morphisms(
             let _ = db.space_store_mut().remove_morphism(&mid)?;
         }
     }
-    let fp = compute_fed_fingerprint(repo_root, linked_repos);
+    let fp = if incomplete_refresh {
+        String::new()
+    } else {
+        compute_fed_fingerprint(repo_root, linked_repos)
+    };
     db.space_store_mut()
         .set_meta(FED_FINGERPRINT_META_KEY, &fp)?;
     Ok(upserted)
@@ -488,7 +497,7 @@ pub fn detect_federated_drift_obstructions(
         if !crate::federation_discover::is_initialized_codegraphen_db_ro(&db_path) {
             continue;
         }
-        let Ok(linked_db) = CodeGraphDb::open(&db_path) else {
+        let Ok(linked_db) = CodeGraphDb::open_read_only(&db_path) else {
             continue;
         };
         let mut mapping: BTreeMap<Id, Id> = BTreeMap::new();
@@ -594,7 +603,7 @@ pub fn find_federated_callers(
         if !crate::federation_discover::is_initialized_codegraphen_db_ro(&db_path) {
             continue;
         }
-        let Ok(linked_db) = CodeGraphDb::open(&db_path) else {
+        let Ok(linked_db) = CodeGraphDb::open_read_only(&db_path) else {
             continue;
         };
         let repo_name = repo_name_from_path(&linked_root, raw_repo);

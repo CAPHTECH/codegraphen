@@ -5,7 +5,6 @@ use crate::federation_manifest::{
     discover_downstream_deps, discover_upstream_crate_map, extract_quoted_strings, is_ident_byte,
     norm_crate_ident, parse_workspace_members,
 };
-use rusqlite::OpenFlags;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -71,15 +70,25 @@ pub(crate) fn git_common_dir(repo_root: &Path) -> Option<PathBuf> {
     gitdir.canonicalize().ok()
 }
 
-/// Checks read-only whether `db_path` is an already-initialized `codegraphen` SQLite DB,
-/// without creating schemas, WAL files, or `.gitignore` in foreign repositories (M5).
-pub(crate) fn is_initialized_codegraphen_db_ro(db_path: &Path) -> bool {
+/// Result of a read-only probe against a linked repository's SQLite index.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LinkedDbProbe {
+    /// Database exists and contains the required core `codegraphen` tables.
+    Ready,
+    /// Database is absent or confirmed to lack the required `codegraphen` tables.
+    Uninitialized,
+    /// Database file exists but could not be opened read-only (e.g. locked or non-empty WAL on RO FS).
+    Inaccessible,
+}
+
+/// Probes read-only whether `db_path` is an initialized `codegraphen` SQLite DB,
+/// distinguishing confirmed uninitialized files from transient open failures.
+pub(crate) fn probe_codegraphen_db_ro(db_path: &Path) -> LinkedDbProbe {
     if !db_path.is_file() {
-        return false;
+        return LinkedDbProbe::Uninitialized;
     }
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let Ok(conn) = rusqlite::Connection::open_with_flags(db_path, flags) else {
-        return false;
+    let Ok(conn) = crate::storage_open::open_raw_ro_connection(db_path) else {
+        return LinkedDbProbe::Inaccessible;
     };
     let count: i64 = conn
         .query_row(
@@ -90,7 +99,31 @@ pub(crate) fn is_initialized_codegraphen_db_ro(db_path: &Path) -> bool {
             |r| r.get(0),
         )
         .unwrap_or(0);
-    count == 4
+    if count == 4 {
+        LinkedDbProbe::Ready
+    } else {
+        LinkedDbProbe::Uninitialized
+    }
+}
+
+/// Opens a linked repository's index strictly read-only, distinguishing confirmed
+/// uninitialized databases (`Ok(None)`) from transient open failures (`Err(())`).
+pub(crate) fn open_linked_db_ro(
+    db_path: &Path,
+) -> std::result::Result<Option<crate::storage::CodeGraphDb>, ()> {
+    match probe_codegraphen_db_ro(db_path) {
+        LinkedDbProbe::Uninitialized => Ok(None),
+        LinkedDbProbe::Inaccessible => Err(()),
+        LinkedDbProbe::Ready => crate::storage::CodeGraphDb::open_read_only(db_path)
+            .map(Some)
+            .map_err(|_| ()),
+    }
+}
+
+/// Checks read-only whether `db_path` is an already-initialized `codegraphen` SQLite DB,
+/// without creating schemas, WAL files, or `.gitignore` in foreign repositories (M5).
+pub(crate) fn is_initialized_codegraphen_db_ro(db_path: &Path) -> bool {
+    probe_codegraphen_db_ro(db_path) == LinkedDbProbe::Ready
 }
 
 /// Discovers external sibling and `Cargo.toml` path-dependency repositories that
