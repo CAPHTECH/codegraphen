@@ -148,23 +148,58 @@ pub fn evaluate_repo_invariants(
             }
             "acyclic" => {
                 let scope_filter = rule.scope.as_deref();
-                let mut opts = CycleSearchOptions::new()
-                    .with_relation_type("calls")
-                    .with_max_cycles(20);
-                if scope_filter.is_some() {
-                    opts = opts.with_max_cycles(50);
-                }
-                let cycles = find_simple_cycles_in(db.space_store(), space_id, &opts)?;
                 let allowed_scope: Option<BTreeSet<String>> = match scope_filter {
                     Some(sel) => Some(db.resolve_selector_cells(sel)?.into_iter().collect()),
                     None => None,
                 };
-                for cycle in cycles {
-                    let ids: Vec<String> = cycle
-                        .vertex_cell_ids
-                        .iter()
-                        .map(|id| id.as_str().to_owned())
-                        .collect();
+                let cycle_vertex_lists: Vec<Vec<String>> =
+                    if let Some(ref scope_set) = allowed_scope {
+                        use crate::scope_impl::DefaultScopedCycleEngine;
+                        use crate::scope_spec::{
+                            CycleScopeMode, ScopedCycleEngine, ScopedCycleInput,
+                        };
+                        let edges = db.load_edges_with_ids_by_type("calls")?;
+                        DefaultScopedCycleEngine
+                            .find_scoped_cycles(&ScopedCycleInput {
+                                edges,
+                                in_scope_vertices: scope_set.clone(),
+                                mode: CycleScopeMode::Intersecting,
+                                max_cycles: 50,
+                            })
+                            .into_iter()
+                            .map(|c| c.vertex_cell_ids)
+                            .collect()
+                    } else if let Some(focus) = focus_ids {
+                        use crate::scope_impl::DefaultScopedCycleEngine;
+                        use crate::scope_spec::{
+                            CycleScopeMode, ScopedCycleEngine, ScopedCycleInput,
+                        };
+                        let edges = db.load_edges_with_ids_by_type("calls")?;
+                        DefaultScopedCycleEngine
+                            .find_scoped_cycles(&ScopedCycleInput {
+                                edges,
+                                in_scope_vertices: focus.clone(),
+                                mode: CycleScopeMode::Intersecting,
+                                max_cycles: 50,
+                            })
+                            .into_iter()
+                            .map(|c| c.vertex_cell_ids)
+                            .collect()
+                    } else {
+                        let opts = CycleSearchOptions::new()
+                            .with_relation_type("calls")
+                            .with_max_cycles(20);
+                        find_simple_cycles_in(db.space_store(), space_id, &opts)?
+                            .into_iter()
+                            .map(|c| {
+                                c.vertex_cell_ids
+                                    .iter()
+                                    .map(|id| id.as_str().to_owned())
+                                    .collect()
+                            })
+                            .collect()
+                    };
+                for ids in cycle_vertex_lists {
                     if let Some(ref scope) = allowed_scope {
                         if !ids.iter().any(|id| scope.contains(id)) {
                             continue;

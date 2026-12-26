@@ -1107,6 +1107,16 @@ pub fn format_audit(report: &AuditReport) -> String {
         report.skipped_files.len(),
         report.obstructions.len()
     );
+    if let Some(ref scope) = report.scope {
+        let _ = write!(
+            out,
+            "\nscope: [{}] (mode={}, files={}, cells={})",
+            scope.paths.join(", "),
+            scope.mode,
+            scope.matched_files,
+            scope.matched_cells
+        );
+    }
     if !report.unindexed_extensions.is_empty() {
         let mut exts: Vec<(&String, &usize)> = report.unindexed_extensions.iter().collect();
         exts.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));

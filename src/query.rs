@@ -441,6 +441,27 @@ impl CodeGraphQuery {
         )
     }
 
+    /// Audits repository consistency optionally scoped to `--path` / `paths` globs.
+    pub fn audit_scoped(
+        &self,
+        repo_root: Option<&Path>,
+        check_test_coverage: bool,
+        scope_paths: &[String],
+        scope_mode: crate::scope_spec::CycleScopeMode,
+    ) -> Result<AuditReport> {
+        let invariants = repo_root
+            .map(|root| RepoConfig::load(root, &[]).invariants)
+            .unwrap_or_default();
+        reasoning::audit_repository_scoped(
+            &self.db,
+            &self.space_id,
+            check_test_coverage,
+            &invariants,
+            scope_paths,
+            scope_mode,
+        )
+    }
+
     /// Expands up to `max_depth` hops of forward callees for `target`.
     pub fn callees(
         &self,
@@ -624,6 +645,51 @@ impl CodeGraphQuery {
                     .collect(),
             })
             .collect())
+    }
+
+    /// Detects simple directed cycles optionally scoped to `--path` / `paths` globs.
+    ///
+    /// Delegates to [`Self::cycles`] unchanged when `scope_paths` is empty.
+    pub fn cycles_scoped(
+        &self,
+        relation_type: &str,
+        max_cycles: usize,
+        scope_paths: &[String],
+        scope_mode: crate::scope_spec::CycleScopeMode,
+    ) -> Result<Vec<CycleWitness>> {
+        if scope_paths.is_empty() {
+            return self.cycles(relation_type, max_cycles);
+        }
+        use crate::scope_impl::{DefaultScopePathMatcher, DefaultScopedCycleEngine};
+        use crate::scope_spec::{ScopePathMatcher, ScopedCycleEngine, ScopedCycleInput};
+
+        let matcher = DefaultScopePathMatcher::compile(scope_paths)?;
+        let indexed_paths: Vec<String> = self.db.load_indexed_files()?.into_keys().collect();
+        let matched_files = matcher.filter_paths(&indexed_paths)?;
+
+        let mut in_scope_vertices = BTreeSet::new();
+        for (cell_id, rel_path) in self.db.load_all_symbol_paths()? {
+            if matched_files.contains(&rel_path) {
+                in_scope_vertices.insert(cell_id);
+            }
+        }
+        for rel_path in &matched_files {
+            in_scope_vertices.insert(format!("file:{rel_path}"));
+            in_scope_vertices.insert(format!("face:mod:{rel_path}"));
+        }
+        for (crate_id, rel_path) in self.db.load_crate_file_memberships()? {
+            if matched_files.contains(&rel_path) {
+                in_scope_vertices.insert(crate_id);
+            }
+        }
+
+        let edges = self.db.load_edges_with_ids_by_type(relation_type)?;
+        Ok(DefaultScopedCycleEngine.find_scoped_cycles(&ScopedCycleInput {
+            edges,
+            in_scope_vertices,
+            mode: scope_mode,
+            max_cycles,
+        }))
     }
 
     /// Returns all non-file symbols defined in `rel_path` (exact or unique suffix match).

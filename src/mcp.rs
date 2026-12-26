@@ -517,8 +517,11 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
         }
         "codegraph_cycles" => {
             let relation = opt_str(args, "relation").unwrap_or("calls");
+            crate::verify::validate_relation_type(relation)?;
             let max_cycles = opt_usize(args, "max_cycles", 20);
-            let cycles = query.cycles(relation, max_cycles)?;
+            let paths = opt_scope_paths(args)?;
+            let scope_mode = opt_scope_mode(args)?;
+            let cycles = query.cycles_scoped(relation, max_cycles, &paths, scope_mode)?;
             if cycles.is_empty() {
                 return Ok("no cycles found".to_owned());
             }
@@ -630,7 +633,14 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
         }
         "codegraph_audit" => {
             let check_test_coverage = opt_bool(args, "check_test_coverage", false);
-            let report = query.audit_with_repo(target_repo.as_deref(), check_test_coverage)?;
+            let paths = opt_scope_paths(args)?;
+            let scope_mode = opt_scope_mode(args)?;
+            let report = query.audit_scoped(
+                target_repo.as_deref(),
+                check_test_coverage,
+                &paths,
+                scope_mode,
+            )?;
             Ok(format::format_audit(&report))
         }
         "codegraph_scenario" => {
@@ -692,6 +702,45 @@ fn opt_str_vec(args: &Value, key: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn opt_scope_paths(args: &Value) -> Result<Vec<String>> {
+    let Some(val) = args.get("paths") else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(arr) = val.as_array() else {
+        return Err(CodeGraphenError::InvalidInput(
+            "`paths` must be an array of glob strings".to_owned(),
+        ));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str() else {
+            return Err(CodeGraphenError::InvalidInput(
+                "`paths` entries must be strings".to_owned(),
+            ));
+        };
+        out.push(s.to_owned());
+    }
+    Ok(out)
+}
+
+fn opt_scope_mode(args: &Value) -> Result<crate::scope_spec::CycleScopeMode> {
+    let Some(val) = args.get("scope_mode") else {
+        return Ok(crate::scope_spec::CycleScopeMode::Intersecting);
+    };
+    if val.is_null() {
+        return Ok(crate::scope_spec::CycleScopeMode::Intersecting);
+    }
+    let Some(raw) = val.as_str() else {
+        return Err(CodeGraphenError::InvalidInput(
+            "`scope_mode` must be \"intersecting\" or \"closed\"".to_owned(),
+        ));
+    };
+    Ok(raw.parse::<crate::scope_spec::CycleScopeMode>()?)
 }
 
 fn extract_targets(args: &Value) -> Result<Vec<String>> {
@@ -776,6 +825,10 @@ fn core_tool_definitions() -> Value {
                     "to": { "type": "string" },
                     "target": { "type": "string" },
                     "before": { "type": "string" },
+                    "relation": { "type": "string" },
+                    "max_cycles": { "type": "integer" },
+                    "paths": { "type": "array", "items": { "type": "string" } },
+                    "scope_mode": { "type": "string", "enum": ["intersecting", "closed"] },
                     "depth": { "type": "integer" },
                     "include_indirect": { "type": "boolean" }
                 }
@@ -815,6 +868,9 @@ fn core_tool_definitions() -> Value {
                     "format": { "type": "string" },
                     "lsp_cmd": { "type": "string" },
                     "path": { "type": "string" },
+                    "paths": { "type": "array", "items": { "type": "string" } },
+                    "scope_mode": { "type": "string", "enum": ["intersecting", "closed"] },
+                    "check_test_coverage": { "type": "boolean" },
                     "limit": { "type": "integer" }
                 }
             }
@@ -947,13 +1003,15 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "codegraph_cycles",
-            "description": "Detect directed cycles.",
+            "description": "Detect directed cycles (optionally scoped by path globs).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "repo": repo_prop(),
                     "relation": { "type": "string" },
-                    "max_cycles": { "type": "integer" }
+                    "max_cycles": { "type": "integer" },
+                    "paths": { "type": "array", "items": { "type": "string" } },
+                    "scope_mode": { "type": "string", "enum": ["intersecting", "closed"] }
                 }
             }
         },
@@ -1078,12 +1136,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "codegraph_audit",
-            "description": "Audit graph consistency, Hodge/FCA/Sheaf health, and coverage gaps.",
+            "description": "Audit graph consistency, Hodge/FCA/Sheaf health, and coverage gaps (optionally scoped by path globs).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "repo": repo_prop(),
-                    "check_test_coverage": { "type": "boolean" }
+                    "check_test_coverage": { "type": "boolean" },
+                    "paths": { "type": "array", "items": { "type": "string" } },
+                    "scope_mode": { "type": "string", "enum": ["intersecting", "closed"] }
                 }
             }
         },

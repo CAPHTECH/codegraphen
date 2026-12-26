@@ -339,15 +339,25 @@ fn build_crate_hodge(
 ) -> Result<(f64, f64, Vec<String>, usize, usize, usize)> {
     let edges = db.load_typed_edges_by_types(&["depends_on"])?;
     let mut crate_edges = Vec::new();
-    let mut vertices = BTreeSet::new();
     for (from, to, _, _) in edges {
         if from.starts_with("crate:") && to.starts_with("crate:") && from != to {
-            vertices.insert(from.clone());
-            vertices.insert(to.clone());
             crate_edges.push((from, to));
         }
     }
     let _ = space_id;
+    build_crate_hodge_from_edges(&crate_edges)
+}
+
+fn build_crate_hodge_from_edges(
+    crate_edges: &[(String, String)],
+) -> Result<(f64, f64, Vec<String>, usize, usize, usize)> {
+    let mut vertices = BTreeSet::new();
+    for (from, to) in crate_edges {
+        if from != to {
+            vertices.insert(from.clone());
+            vertices.insert(to.clone());
+        }
+    }
     if crate_edges.is_empty() {
         return Ok((1.0, 0.0, Vec::new(), vertices.len(), 0, 0));
     }
@@ -431,18 +441,32 @@ fn build_crate_hodge(
 }
 
 fn build_crate_sheaf(db: &CodeGraphDb, space_id: &Id) -> Result<(usize, Vec<String>)> {
-    let edges = db.load_typed_edges_by_types(&["depends_on"])?;
+    let crate_edges: Vec<(String, String)> = db
+        .load_typed_edges_by_types(&["depends_on"])?
+        .into_iter()
+        .filter(|(from, to, _, _)| {
+            from.starts_with("crate:") && to.starts_with("crate:") && from != to
+        })
+        .map(|(from, to, _, _)| (from, to))
+        .collect();
+    build_crate_sheaf_from_edges(space_id, &crate_edges)
+}
+
+fn build_crate_sheaf_from_edges(
+    space_id: &Id,
+    crate_edges: &[(String, String)],
+) -> Result<(usize, Vec<String>)> {
     let mut vdims = BTreeMap::new();
     let mut edims = BTreeMap::new();
     let mut restrictions = Vec::new();
-    for (idx, (from, to, _, _)) in edges.into_iter().enumerate() {
-        if !(from.starts_with("crate:") && to.starts_with("crate:") && from != to) {
+    for (idx, (from, to)) in crate_edges.iter().enumerate() {
+        if from == to {
             continue;
         }
         if restrictions.len() >= 64 {
             break;
         }
-        let (Ok(fv), Ok(tv)) = (Id::new(from), Id::new(to)) else {
+        let (Ok(fv), Ok(tv)) = (Id::new(from.clone()), Id::new(to.clone())) else {
             continue;
         };
         let eid = Id::new(format!("sheaf:e:{idx}"))?;
@@ -564,6 +588,127 @@ pub fn compute_audit_math_summary(db: &CodeGraphDb, space_id: &Id) -> Result<Aud
         sheaf_h1_dimension: sheaf_h1,
         spec_pullback_matched,
         layer_order_violations,
+        evidence_count,
+    })
+}
+
+fn build_fca_clusters_scoped(
+    db: &CodeGraphDb,
+    limit: usize,
+    in_scope_cells: &BTreeSet<String>,
+) -> Result<Vec<String>> {
+    if in_scope_cells.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut scoped_top: BTreeSet<String> = db
+        .load_top_symbol_metrics(256)?
+        .into_iter()
+        .map(|r| r.0)
+        .filter(|cid| in_scope_cells.contains(cid))
+        .take(24)
+        .collect();
+    if scoped_top.is_empty() {
+        scoped_top = in_scope_cells.iter().take(24).cloned().collect();
+    }
+    let mut map: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
+    for (from, to, _, _) in db.load_typed_edges_by_types(&["calls"])? {
+        if scoped_top.contains(&from) && !to.starts_with("unresolved:") && from != to {
+            if let (Ok(f), Ok(t)) = (Id::new(from), Id::new(to)) {
+                map.entry(f).or_default().insert(t);
+            }
+        }
+    }
+    if map.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ctx = FormalContext::new(map);
+    let rep = compute_concept_lattice(&ctx, 64)?;
+    let mut out = Vec::new();
+    for grp in rep.object_equivalence_groups.into_iter().take(limit) {
+        let names: Vec<String> = grp
+            .members
+            .iter()
+            .map(|id| {
+                db.load_hop_node_meta(id.as_str(), 0, "fca".into())
+                    .map(|n| n.label)
+                    .unwrap_or_else(|_| id.as_str().to_owned())
+            })
+            .collect();
+        out.push(format!(
+            "equiv[{}] ({} shared callees)",
+            names.join(", "),
+            grp.shared_signature.len()
+        ));
+    }
+    Ok(out)
+}
+
+/// Computes compact mathematical health metrics scoped to `in_scope_files` / `in_scope_cells`
+/// using [`crate::scope_impl::DefaultScopedLayerOrderEngine`] (`[Q4]` Option A1).
+pub fn compute_audit_math_summary_scoped(
+    db: &CodeGraphDb,
+    space_id: &Id,
+    in_scope_files: &BTreeSet<String>,
+    in_scope_cells: &BTreeSet<String>,
+    mode: crate::scope_spec::CycleScopeMode,
+) -> Result<AuditMathSummary> {
+    use crate::scope_impl::DefaultScopedLayerOrderEngine;
+    use crate::scope_spec::{CrateDepEvidence, ScopedLayerOrderEngine, ScopedLayerOrderInput};
+
+    let mut file_to_crate: BTreeMap<String, String> = BTreeMap::new();
+    for (crate_id, rel_path) in db.load_crate_file_memberships()? {
+        file_to_crate.insert(rel_path, crate_id);
+    }
+
+    let mut evidences = Vec::new();
+    for (from, to, _, _) in db.load_typed_edges_by_types(&["depends_on"])? {
+        let (Some(from_file), Some(to_file)) =
+            (from.strip_prefix("file:"), to.strip_prefix("file:"))
+        else {
+            continue;
+        };
+        if let (Some(from_crate), Some(to_crate)) =
+            (file_to_crate.get(from_file), file_to_crate.get(to_file))
+        {
+            if from_crate != to_crate {
+                evidences.push(CrateDepEvidence {
+                    from_file: from_file.to_owned(),
+                    to_file: to_file.to_owned(),
+                    from_crate: from_crate.clone(),
+                    to_crate: to_crate.clone(),
+                });
+            }
+        }
+    }
+
+    let layer_res = DefaultScopedLayerOrderEngine.compute_scoped_layer_violations(
+        &ScopedLayerOrderInput {
+            evidences,
+            in_scope_files: in_scope_files.clone(),
+            mode,
+        },
+    );
+    let (grad_r, curl_r, top_curl, _, _, _) =
+        build_crate_hodge_from_edges(&layer_res.scoped_crate_edges)?;
+    let (sheaf_h1, _) = build_crate_sheaf_from_edges(space_id, &layer_res.scoped_crate_edges)?;
+    let fca_clusters = build_fca_clusters_scoped(db, 5, in_scope_cells)?;
+    let spec_cells = db.load_spec_cell_ids()?;
+    let spec_pullback_matched = db
+        .load_typed_edges_by_types(&["corresponds_to", "references"])?
+        .into_iter()
+        .filter(|(f, t, _, _)| {
+            spec_cells.contains(f) && (in_scope_cells.contains(f) || in_scope_cells.contains(t))
+        })
+        .count();
+    let evidence_count = db.count_evidence_records_for_cells(in_scope_cells)?;
+    Ok(AuditMathSummary {
+        hodge_gradient_ratio: grad_r,
+        hodge_curl_ratio: curl_r,
+        top_curl_edges: top_curl,
+        fca_clusters,
+        sheaf_h1_dimension: sheaf_h1,
+        spec_pullback_matched,
+        layer_order_violations: layer_res.violation_count,
         evidence_count,
     })
 }

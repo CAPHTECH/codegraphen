@@ -148,6 +148,13 @@ fn is_zero(n: &usize) -> bool {
 pub fn compute_assurance_heatmap(
     db: &CodeGraphDb,
 ) -> Result<(AssuranceCounts, Vec<SymbolAssurance>)> {
+    compute_assurance_heatmap_filtered(db, None)
+}
+
+fn compute_assurance_heatmap_filtered(
+    db: &CodeGraphDb,
+    in_scope_cells: Option<&BTreeSet<String>>,
+) -> Result<(AssuranceCounts, Vec<SymbolAssurance>)> {
     let conn = db.space_store().connection();
     let Some(sp_pk): Option<i64> = conn
         .query_row(
@@ -160,7 +167,10 @@ pub fn compute_assurance_heatmap(
         return Ok((AssuranceCounts::default(), Vec::new()));
     };
 
-    let callables = load_prod_callables(conn, sp_pk)?;
+    let mut callables = load_prod_callables(conn, sp_pk)?;
+    if let Some(scope) = in_scope_cells {
+        callables.retain(|(_, cell_id, _, _)| scope.contains(cell_id));
+    }
     let space_id = Id::new(CODE_SPACE_ID)?;
     let tested_ids = db
         .space_store()
@@ -354,6 +364,18 @@ pub fn compute_audit_assurance(db: &CodeGraphDb) -> Result<Option<AssuranceCount
         return Ok(None);
     }
     let (counts, _) = compute_assurance_heatmap(db)?;
+    Ok(Some(counts))
+}
+
+/// Returns compact assurance counts scoped to `in_scope_cells` for `audit --path`.
+pub fn compute_audit_assurance_scoped(
+    db: &CodeGraphDb,
+    in_scope_cells: &BTreeSet<String>,
+) -> Result<Option<AssuranceCounts>> {
+    if db.count_evidence_records_for_cells(in_scope_cells)? == 0 {
+        return Ok(None);
+    }
+    let (counts, _) = compute_assurance_heatmap_filtered(db, Some(in_scope_cells))?;
     Ok(Some(counts))
 }
 
