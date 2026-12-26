@@ -1,5 +1,36 @@
 # Release Notes
 
+## v0.16.0
+
+Adds CI/gate-friendly non-zero exit flags, fail-closed stdlib side-effect sink
+canonicalization and multi-cell verification, consistent `sync --repo` /
+`index --repo` CLI options, zero-config auto-evidence & auto-federation
+discovery, pure stdlib stub suppression, non-blocking WAL/VACUUM maintenance,
+and splits 3 legacy monoliths — with **zero new external dependencies**, MCP
+preset counts kept at **`core` = 6 / `full` = 20**, and
+**`ReviewStatus::Unreviewed`** strictly preserved.
+
+### Highlights
+
+1. **CI Gate Exit Flags & Fail-Closed `verify` (CAPHTECH/codegraphen#22, PR #24)**:
+   - `verify --fail-on-unsafe` exits `1` on `unsafe | violated | unknown` while emitting valid JSON on stdout.
+   - `cycles --fail-on-cycles` exits `1` when cycles exist (with relation-type validation).
+   - `audit --fail-on-layer-violation` fails closed when `math_summary` is missing or `layer_order_violations > 0`.
+   - Read-only gate commands verify the index DB exists upfront with an explicit error message.
+   - Canonicalizes stdlib side-effect sinks across aliases, globs (`__glob__:*`), `OpenOptions`, leading `::`, block-local `use`, and `static` initializers (extractor v18).
+   - Adds multi-cell `verify` selectors (`crate:*`, `context:*`, path prefixes, `boundary:config:`, `boundary:db:`, `unresolved:*`, canonical stdlib sinks) unioning defined symbols and unresolved sinks with a strict empty-sink allowlist.
+   - Implements exact unguarded-reachability BFS for `always_before` (diamond paths) and strict single-symbol resolution for `--before` guards.
+   - Fixes block-scoped `local_aliases` via `CallCtx` in `src/analyzer/rust.rs` so function-local `use` never leaks into sibling functions or file-wide `import_aliases`.
+   - Documents gate Known Limitations in `README.md`.
+2. **CLI `--repo` Consistency (PR #24)**:
+   - Renames the positional field on `index` / `sync` to `repo_path` so `sync --repo`, `index --repo`, `--repo <dir> sync`, and positional `sync <dir>` all work consistently.
+3. **Hardening, Zero-Config Discovery & Monolith Splits (PR #23, PR #24)**:
+   - Suppresses pure stdlib/prelude `code.unresolved` stubs while keeping external crates, side-effecting sinks, and deleted internal symbols visible (retaining incremental-vs-fresh parity).
+   - Expands Rust grouped `use` declarations cleanly via `src/analyzer/rust_use.rs`.
+   - Adds non-blocking WAL truncation and freelist `VACUUM` maintenance (`busy_timeout = 0`) when active SQLite readers hold locks (DB+WAL `27 MB → 8.7 MB` on `codegraphen`, `27 MB → 16.99 MB` on `higher-graphen`).
+   - Adds zero-config auto-discovery for local evidence (`src/sync_auto.rs`, with exact `auto_evidence_ids` pruning and `space_id` fix) and worktree-safe, read-only sibling/path-dep federation (`src/federation_discover.rs`, opt-out via `.codegraphen.toml`).
+   - Splits `src/sync.rs`, `src/storage.rs`, and `src/hg_advanced.rs` with tightened ratchets in `scripts/check-code-quality.py`, and extracts `src/hook.rs`, `src/sync_sinks.rs`, and `src/verify.rs`.
+
 ## v0.15.0
 
 Upgrades `codegraphen` to **`higher-graphen v0.17.0`** (SQLite Schema v6),
