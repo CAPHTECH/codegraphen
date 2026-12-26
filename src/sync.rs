@@ -69,11 +69,11 @@ pub(crate) const DEPENDS_SOURCE_URI: &str = "codegraphen://depends";
 /// on the next sync.
 pub const EXTRACTOR_VERSION: &str = "18";
 
-struct DiskFile {
-    rel_path: String,
-    language: String,
-    sha256: String,
-    bytes: Vec<u8>,
+pub(crate) struct DiskFile {
+    pub(crate) rel_path: String,
+    pub(crate) language: String,
+    pub(crate) sha256: String,
+    pub(crate) bytes: Vec<u8>,
 }
 
 /// Options controlling incremental repository synchronization.
@@ -130,11 +130,10 @@ pub fn sync_repository_with_options(
         .unwrap_or_else(|_| repo_root.to_path_buf());
     let repo_root_str = canonical_root.to_string_lossy().into_owned();
 
-    let (scanned_initial, unindexed_initial) = scan_files(repo_root, effective_registry)?;
-
     // Lock-free read-only fast path: skip advisory lock and SQLite writes completely
     // when an initialized DB is already up to date with disk and metadata.
     if db_path.is_file() {
+        let (scanned_initial, unindexed_initial) = scan_files(repo_root, effective_registry)?;
         let db = CodeGraphDb::open(db_path)?;
         let had_snapshot = db.has_snapshot()?;
         let stored_version = db.load_extractor_version()?;
@@ -180,7 +179,8 @@ pub fn sync_repository_with_options(
     let stored_version = db.load_extractor_version()?;
     let version_mismatch = stored_version.as_deref() != Some(EXTRACTOR_VERSION);
     let needs_full_reindex = version_mismatch && had_snapshot;
-    let existing_files = if needs_full_reindex {
+    let is_fresh_build = !had_snapshot || needs_full_reindex;
+    let existing_files = if is_fresh_build {
         BTreeMap::new()
     } else {
         db.load_indexed_files()?
@@ -282,7 +282,7 @@ pub fn sync_repository_with_options(
     let deleted_set: BTreeSet<&str> = deleted.iter().map(String::as_str).collect();
     let replaced_uris: BTreeSet<&str> = parsed_files.iter().map(|f| f.rel_path.as_str()).collect();
     let workspace_crates = discover_workspace_crates(repo_root);
-    let existing_mod_aliases = if needs_full_reindex {
+    let existing_mod_aliases = if is_fresh_build {
         Vec::new()
     } else {
         db.load_mod_path_aliases()?
@@ -304,7 +304,7 @@ pub fn sync_repository_with_options(
     let has_new_mod_path_alias = new_mod_path_aliases
         .iter()
         .any(|a| !existing_mod_alias_set.contains(a));
-    let symbol_index = if needs_full_reindex {
+    let symbol_index = if is_fresh_build {
         build_symbol_index(
             &[],
             &existing_files,
@@ -329,7 +329,7 @@ pub fn sync_repository_with_options(
 
     let mut drop_inc_ids = BTreeSet::new();
     let mut existing_changed_cells = Vec::new();
-    if !needs_full_reindex {
+    if !is_fresh_build {
         for uri in deleted_set.iter().chain(replaced_uris.iter()) {
             let incs = db.space_store().query_incidences_view(
                 &IncidenceQuery::new()
@@ -363,9 +363,12 @@ pub fn sync_repository_with_options(
         &keep_cell_ids,
     );
 
-    let accepted_resolutions = db
-        .space_store()
-        .list_accepted_resolutions(&space_id, None, None)?;
+    let accepted_resolutions = if is_fresh_build && !needs_full_reindex {
+        Vec::new()
+    } else {
+        db.space_store()
+            .list_accepted_resolutions(&space_id, None, None)?
+    };
     let accepted_pairs: BTreeSet<(String, String, String)> = accepted_resolutions
         .iter()
         .map(|r| {
@@ -377,22 +380,13 @@ pub fn sync_repository_with_options(
         })
         .collect();
 
-    let mut needed_stubs: BTreeMap<Id, Cell> = BTreeMap::new();
-    let mut new_incidences: BTreeMap<Id, Incidence> = BTreeMap::new();
-    for extracted in &parsed_files {
-        for rel in &extracted.relations {
-            for inc in resolve_relation(
-                &space_id,
-                extracted,
-                rel,
-                &symbol_index,
-                &accepted_pairs,
-                &mut needed_stubs,
-            )? {
-                new_incidences.insert(inc.id.clone(), inc);
-            }
-        }
-    }
+    let (mut needed_stubs, mut new_incidences) =
+        crate::sync_phases::resolve_parsed_relations_parallel(
+            &space_id,
+            &parsed_files,
+            &symbol_index,
+            &accepted_pairs,
+        )?;
 
     let res_ctx = crate::sync_phases::ResolutionSyncCtx {
         db: &db,
@@ -400,7 +394,7 @@ pub fn sync_repository_with_options(
         accepted_resolutions: &accepted_resolutions,
         doomed_cell_ids: &doomed_cell_ids,
         keep_cell_ids: &keep_cell_ids,
-        needs_full_reindex,
+        needs_full_reindex: is_fresh_build,
     };
     let stale_resolution_keys = crate::sync_phases::reconcile_accepted_resolutions(
         &res_ctx,
@@ -408,7 +402,7 @@ pub fn sync_repository_with_options(
         &mut drop_inc_ids,
     )?;
 
-    let rebound_uris = if !needs_full_reindex {
+    let rebound_uris = if !is_fresh_build {
         let rebind_ctx = crate::sync_rebind::RebindContext {
             db: &db,
             space_id: &space_id,
@@ -452,7 +446,7 @@ pub fn sync_repository_with_options(
         deleted_set: &deleted_set,
         replaced_uris: &replaced_uris,
         rebound_uris: &rebound_uris,
-        needs_full_reindex,
+        needs_full_reindex: is_fresh_build,
     };
     let crate_cells = crate::sync_phases::reconcile_crates_and_depends(
         &crates_ctx,
@@ -460,40 +454,51 @@ pub fn sync_repository_with_options(
         &mut doomed_cell_ids,
         &mut new_incidences,
     )?;
+    drop((
+        symbol_index,
+        live_files,
+        keep_cell_ids,
+        existing_changed_ids,
+        accepted_resolutions,
+        accepted_pairs,
+        rebound_uris,
+    ));
 
     let face_cells = crate::sync_phases::reconcile_module_faces(
         &db,
         &space_id,
         &parsed_files,
-        needs_full_reindex,
+        is_fresh_build,
         &mut doomed_cell_ids,
     )?;
 
-    let sources_by_path: BTreeMap<&str, &str> = succeeded_files
-        .iter()
-        .filter_map(|f| {
-            std::str::from_utf8(&f.bytes)
-                .ok()
-                .map(|s| (f.rel_path.as_str(), s))
-        })
-        .collect();
-    let boundary_ctx = crate::boundary::BoundarySyncCtx {
-        db: &db,
-        space_id: &space_id,
-        repo_root,
-        existing_files: &existing_files,
-        deleted_set: &deleted_set,
-        replaced_uris: &replaced_uris,
-        parsed_files: &parsed_files,
-        sources_by_path: &sources_by_path,
-        needs_full_reindex,
+    let boundary_cells = {
+        let sources_by_path: BTreeMap<&str, &str> = succeeded_files
+            .iter()
+            .filter_map(|f| {
+                std::str::from_utf8(&f.bytes)
+                    .ok()
+                    .map(|s| (f.rel_path.as_str(), s))
+            })
+            .collect();
+        let boundary_ctx = crate::boundary::BoundarySyncCtx {
+            db: &db,
+            space_id: &space_id,
+            repo_root,
+            existing_files: &existing_files,
+            deleted_set: &deleted_set,
+            replaced_uris: &replaced_uris,
+            parsed_files: &parsed_files,
+            sources_by_path: &sources_by_path,
+            needs_full_reindex: is_fresh_build,
+        };
+        crate::boundary::reconcile_boundaries(
+            &boundary_ctx,
+            &mut drop_inc_ids,
+            &mut doomed_cell_ids,
+            &mut new_incidences,
+        )?
     };
-    let boundary_cells = crate::boundary::reconcile_boundaries(
-        &boundary_ctx,
-        &mut drop_inc_ids,
-        &mut doomed_cell_ids,
-        &mut new_incidences,
-    )?;
 
     let patch = crate::sync_phases::assemble_sync_patch(crate::sync_phases::PatchAssembly {
         space_id: space_id.clone(),
@@ -517,7 +522,20 @@ pub fn sync_repository_with_options(
         .collect();
     let replace_payload_files: Vec<String> =
         parsed_files.iter().map(|f| f.rel_path.clone()).collect();
-    let zset_delta = if !needs_full_reindex {
+    // Free large intermediate parsing/scanning buffers before SQLite transaction & PatchTracker.
+    drop((
+        succeeded_files,
+        to_parse,
+        added_paths,
+        skipped_paths,
+        deleted_set,
+        replaced_uris,
+        added,
+        modified,
+        existing_mod_alias_set,
+    ));
+    drop((scanned, parsed_files, existing_files, existing_mod_aliases));
+    let zset_delta = if !is_fresh_build {
         Some(patch.to_zset_delta(db.space_store())?)
     } else {
         None
@@ -649,7 +667,12 @@ fn parse_one(file: &DiskFile, registry: &AnalyzerRegistry) -> Result<ExtractedFi
         .ok_or_else(|| {
             CodeGraphenError::InvalidInput(format!("no analyzer for {}", file.rel_path))
         })?;
-    analyzer.extract_file(&file.rel_path, content)
+    let mut extracted = analyzer.extract_file(&file.rel_path, content)?;
+    // `sync` stores empty snippets in SQLite (lazy disk hydration on read); free them immediately.
+    for sym in &mut extracted.symbols {
+        sym.snippet = String::new();
+    }
+    Ok(extracted)
 }
 
 pub(crate) fn should_descend(entry: &DirEntry) -> bool {
@@ -753,7 +776,6 @@ fn scan_files(
     repo_root: &Path,
     registry: &AnalyzerRegistry,
 ) -> Result<(BTreeMap<String, DiskFile>, BTreeMap<String, usize>)> {
-    let mut files = BTreeMap::new();
     let mut unindexed: BTreeMap<String, usize> = BTreeMap::new();
     let mut walker = WalkBuilder::new(repo_root);
     walker
@@ -766,6 +788,7 @@ fn scan_files(
         .require_git(false)
         .sort_by_file_name(|a, b| a.cmp(b))
         .filter_entry(should_descend);
+    let mut candidates: Vec<(String, std::path::PathBuf, String)> = Vec::new();
     for entry in walker.build() {
         let entry = entry.map_err(|err| CodeGraphenError::Io(std::io::Error::other(err)))?;
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
@@ -785,18 +808,13 @@ fn scan_files(
             .strip_prefix(repo_root)
             .map_err(|err| CodeGraphenError::InvalidInput(err.to_string()))?;
         let rel_path = rel.to_string_lossy().replace('\\', "/");
-        let bytes = std::fs::read(entry.path())?;
-        let sha256 = sha256_hex(&bytes);
-        files.insert(
-            rel_path.clone(),
-            DiskFile {
-                rel_path,
-                language: analyzer.language_id().to_owned(),
-                sha256,
-                bytes,
-            },
-        );
+        candidates.push((
+            rel_path,
+            entry.into_path(),
+            analyzer.language_id().to_owned(),
+        ));
     }
+    let files = crate::sync_phases::read_disk_files_parallel(&candidates)?;
     Ok((files, unindexed))
 }
 
@@ -859,7 +877,7 @@ pub(crate) fn inc_source_uri(inc: &Incidence) -> &str {
         .unwrap_or("")
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     let digest = hasher.finalize();

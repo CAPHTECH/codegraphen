@@ -1,12 +1,13 @@
 //! Sequential phase helpers extracted from `sync_repository_with_options`
 //! to keep the orchestrator concise and auditable.
 
-use crate::error::Result;
+use crate::error::{CodeGraphenError, Result};
 use crate::model::{ExtractedFile, SymbolKind, SymbolPayload};
 use crate::storage::{accepted_incidence_id, build_accepted_incidence, CodeGraphDb};
 use crate::sync::{
     cell_source_uri, code_provenance, code_provenance_uri_only, compact_inc_id,
-    crate_group_for_file, SymbolIndex, CRATES_SOURCE_URI, DEPENDS_SOURCE_URI,
+    crate_group_for_file, resolve_relation, sha256_hex, DiskFile, SymbolIndex, CRATES_SOURCE_URI,
+    DEPENDS_SOURCE_URI,
 };
 use higher_graphen_core::{Confidence, Id, Provenance, SourceKind, SourceRef};
 use higher_graphen_store_sqlite::AcceptedResolution;
@@ -375,4 +376,133 @@ pub(crate) fn assemble_sync_patch(a: PatchAssembly) -> SpacePatch {
         patch = patch.remove_cell(cell_id);
     }
     patch
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn resolve_parsed_relations_parallel(
+    space_id: &Id,
+    parsed_files: &[ExtractedFile],
+    symbol_index: &SymbolIndex,
+    accepted_pairs: &BTreeSet<(String, String, String)>,
+) -> Result<(BTreeMap<Id, Cell>, BTreeMap<Id, Incidence>)> {
+    if parsed_files.len() < 32 {
+        return resolve_relations_chunk(space_id, parsed_files, symbol_index, accepted_pairs);
+    }
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .clamp(1, 8)
+        .min(parsed_files.len());
+    let chunk_size = parsed_files.len().div_ceil(workers);
+    let chunks: Vec<&[ExtractedFile]> = parsed_files.chunks(chunk_size).collect();
+    let chunk_results: Vec<Result<(BTreeMap<Id, Cell>, BTreeMap<Id, Incidence>)>> =
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = chunks
+                .into_iter()
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        resolve_relations_chunk(space_id, chunk, symbol_index, accepted_pairs)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().map_err(|_| {
+                        CodeGraphenError::InvalidInput("resolver worker thread panicked".to_owned())
+                    })?
+                })
+                .collect()
+        });
+
+    let mut needed_stubs = BTreeMap::new();
+    let mut new_incidences = BTreeMap::new();
+    for res in chunk_results {
+        let (stubs, incs) = res?;
+        for (id, cell) in stubs {
+            needed_stubs.entry(id).or_insert(cell);
+        }
+        new_incidences.extend(incs);
+    }
+    Ok((needed_stubs, new_incidences))
+}
+
+#[allow(clippy::type_complexity)]
+fn resolve_relations_chunk(
+    space_id: &Id,
+    chunk: &[ExtractedFile],
+    symbol_index: &SymbolIndex,
+    accepted_pairs: &BTreeSet<(String, String, String)>,
+) -> Result<(BTreeMap<Id, Cell>, BTreeMap<Id, Incidence>)> {
+    let mut needed_stubs = BTreeMap::new();
+    let mut new_incidences = BTreeMap::new();
+    for extracted in chunk {
+        for rel in &extracted.relations {
+            for inc in resolve_relation(
+                space_id,
+                extracted,
+                rel,
+                symbol_index,
+                accepted_pairs,
+                &mut needed_stubs,
+            )? {
+                new_incidences.insert(inc.id.clone(), inc);
+            }
+        }
+    }
+    Ok((needed_stubs, new_incidences))
+}
+
+pub(crate) fn read_disk_files_parallel(
+    candidates: &[(String, std::path::PathBuf, String)],
+) -> Result<BTreeMap<String, DiskFile>> {
+    let read_chunk = |chunk: &[(String, std::path::PathBuf, String)]| -> Result<Vec<DiskFile>> {
+        let mut out = Vec::with_capacity(chunk.len());
+        for (rel_path, abs_path, language) in chunk {
+            let bytes = std::fs::read(abs_path)?;
+            let sha256 = sha256_hex(&bytes);
+            out.push(DiskFile {
+                rel_path: rel_path.clone(),
+                language: language.clone(),
+                sha256,
+                bytes,
+            });
+        }
+        Ok(out)
+    };
+    let mut files = BTreeMap::new();
+    if candidates.len() < 16 {
+        for disk in read_chunk(candidates)? {
+            files.insert(disk.rel_path.clone(), disk);
+        }
+        return Ok(files);
+    }
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .clamp(1, 8)
+        .min(candidates.len());
+    let chunk_size = candidates.len().div_ceil(workers);
+    let chunks: Vec<&[(String, std::path::PathBuf, String)]> =
+        candidates.chunks(chunk_size).collect();
+    let results: Vec<Result<Vec<DiskFile>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .map(|c| scope.spawn(move || read_chunk(c)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join().map_err(|_| {
+                    CodeGraphenError::InvalidInput("scanner worker thread panicked".to_owned())
+                })?
+            })
+            .collect()
+    });
+    for batch in results {
+        for disk in batch? {
+            files.insert(disk.rel_path.clone(), disk);
+        }
+    }
+    Ok(files)
 }

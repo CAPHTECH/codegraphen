@@ -3,7 +3,7 @@
 use crate::model::{ExtractedFile, SymbolKind, SymbolRefTarget};
 use crate::storage::{is_test_rel_path, IndexedFileRecord};
 use crate::sync_qualified::{
-    expand_leading_module_alias, filter_prod_candidates, is_callable, is_external_stdlib_path,
+    expand_leading_module_alias, filter_prod_candidates, is_external_stdlib_path,
     is_stdlib_concrete_type, pick_best, pick_outcome,
 };
 use crate::sync_rules::{is_generic_method_name, language_family};
@@ -11,7 +11,7 @@ use crate::sync_workspace::{
     compute_reachable_crates, infer_crate_root_from_path, is_mod_root_file, WorkspaceCrateGraph,
 };
 use higher_graphen_core::Id;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub(crate) enum ResolveOutcome {
     Unique(Id),
@@ -23,6 +23,7 @@ pub(crate) enum ResolveOutcome {
 pub(crate) struct SymbolEntry {
     pub(crate) id: Id,
     pub(crate) rel_path: String,
+    pub(crate) crate_root: String,
     pub(crate) cell_type: String,
     pub(crate) qualified_name: String,
     pub(crate) is_test: bool,
@@ -31,48 +32,93 @@ pub(crate) struct SymbolEntry {
 
 impl SymbolEntry {
     pub(crate) fn matches_type_method(&self, ty: &str, method: &str) -> bool {
-        let exact = format!("{ty}::{method}");
-        if self.qualified_name == exact || self.qualified_name.ends_with(&format!("::{exact}")) {
+        let Some(owner_part) = self
+            .qualified_name
+            .strip_suffix(method)
+            .and_then(|s| s.strip_suffix("::"))
+        else {
+            return false;
+        };
+        if owner_part == ty
+            || owner_part
+                .strip_suffix(ty)
+                .is_some_and(|prefix| prefix.ends_with("::"))
+        {
             return true;
         }
-        let trait_prefix = format!("{ty}[");
-        let suffix = format!("]::{method}");
-        if let Some(rest) = self.qualified_name.strip_prefix(&trait_prefix).or_else(|| {
-            self.qualified_name
-                .split_once(&format!("::{trait_prefix}"))
-                .map(|(_, after)| after)
-        }) {
-            return rest.ends_with(&suffix) && !rest[..rest.len() - suffix.len()].contains(']');
+        if let Some(before_close) = owner_part.strip_suffix(']') {
+            let mut search_from = 0;
+            while let Some(pos) = before_close[search_from..].find('[') {
+                let abs = search_from + pos;
+                let prefix = &before_close[..abs];
+                let inside = &before_close[abs + 1..];
+                if !inside.contains(']')
+                    && (prefix == ty || prefix.strip_suffix(ty).is_some_and(|p| p.ends_with("::")))
+                {
+                    return true;
+                }
+                search_from = abs + 1;
+            }
         }
         false
     }
 }
 
 pub(crate) struct SymbolIndex {
-    pub(crate) by_short_name: BTreeMap<String, Vec<SymbolEntry>>,
-    pub(crate) by_qualified: BTreeMap<String, Vec<SymbolEntry>>,
+    pub(crate) entries: Vec<SymbolEntry>,
+    pub(crate) by_short_name: HashMap<String, Vec<usize>>,
+    pub(crate) by_qualified: HashMap<String, Vec<usize>>,
+    pub(crate) by_type_method: HashMap<String, HashMap<String, Vec<usize>>>,
     pub(crate) workspace_crates: BTreeMap<String, Vec<String>>,
     pub(crate) non_empty_crate_roots: Vec<String>,
     pub(crate) manifest_dirs: BTreeSet<String>,
     pub(crate) reachable_prod_crates: BTreeMap<String, BTreeSet<String>>,
     pub(crate) reachable_test_crates: BTreeMap<String, BTreeSet<String>>,
-    pub(crate) path_mod_targets: BTreeMap<(String, String), String>,
-    pub(crate) crate_path_mod_targets: BTreeMap<(String, String), String>,
+    pub(crate) path_mod_targets: HashMap<String, HashMap<String, String>>,
+    pub(crate) crate_path_mod_targets: HashMap<String, HashMap<String, String>>,
 }
 
 impl SymbolIndex {
     fn insert(&mut self, entry: SymbolEntry) {
+        let idx = self.entries.len();
         let short = entry
             .qualified_name
             .rsplit("::")
             .next()
             .unwrap_or(&entry.qualified_name)
             .to_owned();
-        self.by_qualified
-            .entry(entry.qualified_name.clone())
-            .or_default()
-            .push(entry.clone());
-        self.by_short_name.entry(short).or_default().push(entry);
+        let qualified = entry.qualified_name.clone();
+        self.entries.push(entry);
+        if let Some((owner_part, _)) = qualified.rsplit_once("::") {
+            let method_map = self.by_type_method.entry(short.clone()).or_default();
+            let simple_owner = owner_part.rsplit("::").next().unwrap_or(owner_part);
+            if !simple_owner.is_empty() {
+                method_map
+                    .entry(simple_owner.to_owned())
+                    .or_default()
+                    .push(idx);
+            }
+            if let Some(before_close) = owner_part.strip_suffix(']') {
+                let mut search_from = 0;
+                while let Some(pos) = before_close[search_from..].find('[') {
+                    let abs = search_from + pos;
+                    let inside = &before_close[abs + 1..];
+                    if !inside.contains(']') {
+                        let prefix = &before_close[..abs];
+                        let trait_owner = prefix.rsplit("::").next().unwrap_or(prefix);
+                        if !trait_owner.is_empty() && trait_owner != simple_owner {
+                            method_map
+                                .entry(trait_owner.to_owned())
+                                .or_default()
+                                .push(idx);
+                        }
+                    }
+                    search_from = abs + 1;
+                }
+            }
+        }
+        self.by_qualified.entry(qualified).or_default().push(idx);
+        self.by_short_name.entry(short).or_default().push(idx);
     }
     pub(crate) fn resolve(
         &self,
@@ -212,39 +258,31 @@ impl SymbolIndex {
         }
 
         let short = target.name.rsplit("::").next().unwrap_or(&target.name);
-        let all_short: Vec<&SymbolEntry> = self
-            .by_short_name
-            .get(short)
-            .map(|list| {
-                list.iter()
-                    .filter(|e| {
-                        e.language_family == caller_lang_family
-                            && is_callable(&e.cell_type)
-                            && (caller_lang_family != "rust"
-                                || self.candidate_allowed_by_cargo_deps(
-                                    caller_rel_path,
-                                    caller_is_test,
-                                    &e.rel_path,
-                                ))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let caller_crate_root = self.crate_root_for_file(caller_rel_path).unwrap_or("");
 
         // 2. `self.method(...)` or `Self::assoc(...)` -> bind to the enclosing type first,
         // then same-file fallback, then unique non-generic inherited method on a base class.
         if target.is_self_call {
             if let Some(ref owner) = target.owner_type {
-                let own_methods: Vec<&SymbolEntry> = all_short
-                    .iter()
-                    .copied()
-                    .filter(|e| e.matches_type_method(owner, short))
-                    .collect();
+                let own_methods = self.callable_type_method_candidates(
+                    owner,
+                    short,
+                    caller_crate_root,
+                    caller_lang_family,
+                    caller_is_test,
+                    false,
+                );
                 let outcome = pick_outcome(&own_methods, caller_rel_path, caller_is_test);
                 if !matches!(outcome, ResolveOutcome::Unresolved) {
                     return outcome;
                 }
             }
+            let all_short = self.callable_short_candidates(
+                short,
+                caller_crate_root,
+                caller_lang_family,
+                caller_is_test,
+            );
             let same_file: Vec<&SymbolEntry> = all_short
                 .iter()
                 .copied()
@@ -273,20 +311,14 @@ impl SymbolIndex {
 
         // 4. Typed receiver method call (`recv.method(...)` where `recv`'s type was inferred).
         if let Some(ref recv_ty) = target.receiver_type_hint {
-            let method_pool: Vec<&SymbolEntry> = if caller_lang_family == "rust" {
-                all_short
-                    .iter()
-                    .copied()
-                    .filter(|e| e.cell_type == "code.method")
-                    .collect()
-            } else {
-                all_short.clone()
-            };
-            let recv_methods: Vec<&SymbolEntry> = method_pool
-                .iter()
-                .copied()
-                .filter(|e| e.matches_type_method(recv_ty, short))
-                .collect();
+            let recv_methods = self.callable_type_method_candidates(
+                recv_ty,
+                short,
+                caller_crate_root,
+                caller_lang_family,
+                caller_is_test,
+                caller_lang_family == "rust",
+            );
             let outcome = pick_outcome(&recv_methods, caller_rel_path, caller_is_test);
             if !matches!(outcome, ResolveOutcome::Unresolved) {
                 return outcome;
@@ -294,6 +326,20 @@ impl SymbolIndex {
             if is_generic_method_name(short) || is_stdlib_concrete_type(recv_ty) {
                 return ResolveOutcome::Unresolved;
             }
+            let all_short = self.callable_short_candidates(
+                short,
+                caller_crate_root,
+                caller_lang_family,
+                caller_is_test,
+            );
+            let method_pool: Vec<&SymbolEntry> = if caller_lang_family == "rust" {
+                all_short
+                    .into_iter()
+                    .filter(|e| e.cell_type == "code.method")
+                    .collect()
+            } else {
+                all_short
+            };
             // If a trait object / generic receiver had no exact type-method match, allow
             // non-generic methods with 1..=5 local candidates to surface as `possible_calls`
             // (never promoting to a confirmed `calls` edge for a mismatched receiver type).
@@ -328,10 +374,15 @@ impl SymbolIndex {
             if is_generic_method_name(short) {
                 return ResolveOutcome::Unresolved;
             }
+            let all_short = self.callable_short_candidates(
+                short,
+                caller_crate_root,
+                caller_lang_family,
+                caller_is_test,
+            );
             let method_pool: Vec<&SymbolEntry> = if caller_lang_family == "rust" {
                 all_short
-                    .iter()
-                    .copied()
+                    .into_iter()
                     .filter(|e| e.cell_type == "code.method")
                     .collect()
             } else {
@@ -355,6 +406,12 @@ impl SymbolIndex {
         if is_reference && is_generic_method_name(short) {
             return ResolveOutcome::Unresolved;
         }
+        let all_short = self.callable_short_candidates(
+            short,
+            caller_crate_root,
+            caller_lang_family,
+            caller_is_test,
+        );
         let same_file: Vec<&SymbolEntry> = all_short
             .iter()
             .copied()
@@ -397,39 +454,16 @@ impl SymbolIndex {
         }
         rel_path.starts_with(crate_root) && rel_path.as_bytes().get(crate_root.len()) == Some(&b'/')
     }
-    pub(crate) fn candidate_allowed_by_cargo_deps(
-        &self,
-        caller_rel_path: &str,
-        caller_is_test: bool,
-        cand_rel_path: &str,
-    ) -> bool {
-        let Some(caller_root) = self.crate_root_for_file(caller_rel_path) else {
-            return true;
-        };
-        let Some(cand_root) = self.crate_root_for_file(cand_rel_path) else {
-            return true;
-        };
-        if caller_root == cand_root {
-            return true;
-        }
-        if !self.manifest_dirs.contains(caller_root) || !self.manifest_dirs.contains(cand_root) {
-            return true;
-        }
-        let table = if caller_is_test {
-            &self.reachable_test_crates
-        } else {
-            &self.reachable_prod_crates
-        };
-        table
-            .get(caller_root)
-            .is_none_or(|allowed| allowed.contains(cand_root))
-    }
     pub(crate) fn candidates_for_name<'a, F>(&'a self, name: &str, pred: F) -> Vec<&'a SymbolEntry>
     where
         F: Fn(&SymbolEntry) -> bool,
     {
         if let Some(exact) = self.by_qualified.get(name) {
-            let filtered: Vec<&SymbolEntry> = exact.iter().filter(|e| pred(e)).collect();
+            let filtered: Vec<&SymbolEntry> = exact
+                .iter()
+                .map(|&i| &self.entries[i])
+                .filter(|e| pred(e))
+                .collect();
             if !filtered.is_empty() {
                 return filtered;
             }
@@ -442,12 +476,17 @@ impl SymbolIndex {
             let suffix = format!("::{name}");
             return cands
                 .iter()
+                .map(|&i| &self.entries[i])
                 .filter(|e| {
                     pred(e) && (e.qualified_name == name || e.qualified_name.ends_with(&suffix))
                 })
                 .collect();
         }
-        cands.iter().filter(|e| pred(e)).collect()
+        cands
+            .iter()
+            .map(|&i| &self.entries[i])
+            .filter(|e| pred(e))
+            .collect()
     }
 }
 
@@ -484,15 +523,17 @@ pub(crate) fn build_symbol_index(
     };
 
     let mut index = SymbolIndex {
-        by_short_name: BTreeMap::new(),
-        by_qualified: BTreeMap::new(),
+        entries: Vec::new(),
+        by_short_name: HashMap::new(),
+        by_qualified: HashMap::new(),
+        by_type_method: HashMap::new(),
         workspace_crates: BTreeMap::new(),
         non_empty_crate_roots: Vec::new(),
         manifest_dirs: BTreeSet::new(),
         reachable_prod_crates: BTreeMap::new(),
         reachable_test_crates: BTreeMap::new(),
-        path_mod_targets: BTreeMap::new(),
-        crate_path_mod_targets: BTreeMap::new(),
+        path_mod_targets: HashMap::new(),
+        crate_path_mod_targets: HashMap::new(),
     };
     for row in existing_rows {
         if deleted_uris.contains(row.source_uri.as_str())
@@ -510,6 +551,7 @@ pub(crate) fn build_symbol_index(
             index.insert(SymbolEntry {
                 id,
                 rel_path: row.source_uri.clone(),
+                crate_root: String::new(),
                 cell_type: row.cell_type.clone(),
                 qualified_name: row.label.clone(),
                 is_test: row.is_test || is_test_rel_path(&row.source_uri),
@@ -528,6 +570,7 @@ pub(crate) fn build_symbol_index(
                 index.insert(SymbolEntry {
                     id,
                     rel_path: file.rel_path.clone(),
+                    crate_root: String::new(),
                     cell_type: sym.kind.cell_type().to_owned(),
                     qualified_name: sym.qualified_name.clone(),
                     is_test: sym.is_test,
@@ -553,12 +596,25 @@ pub(crate) fn build_symbol_index(
     index.workspace_crates = workspace_graph.crate_roots;
     index.non_empty_crate_roots = non_empty_roots;
 
+    // Precompute `crate_root` once per symbol entry now that `non_empty_crate_roots` is finalized.
+    let mut root_cache: HashMap<String, String> = HashMap::new();
+    for entry in &mut index.entries {
+        if let Some(cached) = root_cache.get(&entry.rel_path) {
+            entry.crate_root = cached.clone();
+        } else {
+            let root = compute_crate_root(&index.non_empty_crate_roots, &entry.rel_path).to_owned();
+            root_cache.insert(entry.rel_path.clone(), root.clone());
+            entry.crate_root = root;
+        }
+    }
+
     // Populate `#[path = "..."] mod x;` lookup tables from surviving and newly parsed files.
     let mut register_alias = |decl_file: &str, mod_name: &str, target_rel: &str| {
-        index.path_mod_targets.insert(
-            (decl_file.to_owned(), mod_name.to_owned()),
-            target_rel.to_owned(),
-        );
+        index
+            .path_mod_targets
+            .entry(decl_file.to_owned())
+            .or_default()
+            .insert(mod_name.to_owned(), target_rel.to_owned());
         let crate_root = index
             .crate_root_for_file(decl_file)
             .unwrap_or("")
@@ -566,7 +622,9 @@ pub(crate) fn build_symbol_index(
         if is_mod_root_file(decl_file) {
             index
                 .crate_path_mod_targets
-                .insert((crate_root, mod_name.to_owned()), target_rel.to_owned());
+                .entry(crate_root)
+                .or_default()
+                .insert(mod_name.to_owned(), target_rel.to_owned());
         }
     };
     for (decl, mod_name, target) in existing_mod_aliases {
@@ -582,4 +640,45 @@ pub(crate) fn build_symbol_index(
         }
     }
     index
+}
+
+fn compute_crate_root<'a>(non_empty_crate_roots: &'a [String], rel_path: &'a str) -> &'a str {
+    for root in non_empty_crate_roots {
+        if rel_path.starts_with(root.as_str()) && rel_path.as_bytes().get(root.len()) == Some(&b'/')
+        {
+            return root.as_str();
+        }
+    }
+    if let Some(prefix) = infer_crate_root_from_path(rel_path) {
+        return prefix;
+    }
+    ""
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_entry(qname: &str) -> SymbolEntry {
+        SymbolEntry {
+            id: Id::new(format!("sym:a.rs:method:{qname}")).expect("valid id"),
+            rel_path: "src/a.rs".to_owned(),
+            crate_root: String::new(),
+            cell_type: "code.method".to_owned(),
+            qualified_name: qname.to_owned(),
+            is_test: false,
+            language_family: "rust",
+        }
+    }
+
+    #[test]
+    fn matches_type_method_covers_exact_and_trait_impls() {
+        assert!(mk_entry("Store::new").matches_type_method("Store", "new"));
+        assert!(mk_entry("m::Store::new").matches_type_method("Store", "new"));
+        assert!(mk_entry("Store[Trait]::run").matches_type_method("Store", "run"));
+        assert!(mk_entry("m::Store[std::fmt::Display]::fmt").matches_type_method("Store", "fmt"));
+        assert!(!mk_entry("MyStore::new").matches_type_method("Store", "new"));
+        assert!(!mk_entry("Store[A[B]]::run").matches_type_method("Store", "run"));
+        assert!(!mk_entry("Store::other").matches_type_method("Store", "new"));
+    }
 }

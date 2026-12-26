@@ -380,29 +380,41 @@ pub(crate) fn apply_sidecar_updates(
     new_payloads: &[SymbolPayload],
     new_mod_path_aliases: &[(String, String, String)],
 ) -> rusqlite::Result<()> {
-    for rel_path in deleted_files {
-        conn.execute(
-            "DELETE FROM symbol_payloads WHERE rel_path = ?1",
-            params![rel_path],
-        )?;
-        conn.execute(
-            "DELETE FROM indexed_files WHERE rel_path = ?1",
-            params![rel_path],
-        )?;
-        conn.execute(
-            "DELETE FROM mod_path_aliases WHERE declaring_file = ?1",
-            params![rel_path],
-        )?;
+    if !deleted_files.is_empty() {
+        let mut del_payload =
+            conn.prepare_cached("DELETE FROM symbol_payloads WHERE rel_path = ?1")?;
+        let mut del_file = conn.prepare_cached("DELETE FROM indexed_files WHERE rel_path = ?1")?;
+        let mut del_alias =
+            conn.prepare_cached("DELETE FROM mod_path_aliases WHERE declaring_file = ?1")?;
+        for rel_path in deleted_files {
+            del_payload.execute(params![rel_path])?;
+            del_file.execute(params![rel_path])?;
+            del_alias.execute(params![rel_path])?;
+        }
     }
-    for rel_path in replace_payload_files {
-        conn.execute(
-            "DELETE FROM symbol_payloads WHERE rel_path = ?1",
-            params![rel_path],
-        )?;
-        conn.execute(
-            "DELETE FROM mod_path_aliases WHERE declaring_file = ?1",
-            params![rel_path],
-        )?;
+    if !replace_payload_files.is_empty() {
+        let has_payloads: bool = conn
+            .query_row("SELECT 1 FROM symbol_payloads LIMIT 1", [], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if has_payloads {
+            let mut del_payload =
+                conn.prepare_cached("DELETE FROM symbol_payloads WHERE rel_path = ?1")?;
+            for rel_path in replace_payload_files {
+                del_payload.execute(params![rel_path])?;
+            }
+        }
+        let has_aliases: bool = conn
+            .query_row("SELECT 1 FROM mod_path_aliases LIMIT 1", [], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if has_aliases {
+            let mut del_alias =
+                conn.prepare_cached("DELETE FROM mod_path_aliases WHERE declaring_file = ?1")?;
+            for rel_path in replace_payload_files {
+                del_alias.execute(params![rel_path])?;
+            }
+        }
     }
     {
         let mut insert_file = conn.prepare_cached(
