@@ -4,6 +4,7 @@ use crate::analyzer::common::{
     clean_simple_type, first_error_hint, is_ident, node_name, node_text, normalize_inline,
     parse_tree, qualify, starts_uppercase, FileBuilder,
 };
+use crate::analyzer::rust_use::collect_use_aliases;
 use crate::analyzer::LanguageAnalyzer;
 use crate::error::{CodeGraphenError, Result};
 use crate::model::{ExtractedFile, SymbolKind, SymbolRefTarget};
@@ -220,12 +221,11 @@ fn visit_items<'a>(
             "impl_item" => visit_impl(builder, child, owner_id, scope_prefix, item_test),
             "use_declaration" => {
                 if let Some(arg) = child.child_by_field_name("argument") {
-                    builder.add_plain_ref(
-                        owner_id,
-                        "imports",
-                        node_text(arg, builder.source).to_owned(),
-                    );
-                    collect_use_aliases(arg, builder.source, "", builder);
+                    let mut paths = BTreeSet::new();
+                    collect_use_aliases(arg, builder.source, "", builder, &mut paths);
+                    for p in paths {
+                        builder.add_plain_ref(owner_id, "imports", p);
+                    }
                 }
             }
             _ => {}
@@ -858,74 +858,6 @@ fn is_rust_ignored_macro_ident(name: &str) -> bool {
             | "writeln"
             | "env"
     )
-}
-
-fn collect_use_aliases(node: Node<'_>, source: &str, prefix: &str, builder: &mut FileBuilder<'_>) {
-    match node.kind() {
-        "self" => {
-            if let Some(last) = prefix.rsplit("::").next() {
-                if is_ident(last) && !matches!(last, "crate" | "self" | "super") {
-                    builder.add_import_alias(last.to_owned(), prefix.to_owned());
-                }
-            }
-        }
-        "identifier" => {
-            let name = normalize_inline(node_text(node, source));
-            let full = join_use_path(prefix, &name);
-            if !name.is_empty() && !full.is_empty() {
-                builder.add_import_alias(name, full);
-            }
-        }
-        "scoped_identifier" => {
-            let raw = normalize_inline(node_text(node, source));
-            let full = join_use_path(prefix, &raw);
-            if let Some(last) = full.rsplit("::").next() {
-                if is_ident(last) {
-                    builder.add_import_alias(last.to_owned(), full);
-                }
-            }
-        }
-        "use_as_clause" => {
-            if let (Some(path_node), Some(alias_node)) = (
-                node.child_by_field_name("path"),
-                node.child_by_field_name("alias"),
-            ) {
-                let raw_path = normalize_inline(node_text(path_node, source));
-                let alias = normalize_inline(node_text(alias_node, source));
-                let full = join_use_path(prefix, &raw_path);
-                if is_ident(&alias) && !full.is_empty() {
-                    builder.add_import_alias(alias, full);
-                }
-            }
-        }
-        "scoped_use_list" => {
-            let next_prefix = node
-                .child_by_field_name("path")
-                .map(|p| join_use_path(prefix, &normalize_inline(node_text(p, source))))
-                .unwrap_or_else(|| prefix.to_owned());
-            if let Some(list) = node.child_by_field_name("list") {
-                collect_use_aliases(list, source, &next_prefix, builder);
-            }
-        }
-        "use_list" => {
-            let mut cursor = node.walk();
-            for item in node.named_children(&mut cursor) {
-                collect_use_aliases(item, source, prefix, builder);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn join_use_path(prefix: &str, seg: &str) -> String {
-    let seg = seg.trim();
-    if seg.is_empty() || seg == "self" {
-        prefix.to_owned()
-    } else if prefix.is_empty() {
-        seg.to_owned()
-    } else {
-        format!("{prefix}::{seg}")
-    }
 }
 
 fn has_test_attr(node: Node<'_>, source: &str) -> bool {

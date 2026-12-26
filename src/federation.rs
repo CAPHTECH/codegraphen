@@ -660,3 +660,30 @@ pub fn find_federated_callers(
     out.truncate(12);
     out
 }
+
+/// Deduplicates configured `linked_repos` with zero-config auto-discovered sibling /
+/// `Cargo.toml` path-dep repositories by canonical path (configured entries take precedence).
+pub(crate) fn resolve_effective_linked_repos(
+    repo_root: &Path,
+    configured: &[String],
+    auto_discover: bool,
+) -> Vec<String> {
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut out = Vec::new();
+    let mut push_unique = |raw: String| {
+        let resolved = resolve_linked_path(Some(repo_root), &raw);
+        let key = resolved.canonicalize().unwrap_or(resolved);
+        if seen.insert(key) {
+            out.push(raw);
+        }
+    };
+    for raw in configured {
+        push_unique(raw.clone());
+    }
+    if auto_discover {
+        for raw in crate::federation_manifest::discover_auto_linked_repos(repo_root) {
+            push_unique(raw);
+        }
+    }
+    out
+}

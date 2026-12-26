@@ -51,6 +51,10 @@ pub struct RepoConfig {
     pub invariants: Vec<InvariantRuleConfig>,
     /// Optional linked downstream/peer repository paths for federated impact lookup.
     pub linked_repos: Vec<String>,
+    /// Auto-discover local evidence files (`.codegraphen/evidence/*.json`, SCIP, lcov, trace) on sync.
+    pub auto_discover_evidence: bool,
+    /// Auto-discover sibling and `Cargo.toml` path-dep repositories with `.codegraphen/index.db`.
+    pub auto_discover_federation: bool,
 }
 
 impl Default for RepoConfig {
@@ -62,6 +66,8 @@ impl Default for RepoConfig {
                 .collect(),
             invariants: Vec::new(),
             linked_repos: Vec::new(),
+            auto_discover_evidence: true,
+            auto_discover_federation: true,
         }
     }
 }
@@ -74,6 +80,8 @@ impl RepoConfig {
         let mut exts = Self::default().spec_extensions;
         let mut invariants = Vec::new();
         let mut linked_repos = Vec::new();
+        let mut auto_discover_evidence = true;
+        let mut auto_discover_federation = true;
         let config_path = repo_root.join(".codegraphen.toml");
         if let Ok(content) = fs::read_to_string(config_path) {
             for ext in parse_spec_extensions_toml(&content) {
@@ -81,6 +89,12 @@ impl RepoConfig {
             }
             invariants = parse_invariants_toml(&content);
             linked_repos = parse_string_array_toml(&content, "federation", "linked_repos");
+            if let Some(val) = parse_bool_toml(&content, "sync", "auto_discover") {
+                auto_discover_evidence = val;
+            }
+            if let Some(val) = parse_bool_toml(&content, "federation", "auto_discover") {
+                auto_discover_federation = val;
+            }
         }
         for ext in extra_spec_exts {
             push_normalized_ext(&mut exts, ext);
@@ -89,6 +103,8 @@ impl RepoConfig {
             spec_extensions: exts,
             invariants,
             linked_repos,
+            auto_discover_evidence,
+            auto_discover_federation,
         }
     }
 }
@@ -212,4 +228,33 @@ fn parse_string_array_toml(content: &str, target_section: &str, target_key: &str
         .map(|item| item.trim().trim_matches('"').trim_matches('\'').to_owned())
         .filter(|s| !s.is_empty())
         .collect()
+}
+
+/// Minimal zero-dependency parser for `[<section>]\n<key> = true|false`.
+fn parse_bool_toml(content: &str, target_section: &str, target_key: &str) -> Option<bool> {
+    let mut in_section = false;
+    for raw_line in content.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let section = line[1..line.len() - 1].trim();
+            in_section = section == target_section;
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=') {
+            if key.trim() == target_key {
+                return match val.trim() {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                };
+            }
+        }
+    }
+    None
 }
