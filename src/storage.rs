@@ -967,13 +967,14 @@ impl CodeGraphDb {
         let sql = format!(
             "SELECT DISTINCT c.cell_id, COALESCE(c.label, c.cell_id), COALESCE(u_stub.label, u_stub.cell_id),
                     p.rel_path, p.start_line, {IS_TEST_EXPR}, COALESCE(p.language, '')
-             FROM hg_incidences i
-             JOIN hg_cells u_stub ON u_stub.cell_pk = i.to_pk
+             FROM hg_cells u_stub
+             CROSS JOIN hg_incidences i ON i.space_pk = u_stub.space_pk
+               AND i.to_pk = u_stub.cell_pk
+               AND i.relation_type = 'calls'
              JOIN hg_cells c ON c.cell_pk = i.from_pk
              LEFT JOIN hg_uris u ON u.uri_pk = c.uri_pk
              LEFT JOIN symbol_payloads p ON p.cell_id = c.cell_id
-             WHERE i.space_pk = ?1
-               AND i.relation_type = 'calls'
+             WHERE u_stub.space_pk = ?1
                AND u_stub.cell_type = 'code.unresolved'
                AND (u_stub.label = ?2 OR u_stub.label LIKE ?3)
                AND c.cell_pk != ?4
@@ -1264,13 +1265,16 @@ impl CodeGraphDb {
     }
     /// Loads all cell IDs assigned to `context:spec`.
     pub fn load_spec_cell_ids(&self) -> Result<BTreeSet<String>> {
+        let Some(sp_pk) = self.code_space_pk()? else {
+            return Ok(BTreeSet::new());
+        };
         let mut stmt = self.store.connection().prepare(
             "SELECT DISTINCT c.cell_id
-             FROM hg_cells c
-             JOIN hg_cell_contexts cc ON cc.cell_pk = c.cell_pk
-             WHERE cc.context_id = 'context:spec'",
+             FROM hg_cell_contexts cc
+             JOIN hg_cells c ON c.cell_pk = cc.cell_pk
+             WHERE cc.space_pk = ?1 AND cc.context_id = 'context:spec'",
         )?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let rows = stmt.query_map(params![sp_pk], |r| r.get::<_, String>(0))?;
         let mut out = BTreeSet::new();
         for row in rows {
             out.insert(row?);
@@ -1285,44 +1289,7 @@ impl CodeGraphDb {
         target_ids: &[String],
         max_depth: usize,
     ) -> Result<Option<BTreeMap<String, BTreeMap<String, (usize, bool)>>>> {
-        if target_ids.is_empty() || max_depth > DBSP_TEST_REACH_MAX_DEPTH {
-            return Ok(None);
-        }
-        let has_rows: Option<i64> = self
-            .store
-            .connection()
-            .query_row(
-                "SELECT 1 FROM hg_mat_reach r
-                 JOIN hg_spaces s ON s.space_pk = r.space_pk
-                 WHERE s.space_id = ?1 AND r.view_id = ?2
-                 LIMIT 1",
-                params![crate::sync::CODE_SPACE_ID, TEST_REACH_VIEW_ID],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if has_rows.is_none() {
-            return Ok(None);
-        }
-        let space_id = Id::new(crate::sync::CODE_SPACE_ID)?;
-        let mut out: BTreeMap<String, BTreeMap<String, (usize, bool)>> = BTreeMap::new();
-        for target_id in target_ids {
-            let Ok(tid) = Id::new(target_id.clone()) else {
-                continue;
-            };
-            let rows = self.store.query_materialized_reach_to_with_priority(
-                &space_id,
-                TEST_REACH_VIEW_ID,
-                &tid,
-            )?;
-            for (test_id, hops, has_prio) in rows {
-                if hops <= max_depth {
-                    out.entry(test_id.as_str().to_owned())
-                        .or_default()
-                        .insert(target_id.clone(), (hops.max(1), has_prio));
-                }
-            }
-        }
-        Ok(Some(out))
+        self.load_cached_test_reach_batched(target_ids, max_depth)
     }
 }
 

@@ -39,10 +39,20 @@ pub fn audit_repository_scoped(
     }
 
     let matcher = DefaultScopePathMatcher::compile(scope_paths)?;
-    let indexed_paths: Vec<String> = db.load_indexed_files()?.into_keys().collect();
+    let indexed_files = db.load_indexed_files()?;
+    let indexed_paths: Vec<String> = indexed_files.keys().cloned().collect();
     let in_scope_files = matcher.filter_paths(&indexed_paths)?;
 
-    let (raw_cells, raw_edges) = db.load_audit_snapshot_with_paths()?;
+    let raw_matched_paths: Vec<String> = indexed_paths
+        .iter()
+        .filter(|p| matcher.is_match(p))
+        .cloned()
+        .collect();
+    let (raw_cells, raw_edges) = if raw_matched_paths.len() * 2 < indexed_paths.len() {
+        db.load_audit_snapshot_for_files(&raw_matched_paths, scope_mode)?
+    } else {
+        db.load_audit_snapshot_with_paths()?
+    };
     let raw_skipped = db.load_skipped_files()?;
     let filtered = DefaultScopedAuditFilter.filter_audit_slice(
         &matcher,
@@ -157,11 +167,12 @@ pub fn audit_repository_scoped(
         )?);
     }
     // Repo-wide `obs:unindexed_extensions` is intentionally omitted under `--path` ([Q5]).
-    obstructions.extend(crate::xiryu::collect_xiryu_audit_obstructions(
+    obstructions.extend(crate::xiryu::collect_xiryu_audit_obstructions_with_files(
         db,
         space_id,
         &prod_callables,
         &prov,
+        &indexed_files,
     )?);
     let mut completion_candidates = derive_completions(
         space_id,
@@ -179,8 +190,13 @@ pub fn audit_repository_scoped(
         Some(&filtered.in_scope_cell_ids),
         scope_mode,
     )?;
-    let spec_targets: Vec<String> = prod_callables.iter().take(20).cloned().collect();
-    let spec_correspondences = hg_advanced::compute_spec_correspondences(db, &spec_targets)?;
+    let spec_cells = db.load_spec_cell_ids()?;
+    let spec_correspondences = if spec_cells.is_empty() {
+        Vec::new()
+    } else {
+        let spec_targets: Vec<String> = prod_callables.iter().take(20).cloned().collect();
+        hg_advanced::compute_spec_correspondences(db, &spec_targets)?
+    };
     let math_summary = crate::hg_math_cmd::compute_audit_math_summary_scoped(
         db,
         space_id,

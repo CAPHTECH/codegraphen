@@ -8,9 +8,9 @@
 //!   nor non-stale `VERIFIED` `xiryu` evidence exists.
 
 use crate::error::Result;
-use crate::hg_math_cmd::{infer_effect_bits, EFFECT_DB, EFFECT_IO};
 use crate::model::EvidenceRecord;
 use crate::storage::{CodeGraphDb, IndexedFileRecord};
+use crate::storage_fast::infer_io_db_effect_bits_cached;
 use crate::xiryu::{
     check_stale, resolve_code_ref_cell, sanitize_id_part, XiryuCodeRef, XiryuWitness,
     XIRYU_EVIDENCE_KIND,
@@ -27,7 +27,7 @@ use higher_graphen_reasoning::obstruction::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Structured witness payload stored in `evidence_records.witness_json` for `xiryu-diff/v1`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -201,7 +201,7 @@ pub fn collect_xiryu_contract_drift_obstructions(
     let target_set: BTreeSet<&str> = target_ids.iter().map(String::as_str).collect();
     let mut target_files = BTreeSet::new();
     for tid in target_ids {
-        if let Ok(Some(p)) = db.load_payload(tid) {
+        if let Ok(Some(p)) = db.load_payload_meta(tid) {
             target_files.insert(format!("file:{}", p.rel_path));
         } else if tid.starts_with("file:") {
             target_files.insert(tid.clone());
@@ -390,7 +390,7 @@ pub fn collect_xiryu_contract_drift_obstructions(
                     }
                     let from_in_spec = from_id.starts_with(&prefix)
                         || db
-                            .load_payload(from_id)
+                            .load_payload_meta(from_id)
                             .ok()
                             .flatten()
                             .is_some_and(|p| p.rel_path == rel);
@@ -428,11 +428,12 @@ pub fn collect_xiryu_contract_drift_obstructions(
     }
 
     // Direction B: contract-linked code changed without fresh `new_spec_sha256` diff or VERIFIED evidence.
+    let mut eff_cache: HashMap<String, Option<String>> = HashMap::new();
     for tid in target_ids {
         if spec_cells.contains(tid) {
             continue;
         }
-        let payload = db.load_payload(tid).ok().flatten();
+        let payload = db.load_payload_meta(tid).ok().flatten();
         if payload.as_ref().is_some_and(|p| p.is_test) {
             continue;
         }
@@ -481,7 +482,7 @@ pub fn collect_xiryu_contract_drift_obstructions(
         if has_fresh_evidence || has_fresh_diff {
             continue;
         }
-        let eff_bits = infer_effect_bits(db, tid) & (EFFECT_DB | EFFECT_IO);
+        let eff_bits = infer_io_db_effect_bits_cached(db, tid, repo_root, &mut eff_cache);
         let severity = if eff_bits != 0 {
             Severity::High
         } else {
@@ -489,8 +490,7 @@ pub fn collect_xiryu_contract_drift_obstructions(
         };
         let label = payload
             .as_ref()
-            .map(|p| p.qualified_name.as_str())
-            .unwrap_or(tid.as_str());
+            .map_or(tid.as_str(), |p| p.qualified_name.as_str());
         let summary = if target_code_stale {
             format!(
                 "Asymmetric contract drift (code changed since last xiryu evidence ingest): `{label}` changed while recorded `target_code_sha256` no longer matches current source"
@@ -606,7 +606,7 @@ fn find_rel_by_sha(
 }
 
 fn cell_label(db: &CodeGraphDb, cell_id: &str) -> String {
-    db.load_payload(cell_id)
+    db.load_payload_meta(cell_id)
         .ok()
         .flatten()
         .map(|p| p.qualified_name)

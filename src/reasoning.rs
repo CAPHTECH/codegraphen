@@ -23,10 +23,8 @@ use higher_graphen_reasoning::obstruction::{
     Counterexample, Obstruction, ObstructionExplanation, ObstructionType, RelatedMorphism,
     RequiredResolution,
 };
-use higher_graphen_structure::space::{
-    analyze_subgraph_in, SubgraphAnalyticsInput, TraversalDirection,
-};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use higher_graphen_structure::space::TraversalDirection;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Default maximum definite callers before `impact` switches to hub dominator summarization.
 pub const DEFAULT_IMPACT_MAX_CALLERS: usize = 30;
@@ -83,7 +81,7 @@ pub fn compute_impact_full(
 ) -> Result<ImpactReport> {
     let target_id = db.resolve_target_cell(target)?;
     let info = db.load_cell_info(&target_id)?;
-    let payload = db.load_payload(&target_id)?;
+    let payload = db.load_payload_meta(&target_id)?;
     let target_label = info
         .as_ref()
         .map(|i| i.label.clone())
@@ -95,8 +93,8 @@ pub fn compute_impact_full(
         .as_ref()
         .is_some_and(|i| matches!(i.cell_type.as_str(), "code.function" | "code.method"));
 
-    let mut definite_prod_callers = expand_calls_filtered(db, &target_id, max_depth, false)?;
-    let all_callers = expand_calls_filtered(db, &target_id, max_depth, true)?;
+    let (mut definite_prod_callers, all_callers) =
+        crate::subgraph_fast::expand_impact_callers(db, &target_id, max_depth)?;
     let mut definite_test_callers: Vec<HopNode> = all_callers
         .iter()
         .filter(|n| !definite_prod_callers.iter().any(|p| p.id == n.id))
@@ -190,7 +188,12 @@ pub fn compute_impact_full(
         24,
     )?;
 
-    let rev_graph = hg_advanced::ReverseCallGraph::load(db)?;
+    let rev_graph = crate::subgraph_fast::load_bounded_reverse_call_graph(
+        db,
+        std::slice::from_ref(&target_id),
+        max_depth,
+        240,
+    )?;
     let (behavioral_equiv_members, transitive_candidates) =
         hg_advanced::compute_behavioral_equiv_class(
             db,
@@ -311,16 +314,13 @@ pub fn compute_impact_full(
         let summary_cap = max_callers
             .unwrap_or(DEFAULT_IMPACT_MAX_CALLERS)
             .clamp(5, 15);
-        let subgraph_input = SubgraphAnalyticsInput::new(space_id.clone())
-            .with_seed_cell_ids([target_cell_id.clone()])
-            .with_relation_type("calls")?
-            .in_direction(TraversalDirection::Incoming)
-            .with_excluded_cell_type("code.unresolved")?
-            .with_preferred_context_id(Id::new("context:code")?)
-            .with_max_depth(max_depth)
-            .with_max_cells(SUBGRAPH_MAX_CELLS)
-            .with_summary_limit(summary_cap);
-        let subgraph = analyze_subgraph_in(db.space_store(), &subgraph_input)?;
+        let subgraph = crate::subgraph_fast::analyze_impact_subgraph(
+            db,
+            space_id,
+            &target_id,
+            max_depth,
+            SUBGRAPH_MAX_CELLS,
+        )?;
         let test_id_set: BTreeSet<&str> = definite_test_callers
             .iter()
             .map(|n| n.id.as_str())
@@ -330,13 +330,12 @@ pub fn compute_impact_full(
         seen_summary.insert(target_id.clone());
         let mut prod_doms = Vec::new();
         let mut test_doms = Vec::new();
-        for cand in subgraph.dominator_candidates.iter().take(summary_cap) {
-            let cid = cand.dominator_cell_id.as_str();
-            if seen_summary.insert(cid.to_owned()) {
-                let depth = caller_depths.get(cid).copied().unwrap_or(1);
-                let via = format!("dominates:{}", cand.dominated_cell_ids.len());
+        for (cid, dominated_count) in subgraph.dominator_candidates.iter().take(summary_cap) {
+            if seen_summary.insert(cid.clone()) {
+                let depth = caller_depths.get(cid.as_str()).copied().unwrap_or(1);
+                let via = format!("dominates:{dominated_count}");
                 let node = db.load_hop_node_meta(cid, depth, via)?;
-                if test_id_set.contains(cid) {
+                if test_id_set.contains(cid.as_str()) {
                     test_doms.push(node);
                 } else {
                     prod_doms.push(node);
@@ -440,9 +439,9 @@ pub fn compute_impact_full(
     let recommended_observations =
         hg_advanced::recommend_next_observations(db, &candidate_callers, 3)?;
     let minimal_test_plan = if tests_minimal || orig_test_count > 5 {
-        Some(hg_advanced::select_minimal_tests_with_graph(
+        Some(crate::hg_min_tests::select_minimal_tests_fast(
             db,
-            &rev_graph,
+            None,
             std::slice::from_ref(&target_id),
             &BTreeSet::new(),
             max_depth.max(3),
@@ -879,42 +878,6 @@ pub fn audit_repository_with_config(
         assurance,
         scope: None,
     })
-}
-
-fn expand_calls_filtered(
-    db: &CodeGraphDb,
-    root_id: &str,
-    max_depth: usize,
-    include_tests: bool,
-) -> Result<Vec<HopNode>> {
-    if max_depth == 0 {
-        return Ok(Vec::new());
-    }
-    let mut visited = BTreeSet::new();
-    visited.insert(root_id.to_owned());
-    let mut queue = VecDeque::new();
-    queue.push_back((root_id.to_owned(), 0usize));
-    let mut results = Vec::new();
-    while let Some((current, depth)) = queue.pop_front() {
-        if depth >= max_depth {
-            continue;
-        }
-        let neighbors =
-            db.load_neighbors_for_hops(&current, true, "calls", depth + 1, false, include_tests)?;
-        for node in neighbors {
-            if visited.insert(node.id.clone()) {
-                queue.push_back((node.id.clone(), depth + 1));
-                results.push(node);
-            }
-        }
-    }
-    results.sort_by(|a, b| {
-        a.depth
-            .cmp(&b.depth)
-            .then_with(|| a.label.cmp(&b.label))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    Ok(results)
 }
 
 pub(crate) fn build_skipped_obstruction(

@@ -237,7 +237,7 @@ pub(crate) fn reconcile_boundaries(
                 .is_some_and(|s| !collect_declared_tables(s, &ex.language).is_empty())
     });
     let dropped_ddl = !ctx.needs_full_reindex && has_dropped_ddl(ctx)?;
-    let known = if ctx.needs_full_reindex || parsed_ddl || dropped_ddl {
+    let known = if parsed_ddl || dropped_ddl {
         all_declared_tables(ctx)
     } else {
         old_decl.clone()

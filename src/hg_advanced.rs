@@ -552,7 +552,19 @@ pub fn compute_behavioral_equiv_class(
         eg.union(target_c, tm_c);
     }
 
-    let test_ids = db.load_test_cell_ids().unwrap_or_default();
+    let is_test_cell = |cid: &str| -> bool {
+        db.space_store()
+            .connection()
+            .query_row(
+                "SELECT 1 FROM hg_cell_contexts cc
+                 JOIN hg_cells c ON c.cell_pk = cc.cell_pk
+                 WHERE c.cell_id = ?1 AND cc.context_id = 'context:test'
+                 LIMIT 1",
+                rusqlite::params![cid],
+                |_| Ok(()),
+            )
+            .is_ok()
+    };
     let sole_d1 = definite_prod_callers
         .iter()
         .filter(|n| n.depth == 1)
@@ -575,7 +587,7 @@ pub fn compute_behavioral_equiv_class(
             continue;
         };
         for (cid, _is_def) in preds {
-            if cid == target_id || test_ids.contains(cid) || !visited.insert(cid.clone()) {
+            if cid == target_id || is_test_cell(cid) || !visited.insert(cid.clone()) {
                 continue;
             }
             expanded += 1;

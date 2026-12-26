@@ -21,11 +21,38 @@ impl SymbolIndex {
             return ResolveOutcome::Unresolved;
         }
         let short = raw_path.rsplit("::").next().unwrap_or(raw_path);
+        // Fast O(1) path for direct type-qualified calls (`Store::new`, `Service::transform`):
+        // skip scanning all `by_short_name[short]` entries when `raw_path` goes straight to Case E.
+        if let Some((mod_prefix, _)) = raw_path.rsplit_once("::") {
+            let first_seg = raw_path.split_once("::").map(|(f, _)| f).unwrap_or("");
+            let last_seg = mod_prefix.rsplit("::").next().unwrap_or(mod_prefix);
+            let is_case_e = !raw_path.starts_with("__path__:")
+                && !matches!(first_seg, "self" | "super" | "crate")
+                && !self.workspace_crates.contains_key(first_seg);
+            if is_case_e
+                && last_seg
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_uppercase())
+            {
+                let caller_crate_root = self.crate_root_for_file(caller_rel_path).unwrap_or("");
+                let typed = self.callable_type_method_candidates(
+                    last_seg,
+                    short,
+                    caller_crate_root,
+                    caller_lang_family,
+                    caller_is_test,
+                    false,
+                );
+                return pick_outcome(&typed, caller_rel_path, caller_is_test);
+            }
+        }
         let Some(cands) = self.by_short_name.get(short) else {
             return ResolveOutcome::Unresolved;
         };
         let callable: Vec<&SymbolEntry> = cands
             .iter()
+            .map(|&i| &self.entries[i])
             .filter(|e| e.language_family == caller_lang_family && is_callable(&e.cell_type))
             .collect();
         if callable.is_empty() {
@@ -202,7 +229,8 @@ impl SymbolIndex {
             if let Some((first_seg, tail)) = rest.split_once("::") {
                 if let Some(target_file) = self
                     .crate_path_mod_targets
-                    .get(&(caller_crate_root.to_owned(), first_seg.to_owned()))
+                    .get(caller_crate_root)
+                    .and_then(|m| m.get(first_seg))
                 {
                     let matched = match_in_path_mod_target(&callable, target_file, tail, short);
                     if !matched.is_empty() {
@@ -276,11 +304,7 @@ impl SymbolIndex {
                 .iter()
                 .copied()
                 .filter(|e| {
-                    self.candidate_allowed_by_cargo_deps(
-                        caller_rel_path,
-                        caller_is_test,
-                        &e.rel_path,
-                    )
+                    self.crate_dep_allowed(caller_crate_root, caller_is_test, &e.crate_root)
                 })
                 .collect()
         } else {
@@ -309,10 +333,12 @@ impl SymbolIndex {
         if let Some((first_seg, tail)) = raw_path.split_once("::") {
             if let Some(target_file) = self
                 .path_mod_targets
-                .get(&(caller_rel_path.to_owned(), first_seg.to_owned()))
+                .get(caller_rel_path)
+                .and_then(|m| m.get(first_seg))
                 .or_else(|| {
                     self.crate_path_mod_targets
-                        .get(&(caller_crate_root.to_owned(), first_seg.to_owned()))
+                        .get(caller_crate_root)
+                        .and_then(|m| m.get(first_seg))
                 })
             {
                 let matched = match_in_path_mod_target(&allowed_callable, target_file, tail, short);
@@ -394,6 +420,88 @@ impl SymbolIndex {
             return pick_outcome(&chosen, caller_rel_path, caller_is_test);
         }
         ResolveOutcome::Unresolved
+    }
+
+    pub(crate) fn callable_short_candidates<'a>(
+        &'a self,
+        short: &str,
+        caller_crate_root: &str,
+        caller_lang_family: &str,
+        caller_is_test: bool,
+    ) -> Vec<&'a SymbolEntry> {
+        self.by_short_name
+            .get(short)
+            .map(|idxs| {
+                idxs.iter()
+                    .map(|&i| &self.entries[i])
+                    .filter(|e| {
+                        e.language_family == caller_lang_family
+                            && is_callable(&e.cell_type)
+                            && (caller_lang_family != "rust"
+                                || self.crate_dep_allowed(
+                                    caller_crate_root,
+                                    caller_is_test,
+                                    &e.crate_root,
+                                ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn callable_type_method_candidates<'a>(
+        &'a self,
+        ty: &str,
+        method: &str,
+        caller_crate_root: &str,
+        caller_lang_family: &str,
+        caller_is_test: bool,
+        methods_only: bool,
+    ) -> Vec<&'a SymbolEntry> {
+        let lookup_ty = ty.rsplit("::").next().unwrap_or(ty);
+        let Some(idxs) = self
+            .by_type_method
+            .get(method)
+            .and_then(|by_ty| by_ty.get(lookup_ty))
+        else {
+            return Vec::new();
+        };
+        idxs.iter()
+            .map(|&i| &self.entries[i])
+            .filter(|e| {
+                e.language_family == caller_lang_family
+                    && if methods_only {
+                        e.cell_type == "code.method"
+                    } else {
+                        is_callable(&e.cell_type)
+                    }
+                    && (caller_lang_family != "rust"
+                        || self.crate_dep_allowed(caller_crate_root, caller_is_test, &e.crate_root))
+                    && e.matches_type_method(ty, method)
+            })
+            .collect()
+    }
+
+    pub(crate) fn crate_dep_allowed(
+        &self,
+        caller_root: &str,
+        caller_is_test: bool,
+        cand_root: &str,
+    ) -> bool {
+        if caller_root == cand_root {
+            return true;
+        }
+        if !self.manifest_dirs.contains(caller_root) || !self.manifest_dirs.contains(cand_root) {
+            return true;
+        }
+        let table = if caller_is_test {
+            &self.reachable_test_crates
+        } else {
+            &self.reachable_prod_crates
+        };
+        table
+            .get(caller_root)
+            .is_none_or(|allowed| allowed.contains(cand_root))
     }
 }
 
