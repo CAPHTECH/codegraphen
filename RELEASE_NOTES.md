@@ -1,5 +1,30 @@
 # Release Notes
 
+## v0.19.2 (2026-12-27)
+
+Patch release hardening MCP `--preset core` dispatch and schema consistency,
+unifying CLI `--repo` / `:memory:` / duplicate-argument handling, and adding
+strict zero-dependency `.codegraphen.toml` validation based on comprehensive
+v0.19.1 E2E QA and Codex review.
+
+### Highlights
+
+1. **MCP `--preset` Validation & `core` Wrapper Fixes (PR #35)**:
+   - Rejects unknown `--preset` values with `InvalidInput` instead of silently falling back to `full`.
+   - Resolves `core` wrapper tools once before `codegraph_sync` / `maybe_auto_sync` (`src/mcp.rs`), eliminating recursive dispatch and double `--auto-sync`.
+   - Returns `InvalidInput` on unknown `mode` values for `codegraph_inspect`, `codegraph_flow`, and `codegraph_analyze`.
+   - Fixes `codegraph_flow` parameter forwarding (`depth` → `max_depth` for `path`/`verify`, `include_indirect` → `include_possible` for `verify`) and `codegraph_analyze(mode="scenario")` (strips outer `mode` and honors `scenario_mode`, `ref_a`, and `ref_b`).
+   - Restricts `codegraph_resolve(action="sync")` to the `core` preset (rejecting it in `full` to match schema) and adds `key` to the `core` schema (`src/mcp_schema.rs`).
+2. **CLI `--repo`, `:memory:` & Argument Consistency (PR #35)**:
+   - Resolves the enclosing repository/worktree root inside `resolve_db_path` (`src/main.rs`) so `--repo <subdir>` works consistently across all 15 read subcommands and `evidence --action lsp-resolve`.
+   - Guards all read-only CLI commands (including `topology` via `src/cli_topology.rs`) with `verify::ensure_db_exists` through `open_cli_query_ro`, rejecting `--db :memory:` consistently with `index database not found`.
+   - Rejects passing both `--repo` and a positional repository path on `sync` and `index`.
+3. **Strict `.codegraphen.toml` Validation & QA Coverage (PR #35)**:
+   - Adds zero-dependency `validate_config_toml`, quote-aware `strip_toml_comment`, `RepoConfig::warnings`, `load_strict`, `load_invariants_strict`, `parse_warnings`, and top-level `spec_extensions` support (`src/config.rs`, `src/sync.rs`, `src/query.rs`, `src/query_scoped.rs`).
+   - Validates required `[[invariants]]` selectors (`from`/`to` for `forbidden` including default kind, `from`/`guard`/`to` for `always_before`), enforces string-array values for `spec_extensions`, `[spec].extensions`, and `[federation].linked_repos`, and detects unclosed arrays before subsequent section headers.
+   - Fails closed in strict `sync`, `audit`, `audit_scoped`, and `diff_impact`; reports config warnings without incrementing `files_skipped` in `sync --lenient`; keeps `RepoConfig::load` panic-free with defaults preserved.
+   - Treats Linux zombie/dead (`Z`/`X`) states in `/proc/<pid>/stat` as terminated in `tests/languages_and_lsp.rs` and adds 8 regression tests in `tests/qa_v0191_regressions.rs`.
+
 ## v0.19.1 (2026-12-27)
 
 Patch release fixing read-only sandbox SQLite WAL handling and SQLite `file:`
