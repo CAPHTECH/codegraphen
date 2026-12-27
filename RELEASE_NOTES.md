@@ -1,5 +1,24 @@
 # Release Notes
 
+## v0.19.1 (2026-12-27)
+
+Patch release fixing read-only sandbox SQLite WAL handling and SQLite `file:`
+URI support across CLI, MCP, federation, and verification paths, plus clearer
+`codegraphen` vs `rg` / direct file-read guidance in the `README.md`
+`AGENTS.md / CLAUDE.md` template.
+
+### Highlights
+
+1. **Read-Only Sandbox WAL Handling, Fail-Closed Sidecar Checks & Checkpointing (PR #33)**:
+   - Adds dedicated read-only opening (`src/storage_open.rs`, `src/storage.rs`, `src/main.rs`, `src/mcp.rs`, `src/sync.rs`, `src/verify.rs`, `src/federation.rs`, `src/federation_discover.rs`, `src/worktree.rs`, `src/cli_topology.rs`) that avoids creating directories, `.gitignore`, or writing DDL on read-only paths.
+   - Automatically falls back to SQLite `immutable=1` **only** when the parent directory is unwritable and **fail-closed** sidecar checks confirm no non-empty `-wal` or `-journal` sidecars exist (respecting explicit `immutable=0`/`false`).
+   - Checkpoints WAL cleanly on write/sync paths so subsequent read-only sandbox runs (such as `codex exec -s read-only`) observe a consistent database without stale uncheckpointed WAL frames, backed by regression coverage in `tests/readonly_sandbox.rs`.
+2. **SQLite `file:` URI Support Across `ensure_db_exists`, CLI & MCP (PR #33)**:
+   - Adds `src/storage_uri.rs` (`parse_db_path`, `db_file_exists`, `ensure_db_exists`, percent-encoded URI synthesis) so `SqliteSpaceStore::open` never treats a `file:` URI as a nested filesystem path.
+   - Honors `mode=ro`, `mode=rw`, `immutable=1`/`0`, and `:memory:` semantics consistently across CLI commands (`cycles`, `audit`, `verify`, etc.), MCP routing, federation discovery, and verification.
+3. **`README.md` Agent Routing Guidance (`AGENTS.md / CLAUDE.md`) (PR #33)**:
+   - Clarifies when AI coding agents should use `rg` / direct file reads directly (known files/symbols for localized edits, literal strings/comments/config keys, exact edit lines) vs `codegraphen` first (unfamiliar codebases, transitive impact, minimal test selection, architecture/topology/invariant/drift checks), along with `--preset core` guidance.
+
 ## v0.19.0 (2026-12-27)
 
 Delivers major end-to-end performance optimizations across cold and incremental
