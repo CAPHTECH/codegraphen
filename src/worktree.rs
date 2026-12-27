@@ -114,6 +114,13 @@ pub fn find_main_worktree_root(worktree_root: &Path) -> Option<PathBuf> {
 /// Fails open (returns `false`) on any I/O, locking, or SQLite error so `sync`
 /// falls back cleanly to a fresh index build.
 pub fn seed_worktree_db_if_needed(repo_root: &Path, target_db_path: &Path) -> bool {
+    let Ok(parsed) = crate::storage_open::parse_db_path(target_db_path) else {
+        return false;
+    };
+    if parsed.is_memory || parsed.disallows_create() {
+        return false;
+    }
+    let target_db_path = parsed.fs_path.as_path();
     if target_db_path.exists() {
         return false;
     }

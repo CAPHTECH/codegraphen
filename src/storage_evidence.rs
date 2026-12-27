@@ -93,6 +93,7 @@ impl CodeGraphDb {
             Ok(cleared)
         })?;
 
+        crate::storage_sync::try_nonblocking_wal_checkpoint(self.store.connection());
         let record = self.enrich_resolution(&resolution)?;
         Ok(ResolutionMutationResult {
             action: "accepted".to_owned(),
@@ -184,6 +185,7 @@ impl CodeGraphDb {
             Ok(deleted)
         })?;
 
+        crate::storage_sync::try_nonblocking_wal_checkpoint(self.store.connection());
         Ok(ResolutionMutationResult {
             action: "removed".to_owned(),
             resolution_key: key,
@@ -509,6 +511,7 @@ impl CodeGraphDb {
             }
             Ok((promoted, cleared))
         })?;
+        crate::storage_sync::try_nonblocking_wal_checkpoint(self.store.connection());
         Ok(result)
     }
 
@@ -547,6 +550,7 @@ impl CodeGraphDb {
             }
             Ok(count)
         })?;
+        crate::storage_sync::try_nonblocking_wal_checkpoint(self.store.connection());
         Ok(cleared)
     }
 }

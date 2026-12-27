@@ -60,8 +60,12 @@ pub fn run_stdio_server_with_preset(
     preset: &str,
 ) -> Result<()> {
     let mut queries = BTreeMap::new();
-    if explicit_db {
-        queries.insert(db_path.to_path_buf(), CodeGraphQuery::open(db_path)?);
+    if explicit_db && crate::storage_open::db_file_exists(db_path) {
+        if let Ok(opened) = CodeGraphQuery::open_read_only(db_path) {
+            if !opened.is_immutable() {
+                queries.insert(db_path.to_path_buf(), opened);
+            }
+        }
     }
     let normalized_preset = if preset.trim().eq_ignore_ascii_case("core") {
         "core".to_owned()
@@ -232,6 +236,18 @@ fn resolve_target(state: &ServerState, args: &Value) -> Result<(Option<PathBuf>,
     ))
 }
 
+fn evict_cached_ro_if_disk(state: &mut ServerState, target_db: &Path) {
+    let is_mem = crate::storage_open::parse_db_path(target_db).is_ok_and(|p| p.is_memory);
+    if !is_mem
+        && state
+            .queries
+            .get(target_db)
+            .is_some_and(CodeGraphQuery::is_read_only)
+    {
+        state.queries.remove(target_db);
+    }
+}
+
 fn maybe_auto_sync(
     state: &mut ServerState,
     target_repo: Option<&Path>,
@@ -243,6 +259,7 @@ fn maybe_auto_sync(
     let Some(repo) = target_repo else {
         return Ok(());
     };
+    evict_cached_ro_if_disk(state, target_db);
     let report = sync_repository_with_options(
         repo,
         target_db,
@@ -258,16 +275,21 @@ fn maybe_auto_sync(
         || report.files_deleted > 0
         || !state.queries.contains_key(target_db)
     {
-        state
-            .queries
-            .insert(target_db.to_path_buf(), CodeGraphQuery::open(target_db)?);
+        state.queries.insert(
+            target_db.to_path_buf(),
+            CodeGraphQuery::open_read_only(target_db)?,
+        );
     }
     Ok(())
 }
 
 fn query_for<'a>(state: &'a mut ServerState, target_db: &Path) -> Result<&'a CodeGraphQuery> {
-    if !state.queries.contains_key(target_db) {
-        let opened = CodeGraphQuery::open(target_db)?;
+    let needs_open = state
+        .queries
+        .get(target_db)
+        .is_none_or(CodeGraphQuery::is_immutable);
+    if needs_open {
+        let opened = CodeGraphQuery::open_read_only(target_db)?;
         state.queries.insert(target_db.to_path_buf(), opened);
     }
     state
@@ -280,8 +302,13 @@ fn query_for_mut<'a>(
     state: &'a mut ServerState,
     target_db: &Path,
 ) -> Result<&'a mut CodeGraphQuery> {
-    if !state.queries.contains_key(target_db) {
-        let opened = CodeGraphQuery::open(target_db)?;
+    let needs_rw = state
+        .queries
+        .get(target_db)
+        .is_none_or(CodeGraphQuery::is_read_only);
+    if needs_rw {
+        evict_cached_ro_if_disk(state, target_db);
+        let opened = CodeGraphQuery::open_read_write(target_db)?;
         state.queries.insert(target_db.to_path_buf(), opened);
     }
     state
@@ -310,6 +337,7 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
                     .collect()
             })
             .unwrap_or_default();
+        evict_cached_ro_if_disk(state, &target_db);
         let report = sync_repository_with_options(
             &repo,
             &target_db,
@@ -319,9 +347,10 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
                 spec_extensions,
             },
         )?;
-        state
-            .queries
-            .insert(target_db.clone(), CodeGraphQuery::open(&target_db)?);
+        state.queries.insert(
+            target_db.clone(),
+            CodeGraphQuery::open_read_only(&target_db)?,
+        );
         let mut msg = format!(
             "files: +{} ~{} -{} (={} unchanged) | cells: +{} ~{} -{} | incidences: +{} ~{} -{} | unresolved: {}",
             report.files_added,
@@ -358,6 +387,13 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
         if action == "sync" {
             return dispatch_tool(state, "codegraph_sync", args);
         }
+        if action == "list" {
+            let query = query_for(state, &target_db)?;
+            let from = opt_str(args, "from");
+            let relation = opt_str(args, "relation");
+            let records = query.list_resolutions(from, relation)?;
+            return Ok(format::format_resolutions(&records));
+        }
         let query = query_for_mut(state, &target_db)?;
         return match action {
             "accept" => {
@@ -375,12 +411,6 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
                 let key = opt_str(args, "key");
                 let res = query.remove_resolution(from, target, relation, key)?;
                 Ok(format::format_resolution_mutation(&res))
-            }
-            "list" => {
-                let from = opt_str(args, "from");
-                let relation = opt_str(args, "relation");
-                let records = query.list_resolutions(from, relation)?;
-                Ok(format::format_resolutions(&records))
             }
             other => Err(CodeGraphenError::InvalidInput(format!(
                 "invalid `action` {other:?}: expected \"accept\", \"remove\", or \"list\""

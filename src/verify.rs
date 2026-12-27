@@ -653,15 +653,10 @@ pub fn verify_property(
     })
 }
 
-/// Ensures the SQLite index database exists before running a read-only gate command.
+/// Ensures the SQLite index database exists before running a read-only gate command,
+/// accepting both plain filesystem paths and valid SQLite `file:` URIs.
 pub fn ensure_db_exists(db_path: &std::path::Path) -> Result<()> {
-    if !db_path.is_file() {
-        return Err(crate::CodeGraphenError::InvalidInput(format!(
-            "index database not found at {}; run `codegraphen sync` first",
-            db_path.display()
-        )));
-    }
-    Ok(())
+    crate::storage_open::ensure_db_exists(db_path)
 }
 
 /// Validates a `--relation` argument for gate commands such as `cycles`.

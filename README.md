@@ -448,25 +448,38 @@ Each git worktree maintains its own isolated `<worktree>/.codegraphen/index.db`:
 ## Agent Instructions (AGENTS.md / CLAUDE.md)
 
 Add the following snippet to your repository's `AGENTS.md` or `CLAUDE.md` so AI
-coding agents prefer `codegraphen` over broad `rg` scans and full-file reads:
+coding agents route structural questions to `codegraphen` and localized text
+edits directly to `rg` / file reads (for MCP, start with `--preset core` to keep
+tool-schema overhead to 6 unified tools / `~731 tok`):
 
 ````markdown
-## Code Navigation (`codegraphen`)
+## Code Navigation (`codegraphen` vs `rg` / Direct Reads)
 
-Prefer `codegraphen` (MCP tools or CLI) **before** `git show`, `grep`, or
-reading entire files:
+Route by task shape rather than calling `codegraphen` unconditionally:
+
+- **Use `rg` / direct file reads directly** when:
+  - Target files or symbols are already named for a localized edit (do **not** run `overview` / `brief` first on already-known files).
+  - Searching literal strings, comments, error messages, config keys, or non-code files.
+  - Reading exact lines around an edit before making a patch.
+- **Use `codegraphen` first** (MCP `--preset core` or CLI) when:
+  - Exploring an unfamiliar codebase or subsystem.
+  - Tracing transitive callers/callees or cross-module / cross-repo change impact.
+  - Selecting minimal tests for a commit or working-tree diff.
+  - Diagnosing architecture (dependency cycles, `--path` slice audits, `topology curvature` / `tropical`, `verify`, `xiryu` drift).
 
 | Need | First Tool to Call |
 | --- | --- |
-| Repo / subsystem map | `codegraph_overview` (`level: "crates" \| "files" \| "symbols"`, `budget: 25`) |
-| Symbol / file lookup | `codegraph_search` / `codegraph_outline` (`signatures_only: true`) / `codegraph_brief` |
-| Change impact of a function | `codegraph_impact` (`summary: true`, `tests_minimal: true`) — returns `equiv class`, `run: cargo test ...`, `downstream repos`, `SoundnessCertificate` |
+| Localized edit on named file/symbol, literal string / config / error search | `rg` / direct file read (skip `overview` / `brief`) |
+| Unfamiliar repo / subsystem map | `codegraph_overview` (`level: "crates" \| "files" \| "symbols"`, `budget: 25`) |
+| Symbol / file lookup (when file is unknown) | `codegraph_search` / `codegraph_outline` (`signatures_only: true`) / `codegraph_brief` |
+| Transitive impact & minimal tests for a symbol | `codegraph_impact` (`summary: true`, `tests_minimal: true`) — returns `equiv class`, `run: cargo test ...`, `downstream repos`, `SoundnessCertificate` |
 | Call path & bottleneck proof | `codegraph_path` + `codegraph_cut` — returns basename-qualified paths, `condensed dag`, and `indirect_in_cone` |
-| Blast radius of a commit / diff | `codegraph_diff_impact` (`commit: "<SHA>"` or `git_diff: ""`) — returns `file deltas`, `impacted crates`, `contract deltas`, `run: cargo test ...` |
-| Confirm ambiguous edge / check invariants | `codegraph_resolve` (`action: "accept"`) / `codegraph_verify` / `codegraph_audit` |
+| Blast radius & minimal tests for a commit / diff | `codegraph_diff_impact` (`commit: "<SHA>"` or `git_diff: ""`) — returns `file deltas`, `impacted crates`, `contract deltas`, `run: cargo test ...` |
+| Architecture / invariant / drift checks | `codegraph_resolve` (`action: "accept"`) / `codegraph_verify` / `codegraph_audit` (`--path` slices) / `topology curvature` & `tropical` / `xiryu` drift |
 
+- **MCP preset**: prefer `codegraphen mcp --preset core --auto-sync` (`6` unified tools, `~731 tok`) unless you specifically need all `20` tools in `--preset full`.
 - **Git worktrees & linked repos**: sibling/path-dependency repos with an initialized `.codegraphen/index.db` are auto-discovered (git worktrees of the same repo are excluded; disable via `[federation]\nauto_discover = false` in `.codegraphen.toml`). You can also pass `repo: "<path>"`, configure `[federation] linked_repos = ["../other"]`, or pass `linked_repos` on `codegraph_impact` / `codegraph_diff_impact`.
-- **Fallback**: when `codegraph_impact` reports `open_with_obstructions`, inspect the listed candidates/obstructions (or use targeted `rg` for unindexed extensions); read files directly only for non-code files or exact surrounding edit context.
+- **Fallback**: when `codegraph_impact` reports `open_with_obstructions`, inspect the listed candidates/obstructions (or use targeted `rg` for unindexed extensions).
 ````
 
 ## Known Limitations (CI Gates)
