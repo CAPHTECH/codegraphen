@@ -102,6 +102,9 @@ pub(crate) fn core_tool_definitions() -> Value {
                     "weight": { "type": "string" },
                     "max_nodes": { "type": "integer" },
                     "target": { "type": "string" },
+                    "scenario_mode": { "type": "string", "enum": ["what-if", "conflicts"] },
+                    "ref_a": { "type": "string" },
+                    "ref_b": { "type": "string" },
                     "action": { "type": "string" },
                     "format": { "type": "string" },
                     "lsp_cmd": { "type": "string" },
@@ -124,7 +127,8 @@ pub(crate) fn core_tool_definitions() -> Value {
                     "from": { "type": "string" },
                     "target": { "type": "string" },
                     "relation": { "type": "string" },
-                    "notes": { "type": "string" }
+                    "notes": { "type": "string" },
+                    "key": { "type": "string" }
                 },
                 "required": ["action"]
             }

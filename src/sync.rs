@@ -116,7 +116,12 @@ pub fn sync_repository_with_options(
         )));
     }
 
-    let repo_config = RepoConfig::load(repo_root, &options.spec_extensions);
+    let repo_config = if options.lenient {
+        RepoConfig::load(repo_root, &options.spec_extensions)
+    } else {
+        RepoConfig::load_strict(repo_root, &options.spec_extensions)?
+    };
+    let config_warnings = repo_config.parse_warnings();
     let effective_linked = crate::federation::resolve_effective_linked_repos(
         repo_root,
         &repo_config.linked_repos,
@@ -174,6 +179,7 @@ pub fn sync_repository_with_options(
                 let (_, unresolved_cells) = db.count_cells()?;
                 return Ok(SyncReport {
                     files_unchanged: unchanged,
+                    parse_warnings: config_warnings,
                     unresolved_cells,
                     ..SyncReport::default()
                 });
@@ -227,6 +233,7 @@ pub fn sync_repository_with_options(
         return Ok(SyncReport {
             files_unchanged: unchanged,
             seeded_from_main,
+            parse_warnings: config_warnings,
             unresolved_cells,
             ..SyncReport::default()
         });
@@ -269,6 +276,7 @@ pub fn sync_repository_with_options(
         }
         crate::storage_sync::try_nonblocking_wal_checkpoint(db.space_store().connection());
         let (_, unresolved_cells) = db.count_cells()?;
+        parse_warnings.extend(config_warnings);
         return Ok(SyncReport {
             files_unchanged: unchanged,
             files_skipped,
@@ -586,6 +594,7 @@ pub fn sync_repository_with_options(
 
     let (_, unresolved_cells) = db.count_cells()?;
 
+    parse_warnings.extend(config_warnings);
     Ok(SyncReport {
         files_added,
         files_modified,

@@ -402,7 +402,9 @@ fn resolve_db_path(explicit_db: Option<&Path>, repo: Option<&Path>) -> PathBuf {
         return db.to_path_buf();
     }
     if let Some(root) = repo {
-        return root.join(".codegraphen").join("index.db");
+        return worktree::resolve_repo_root(root)
+            .join(".codegraphen")
+            .join("index.db");
     }
     if let Ok(cwd) = std::env::current_dir() {
         if let Some(root) = worktree::find_repo_root(&cwd) {
@@ -420,6 +422,11 @@ fn resolve_sync_repo(explicit_repo: Option<PathBuf>) -> PathBuf {
         .ok()
         .and_then(|cwd| worktree::find_repo_root(&cwd))
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn open_cli_query_ro(db_path: &Path) -> Result<CodeGraphQuery> {
+    verify::ensure_db_exists(db_path)?;
+    CodeGraphQuery::open_read_only(db_path)
 }
 
 fn main() {
@@ -444,6 +451,12 @@ fn run() -> Result<()> {
             lenient,
             spec_ext,
         } => {
+            if repo_path.is_some() && cli.repo.is_some() {
+                return Err(codegraphen::CodeGraphenError::InvalidInput(
+                    "cannot pass both `--repo` and a positional REPO path; specify only one"
+                        .to_owned(),
+                ));
+            }
             let repo_root = resolve_sync_repo(repo_path.or(cli.repo));
             let db_path = resolve_db_path(cli.db.as_deref(), Some(&repo_root));
             let report = sync_repository_with_options(
@@ -501,7 +514,7 @@ fn run() -> Result<()> {
             limit,
         } => {
             let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
-            let query = CodeGraphQuery::open_read_only(&db_path)?;
+            let query = open_cli_query_ro(&db_path)?;
             let hits = query.search_in_context(
                 &pattern,
                 kind.as_deref(),
@@ -518,7 +531,7 @@ fn run() -> Result<()> {
         }
         Command::Outline { path, signatures } => {
             let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
-            let query = CodeGraphQuery::open_read_only(&db_path)?;
+            let query = open_cli_query_ro(&db_path)?;
             let (resolved, items) = query.outline(&path)?;
             if cli.json {
                 print_json(&items)?;
@@ -533,7 +546,7 @@ fn run() -> Result<()> {
             include_tests,
         } => {
             let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
-            let query = CodeGraphQuery::open_read_only(&db_path)?;
+            let query = open_cli_query_ro(&db_path)?;
             let contexts = query.context_many(&targets, include_unresolved, include_tests)?;
             if cli.json {
                 if contexts.len() == 1 {
@@ -556,7 +569,7 @@ fn run() -> Result<()> {
             include_tests,
         } => {
             let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
-            let query = CodeGraphQuery::open_read_only(&db_path)?;
+            let query = open_cli_query_ro(&db_path)?;
             let brief = query.brief(&target, depth, include_tests)?;
             if cli.json {
                 print_json(&brief)?;
@@ -571,7 +584,7 @@ fn run() -> Result<()> {
             include_tests,
         } => {
             let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
-            let query = CodeGraphQuery::open_read_only(&db_path)?;
+            let query = open_cli_query_ro(&db_path)?;
             let (nodes, omitted_tests, omitted_candidates) =
                 query.callers_with_notes(&target, &relation, depth, include_tests)?;
             if cli.json {
@@ -594,7 +607,7 @@ fn run() -> Result<()> {
             include_unresolved,
         } => {
             let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
-            let query = CodeGraphQuery::open_read_only(&db_path)?;
+            let query = open_cli_query_ro(&db_path)?;
             let nodes = query.callees(&target, &relation, depth, include_unresolved)?;
             if cli.json {
                 print_json(&nodes)?;
@@ -610,7 +623,7 @@ fn run() -> Result<()> {
             include_indirect,
         } => {
             let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
-            let query = CodeGraphQuery::open_read_only(&db_path)?;
+            let query = open_cli_query_ro(&db_path)?;
             let result =
                 query.path_with_options(&from, &to, &relation, max_depth, include_indirect)?;
             if cli.json {
@@ -628,8 +641,7 @@ fn run() -> Result<()> {
         } => {
             verify::validate_relation_type(&relation)?;
             let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
-            verify::ensure_db_exists(&db_path)?;
-            let query = CodeGraphQuery::open_read_only(&db_path)?;
+            let query = open_cli_query_ro(&db_path)?;
             let cycles = query.cycles_scoped(&relation, max_cycles, &paths, scope_mode)?;
             if cli.json {
                 print_json(&cycles)?;
@@ -654,7 +666,7 @@ fn run() -> Result<()> {
         }
         Command::Stats => {
             let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
-            let query = CodeGraphQuery::open_read_only(&db_path)?;
+            let query = open_cli_query_ro(&db_path)?;
             let stats = query.stats()?;
             if cli.json {
                 print_json(&stats)?;
@@ -688,7 +700,7 @@ fn run() -> Result<()> {
                         .and_then(|cwd| worktree::find_repo_root(&cwd))
                 });
             let db_path = resolve_db_path(cli.db.as_deref(), repo_root.as_deref());
-            let query = CodeGraphQuery::open_read_only(&db_path)?;
+            let query = open_cli_query_ro(&db_path)?;
             let report = query.impact_filtered(
                 &target,
                 path.as_deref(),
@@ -725,7 +737,7 @@ fn run() -> Result<()> {
                         .and_then(|cwd| worktree::find_repo_root(&cwd))
                 });
             let db_path = resolve_db_path(cli.db.as_deref(), repo_root.as_deref());
-            let query = CodeGraphQuery::open_read_only(&db_path)?;
+            let query = open_cli_query_ro(&db_path)?;
             let report = query.diff_impact_full(
                 repo_root.as_deref(),
                 &targets,
@@ -751,7 +763,7 @@ fn run() -> Result<()> {
             include_indirect,
         } => {
             let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
-            let query = CodeGraphQuery::open_read_only(&db_path)?;
+            let query = open_cli_query_ro(&db_path)?;
             let report = query.cut_with_options(&from, &to, depth, include_indirect)?;
             if cli.json {
                 print_json(&report)?;
@@ -768,7 +780,7 @@ fn run() -> Result<()> {
             mode,
         } => {
             let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
-            let query = CodeGraphQuery::open_read_only(&db_path)?;
+            let query = open_cli_query_ro(&db_path)?;
             if mode.as_deref() == Some("mdl") {
                 let mdl = query.overview_mdl(seed.as_deref(), budget.max(12))?;
                 if cli.json {
@@ -802,7 +814,7 @@ fn run() -> Result<()> {
                         .and_then(|cwd| worktree::find_repo_root(&cwd))
                 });
             let db_path = resolve_db_path(cli.db.as_deref(), repo_root.as_deref());
-            let query = CodeGraphQuery::open_read_only(&db_path)?;
+            let query = open_cli_query_ro(&db_path)?;
             let report = query.scenario(
                 repo_root.as_deref(),
                 &mode,
@@ -830,7 +842,7 @@ fn run() -> Result<()> {
         } => {
             let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
             let report = if action == "summary" {
-                let query = CodeGraphQuery::open_read_only(&db_path)?;
+                let query = open_cli_query_ro(&db_path)?;
                 query.evidence(&action, format.as_deref(), path.as_deref(), limit)?
             } else {
                 let mut query = CodeGraphQuery::open_read_write(&db_path)?;
@@ -892,7 +904,7 @@ fn run() -> Result<()> {
         }
         Command::Resolutions { from, relation } => {
             let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
-            let query = CodeGraphQuery::open_read_only(&db_path)?;
+            let query = open_cli_query_ro(&db_path)?;
             let records = query.list_resolutions(from.as_deref(), relation.as_deref())?;
             if cli.json {
                 print_json(&records)?;
@@ -909,8 +921,7 @@ fn run() -> Result<()> {
             fail_on_unsafe,
         } => {
             let db_path = resolve_db_path(cli.db.as_deref(), cli.repo.as_deref());
-            verify::ensure_db_exists(&db_path)?;
-            let query = CodeGraphQuery::open_read_only(&db_path)?;
+            let query = open_cli_query_ro(&db_path)?;
             let report = query.verify(
                 &from,
                 before.as_deref(),
@@ -944,8 +955,7 @@ fn run() -> Result<()> {
                         .and_then(|cwd| worktree::find_repo_root(&cwd))
                 });
             let db_path = resolve_db_path(cli.db.as_deref(), repo_root.as_deref());
-            verify::ensure_db_exists(&db_path)?;
-            let query = CodeGraphQuery::open_read_only(&db_path)?;
+            let query = open_cli_query_ro(&db_path)?;
             let report = query.audit_scoped(
                 repo_root.as_deref(),
                 check_test_coverage,

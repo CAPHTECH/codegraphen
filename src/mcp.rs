@@ -67,10 +67,14 @@ pub fn run_stdio_server_with_preset(
             }
         }
     }
-    let normalized_preset = if preset.trim().eq_ignore_ascii_case("core") {
-        "core".to_owned()
-    } else {
-        "full".to_owned()
+    let normalized_preset = match preset.trim().to_ascii_lowercase().as_str() {
+        "core" => "core".to_owned(),
+        "full" => "full".to_owned(),
+        _ => {
+            return Err(CodeGraphenError::InvalidInput(format!(
+                "invalid MCP preset {preset:?}: expected \"full\" or \"core\""
+            )));
+        }
     };
     let mut state = ServerState {
         default_db_path: db_path.to_path_buf(),
@@ -317,7 +321,111 @@ fn query_for_mut<'a>(
         .ok_or_else(|| CodeGraphenError::InvalidInput("failed to open query cache".to_owned()))
 }
 
+fn resolve_core_dispatch<'a>(
+    name: &'a str,
+    args: &'a Value,
+    is_core: bool,
+) -> Result<(&'a str, std::borrow::Cow<'a, Value>)> {
+    use std::borrow::Cow;
+    match name {
+        "codegraph_resolve" if is_core && opt_str(args, "action") == Some("sync") => {
+            Ok(("codegraph_sync", Cow::Borrowed(args)))
+        }
+        "codegraph_inspect" => {
+            let mode = opt_str(args, "mode").unwrap_or("brief");
+            let mapped = match mode {
+                "search" => "codegraph_search",
+                "outline" => "codegraph_outline",
+                "context" => "codegraph_context",
+                "brief" => "codegraph_brief",
+                other => {
+                    return Err(CodeGraphenError::InvalidInput(format!(
+                        "invalid `mode` {other:?} for codegraph_inspect: expected \"search\", \"outline\", \"brief\", or \"context\""
+                    )));
+                }
+            };
+            Ok((mapped, Cow::Borrowed(args)))
+        }
+        "codegraph_flow" => {
+            let mode = opt_str(args, "mode").unwrap_or("path");
+            match mode {
+                "cut" => Ok(("codegraph_cut", Cow::Borrowed(args))),
+                "cycles" => Ok(("codegraph_cycles", Cow::Borrowed(args))),
+                "path" => {
+                    if args.get("depth").is_some() && args.get("max_depth").is_none() {
+                        let mut cloned = args.clone();
+                        if let (Some(map), Some(depth)) =
+                            (cloned.as_object_mut(), args.get("depth").cloned())
+                        {
+                            map.insert("max_depth".to_owned(), depth);
+                        }
+                        return Ok(("codegraph_path", Cow::Owned(cloned)));
+                    }
+                    Ok(("codegraph_path", Cow::Borrowed(args)))
+                }
+                "verify" => {
+                    let copy_depth = args.get("depth").is_some() && args.get("max_depth").is_none();
+                    let copy_ind = args.get("include_indirect").is_some()
+                        && args.get("include_possible").is_none();
+                    if copy_depth || copy_ind {
+                        let mut cloned = args.clone();
+                        if let Some(map) = cloned.as_object_mut() {
+                            if copy_depth {
+                                if let Some(depth) = args.get("depth").cloned() {
+                                    map.insert("max_depth".to_owned(), depth);
+                                }
+                            }
+                            if copy_ind {
+                                if let Some(ind) = args.get("include_indirect").cloned() {
+                                    map.insert("include_possible".to_owned(), ind);
+                                }
+                            }
+                        }
+                        return Ok(("codegraph_verify", Cow::Owned(cloned)));
+                    }
+                    Ok(("codegraph_verify", Cow::Borrowed(args)))
+                }
+                other => Err(CodeGraphenError::InvalidInput(format!(
+                    "invalid `mode` {other:?} for codegraph_flow: expected \"path\", \"cut\", \"cycles\", or \"verify\""
+                ))),
+            }
+        }
+        "codegraph_analyze" => {
+            let mode = opt_str(args, "mode").unwrap_or("overview");
+            match mode {
+                "overview" => Ok(("codegraph_overview", Cow::Borrowed(args))),
+                "audit" => Ok(("codegraph_audit", Cow::Borrowed(args))),
+                "topology" => Ok(("codegraph_topology", Cow::Borrowed(args))),
+                "evidence" => Ok(("codegraph_evidence", Cow::Borrowed(args))),
+                "stats" => Ok(("codegraph_stats", Cow::Borrowed(args))),
+                "scenario" => {
+                    let mut cloned = args.clone();
+                    if let Some(map) = cloned.as_object_mut() {
+                        map.remove("mode");
+                        if let Some(sm) = opt_str(args, "scenario_mode") {
+                            map.insert("mode".to_owned(), Value::String(sm.to_owned()));
+                        } else if opt_str(args, "target").is_none()
+                            && (opt_str(args, "ref_a").is_some()
+                                || opt_str(args, "ref_b").is_some())
+                        {
+                            map.insert("mode".to_owned(), Value::String("conflicts".to_owned()));
+                        }
+                    }
+                    Ok(("codegraph_scenario", Cow::Owned(cloned)))
+                }
+                other => Err(CodeGraphenError::InvalidInput(format!(
+                    "invalid `mode` {other:?} for codegraph_analyze: expected \"overview\", \"audit\", \"topology\", \"scenario\", \"evidence\", or \"stats\""
+                ))),
+            }
+        }
+        _ => Ok((name, Cow::Borrowed(args))),
+    }
+}
+
 fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<String> {
+    let is_core = state.preset == "core";
+    let (name, args_cow) = resolve_core_dispatch(name, args, is_core)?;
+    let args = args_cow.as_ref();
     let (target_repo, target_db) = resolve_target(state, args)?;
 
     if name == "codegraph_sync" {
@@ -373,9 +481,9 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
         }
         if report.files_skipped > 0 {
             msg.push_str(&format!(" | skipped: {}", report.files_skipped));
-            for warn in &report.parse_warnings {
-                msg.push_str(&format!("\n  warn {}: {}", warn.rel_path, warn.reason));
-            }
+        }
+        for warn in &report.parse_warnings {
+            msg.push_str(&format!("\n  warn {}: {}", warn.rel_path, warn.reason));
         }
         return Ok(msg);
     }
@@ -384,9 +492,6 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
 
     if name == "codegraph_resolve" {
         let action = req_str(args, "action")?;
-        if action == "sync" {
-            return dispatch_tool(state, "codegraph_sync", args);
-        }
         if action == "list" {
             let query = query_for(state, &target_db)?;
             let from = opt_str(args, "from");
@@ -413,42 +518,14 @@ fn dispatch_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<St
                 Ok(format::format_resolution_mutation(&res))
             }
             other => Err(CodeGraphenError::InvalidInput(format!(
-                "invalid `action` {other:?}: expected \"accept\", \"remove\", or \"list\""
+                "invalid `action` {other:?}: expected {}",
+                if is_core {
+                    "\"accept\", \"remove\", \"list\", or \"sync\""
+                } else {
+                    "\"accept\", \"remove\", or \"list\""
+                }
             ))),
         };
-    }
-
-    if name == "codegraph_inspect" {
-        let mode = opt_str(args, "mode").unwrap_or("brief");
-        let mapped = match mode {
-            "search" => "codegraph_search",
-            "outline" => "codegraph_outline",
-            "context" => "codegraph_context",
-            _ => "codegraph_brief",
-        };
-        return dispatch_tool(state, mapped, args);
-    }
-    if name == "codegraph_flow" {
-        let mode = opt_str(args, "mode").unwrap_or("path");
-        let mapped = match mode {
-            "cut" => "codegraph_cut",
-            "cycles" => "codegraph_cycles",
-            "verify" => "codegraph_verify",
-            _ => "codegraph_path",
-        };
-        return dispatch_tool(state, mapped, args);
-    }
-    if name == "codegraph_analyze" {
-        let mode = opt_str(args, "mode").unwrap_or("overview");
-        let mapped = match mode {
-            "audit" => "codegraph_audit",
-            "topology" => "codegraph_topology",
-            "scenario" => "codegraph_scenario",
-            "evidence" => "codegraph_evidence",
-            "stats" => "codegraph_stats",
-            _ => "codegraph_overview",
-        };
-        return dispatch_tool(state, mapped, args);
     }
 
     if name == "codegraph_evidence" {

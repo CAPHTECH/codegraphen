@@ -974,15 +974,32 @@ while True:
         .expect("read grandchild pid")
         .trim()
         .to_owned();
-    let mut alive = true;
-    for _ in 0..20 {
-        let ok = Command::new("kill")
-            .args(["-0", &gc_pid])
+    let is_alive = |pid: &str| -> bool {
+        let signaled = Command::new("kill")
+            .args(["-0", pid])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success());
-        if !ok {
+        if !signaled {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                return false;
+            };
+            if let Some((_, rest)) = stat.rsplit_once(')') {
+                if matches!(rest.split_whitespace().next(), Some("Z" | "X")) {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+    let mut alive = true;
+    for _ in 0..20 {
+        if !is_alive(&gc_pid) {
             alive = false;
             break;
         }
