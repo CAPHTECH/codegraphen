@@ -344,9 +344,7 @@ impl CodeGraphQuery {
         max_depth: usize,
         max_tests: Option<usize>,
     ) -> Result<DiffImpactReport> {
-        let invariants = repo_root
-            .map(|root| RepoConfig::load(root, &[]).invariants)
-            .unwrap_or_default();
+        let invariants = RepoConfig::load_invariants_strict(repo_root)?;
         hg_advanced::compute_diff_impact(
             &self.db,
             &self.space_id,
@@ -430,9 +428,7 @@ impl CodeGraphQuery {
         repo_root: Option<&Path>,
         check_test_coverage: bool,
     ) -> Result<AuditReport> {
-        let invariants = repo_root
-            .map(|root| RepoConfig::load(root, &[]).invariants)
-            .unwrap_or_default();
+        let invariants = RepoConfig::load_invariants_strict(repo_root)?;
         reasoning::audit_repository_with_config(
             &self.db,
             &self.space_id,

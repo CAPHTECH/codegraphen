@@ -33,9 +33,7 @@ impl CodeGraphQuery {
         scope_paths: &[String],
         scope_mode: CycleScopeMode,
     ) -> Result<AuditReport> {
-        let invariants = repo_root
-            .map(|root| RepoConfig::load(root, &[]).invariants)
-            .unwrap_or_default();
+        let invariants = RepoConfig::load_invariants_strict(repo_root)?;
         reasoning::audit_repository_scoped(
             &self.db,
             &self.space_id,
