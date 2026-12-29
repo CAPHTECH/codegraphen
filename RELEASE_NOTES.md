@@ -1,5 +1,27 @@
 # Release Notes
 
+## v0.20.0 (2026-12-29)
+
+Adds first-class **Elixir (`.ex` / `.exs`)** language support via
+`tree-sitter-elixir = "0.3"` (Apache-2.0), built with Boundary-Driven
+Development (BoDD), reviewed across 19 Codex review rounds (0× P1 across Rounds
+9–19), and backed by formal `xiryu` verification specs. Bumps
+`EXTRACTOR_VERSION` to `"19"` so existing indexes re-extract cleanly on sync.
+
+### Highlights
+
+1. **Elixir Analyzer & BoDD Conformance Suite (PR #37)**:
+   - Implements `ElixirAnalyzer` (`src/analyzer/elixir.rs` + cohesive submodules `elixir_ast.rs`, `elixir_decls.rs`, `elixir_directives.rs`, `elixir_expr.rs`, `elixir_patterns.rs`) against frozen `ElixirExtractor` contracts (`src/analyzer/elixir_spec.rs`).
+   - Represents functions/macros/guards/delegates with canonical `name/arity`, merges multi-clause definitions sharing `(scope, ident, max_arity)`, records default-arg `min_arity` ranges, adds `+1` arity for pipe (`|>`) stages, and handles nested modules/protocols/`defimpl`/`@behaviour`/`@callback`/structs/exceptions, lexical `alias`/`import`/`require`/`use` (including grouped directives), `quote`/`unquote`/`bind_quoted`, bitstring patterns and construction, custom sigils, operators, and ExUnit test/describe/setup isolation.
+   - Zero `unwrap`/`expect`/`panic!`/`todo!`/`std::fs`/`std::env`/`SystemTime` across the Elixir analyzer modules, backed by the persistent conformance suite (`src/analyzer/elixir_conformance*.rs`, `tests/elixir_conformance.rs`) and proptest determinism checks.
+2. **Incremental `sync`, Rebind Parity & Host Integration (PR #37)**:
+   - Bumps `EXTRACTOR_VERSION` from `"18"` to `"19"` and persists Elixir metadata (`min_arity`, `macro`, `private`, and `ref_hint` entries) in SQLite `mod_path_aliases`, eliminating full-repo disk rescans during incremental rebinding (`src/sync_elixir_meta.rs`, `src/sync_resolve_elixir.rs`, `src/sync_index_build.rs`, `src/sync_rebind.rs`).
+   - Unifies incremental-vs-fresh parity across all 6 ID-preserving Elixir metadata dimensions (`min_arity`, `is_macro`, `is_test`, `exec_callable`, `is_private`, `competing_def`).
+   - Adds Elixir parity across LSP helpers (`src/lsp_util.rs`), `xiryu_symhash` (`src/xiryu_symhash.rs`), SQL boundary extraction with `#` comment handling (`src/boundary.rs`, `src/boundary_sql.rs`), documentation (`README.md`), and integration tests (`tests/multi_language.rs`, `tests/pbt_and_fuzz.rs`, `tests/sync_and_query.rs`).
+3. **Formal Verification (`xiryu`) & Module Modularization (PR #37)**:
+   - Adds `specs/xiryu/elixir_resolution.xry` (`VERIFIED UP TO 0 STEPS (BMC)`) and `specs/xiryu/elixir_sync_rebind.xry` (`INFINITE-STEP VERIFIED (k-Induction)`).
+   - Splits `elixir.rs`, `elixir_conformance.rs`, `sync.rs`, `sync_qualified.rs`, and `sync_resolve.rs` into focused submodules to pass every `scripts/check-code-quality.py` LOC ratchet (`103 files`, zero prod panics).
+
 ## v0.19.2 (2026-12-27)
 
 Patch release hardening MCP `--preset core` dispatch and schema consistency,
