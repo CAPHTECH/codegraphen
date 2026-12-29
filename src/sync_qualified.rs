@@ -26,39 +26,14 @@ impl SymbolIndex {
         // skip scanning all `by_short_name[short]` entries when `raw_path` goes straight to Case E.
         if let Some((mod_prefix, _)) = raw_path.rsplit_once("::") {
             if caller_lang_family == "elixir" {
-                let exact: Vec<&SymbolEntry> = self
-                    .by_qualified
-                    .get(raw_path)
-                    .map(|idxs| {
-                        idxs.iter()
-                            .map(|&i| &self.entries[i])
-                            .filter(|e| {
-                                e.language_family == "elixir"
-                                    && self.is_elixir_executable_callable(e)
-                                    && self.matches_elixir_callable_filter(
-                                        e,
-                                        elixir_callable_filter,
-                                        caller_rel_path,
-                                    )
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if !exact.is_empty() {
-                    return pick_outcome(&exact, caller_rel_path, caller_is_test);
-                }
-                let fallback: Vec<&SymbolEntry> = self
-                    .elixir_default_arg_type_candidates(mod_prefix, short)
-                    .into_iter()
-                    .filter(|e| {
-                        self.matches_elixir_callable_filter(
-                            e,
-                            elixir_callable_filter,
-                            caller_rel_path,
-                        )
-                    })
-                    .collect();
-                return pick_outcome(&fallback, caller_rel_path, caller_is_test);
+                return self.resolve_elixir_qualified_path(
+                    raw_path,
+                    mod_prefix,
+                    short,
+                    caller_rel_path,
+                    caller_is_test,
+                    elixir_callable_filter,
+                );
             }
             let first_seg = raw_path.split_once("::").map(|(f, _)| f).unwrap_or("");
             let last_seg = mod_prefix.rsplit("::").next().unwrap_or(mod_prefix);
@@ -527,126 +502,6 @@ impl SymbolIndex {
                     && (caller_lang_family != "rust"
                         || self.crate_dep_allowed(caller_crate_root, caller_is_test, &e.crate_root))
                     && e.matches_type_method(ty, method)
-            })
-            .collect()
-    }
-
-    pub(crate) fn is_elixir_executable_callable(&self, entry: &SymbolEntry) -> bool {
-        match entry.cell_type.as_str() {
-            "code.function" => true,
-            "code.method" => {
-                let Some((owner_part, _)) = entry.qualified_name.rsplit_once("::") else {
-                    return false;
-                };
-                if owner_part.ends_with(']') {
-                    return true;
-                }
-                self.by_qualified.get(owner_part).is_some_and(|idxs| {
-                    idxs.iter().any(|&i| {
-                        let owner = &self.entries[i];
-                        owner.language_family == "elixir" && owner.cell_type == "code.interface"
-                    })
-                })
-            }
-            _ => false,
-        }
-    }
-
-    pub(crate) fn matches_elixir_callable_filter(
-        &self,
-        entry: &SymbolEntry,
-        filter: Option<&str>,
-        caller_rel_path: &str,
-    ) -> bool {
-        if self.elixir_privates.contains(entry.id.as_str())
-            && !(filter == Some(crate::analyzer::elixir_spec::ELIXIR_LOCAL_CALL_HINT)
-                && entry.rel_path == caller_rel_path)
-        {
-            return false;
-        }
-        match filter {
-            Some(crate::analyzer::elixir_spec::ELIXIR_ONLY_FUNCTIONS_HINT) => {
-                !self.elixir_macros.contains(entry.id.as_str())
-            }
-            Some(crate::analyzer::elixir_spec::ELIXIR_ONLY_MACROS_HINT) => {
-                self.elixir_macros.contains(entry.id.as_str())
-            }
-            _ => true,
-        }
-    }
-
-    pub(crate) fn elixir_default_arg_type_candidates<'a>(
-        &'a self,
-        mod_prefix: &str,
-        short: &str,
-    ) -> Vec<&'a SymbolEntry> {
-        let Some((base, call_arity)) = crate::analyzer::elixir_spec::split_elixir_arity_name(short)
-        else {
-            return Vec::new();
-        };
-        let Some(idxs) = self.elixir_by_base_name.get(base) else {
-            return Vec::new();
-        };
-        idxs.iter()
-            .map(|&i| &self.entries[i])
-            .filter(|e| {
-                if e.language_family != "elixir" || !self.is_elixir_executable_callable(e) {
-                    return false;
-                }
-                let def_short = e
-                    .qualified_name
-                    .rsplit("::")
-                    .next()
-                    .unwrap_or(&e.qualified_name);
-                let Some((def_base, def_arity)) =
-                    crate::analyzer::elixir_spec::split_elixir_arity_name(def_short)
-                else {
-                    return false;
-                };
-                def_base == base
-                    && e.qualified_name
-                        .strip_suffix(def_short)
-                        .and_then(|s| s.strip_suffix("::"))
-                        == Some(mod_prefix)
-                    && self
-                        .elixir_min_arities
-                        .get(e.id.as_str())
-                        .is_some_and(|&min_a| call_arity >= min_a && call_arity < def_arity)
-            })
-            .collect()
-    }
-
-    pub(crate) fn elixir_default_arg_bare_candidates<'a>(
-        &'a self,
-        short: &str,
-    ) -> Vec<&'a SymbolEntry> {
-        let Some((base, call_arity)) = crate::analyzer::elixir_spec::split_elixir_arity_name(short)
-        else {
-            return Vec::new();
-        };
-        let Some(idxs) = self.elixir_by_base_name.get(base) else {
-            return Vec::new();
-        };
-        idxs.iter()
-            .map(|&i| &self.entries[i])
-            .filter(|e| {
-                if e.language_family != "elixir" || !is_callable(&e.cell_type) {
-                    return false;
-                }
-                let def_short = e
-                    .qualified_name
-                    .rsplit("::")
-                    .next()
-                    .unwrap_or(&e.qualified_name);
-                crate::analyzer::elixir_spec::split_elixir_arity_name(def_short).is_some_and(
-                    |(def_base, def_arity)| {
-                        def_base == base
-                            && self
-                                .elixir_min_arities
-                                .get(e.id.as_str())
-                                .is_some_and(|&min_a| call_arity >= min_a && call_arity < def_arity)
-                    },
-                )
             })
             .collect()
     }
