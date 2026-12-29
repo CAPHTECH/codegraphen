@@ -31,6 +31,11 @@ pub const ELIXIR_PRIVATE_PREFIX: &str = "__elixir_private__:";
 /// (allowing binding to private `defp` / `defmacrop` / `defguardp` definitions in the same file).
 pub const ELIXIR_LOCAL_CALL_HINT: &str = "__elixir_local__";
 
+/// Prefix used to persist compact per-file stubless-reference hints (captures, struct literals,
+/// protocol implementations, and `@behaviour` references) inside
+/// [`crate::model::ExtractedFile::import_aliases`] (and `mod_path_aliases`).
+pub const ELIXIR_REF_HINT_PREFIX: &str = "__elixir_ref_hint__:";
+
 /// Callable-kind hint attached to [`crate::model::SymbolRefTarget::owner_type`] when a call
 /// resolves through `import Mod, only: :functions`.
 pub const ELIXIR_ONLY_FUNCTIONS_HINT: &str = "__elixir_only__:functions";
@@ -207,6 +212,29 @@ pub fn decode_elixir_private_entry<'a>(key: &'a str, val: &str) -> Option<&'a st
     }
     let sym_id = key.strip_prefix(ELIXIR_PRIVATE_PREFIX)?;
     (!sym_id.is_empty()).then_some(sym_id)
+}
+
+/// Encodes a compact per-file stubless-reference hint (e.g. `"fn:foo"` or `"ty:User"`)
+/// for storage in `ExtractedFile::import_aliases`.
+#[must_use]
+pub fn encode_elixir_ref_hint_entry(hint: &str) -> (String, String) {
+    (
+        format!("{ELIXIR_REF_HINT_PREFIX}{hint}"),
+        ELIXIR_REF_HINT_PREFIX.to_owned(),
+    )
+}
+
+/// Decodes a `(key, value)` pair previously produced by [`encode_elixir_ref_hint_entry`].
+///
+/// Returns `Some(hint)` only when `value == ELIXIR_REF_HINT_PREFIX`, `key` starts with
+/// [`ELIXIR_REF_HINT_PREFIX`], and the stripped `hint` is non-empty.
+#[must_use]
+pub fn decode_elixir_ref_hint_entry<'a>(key: &'a str, val: &str) -> Option<&'a str> {
+    if val != ELIXIR_REF_HINT_PREFIX {
+        return None;
+    }
+    let hint = key.strip_prefix(ELIXIR_REF_HINT_PREFIX)?;
+    (!hint.is_empty()).then_some(hint)
 }
 
 fn collapse_inline(raw: &str) -> String {

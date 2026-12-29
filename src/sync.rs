@@ -349,6 +349,14 @@ pub fn sync_repository_with_options(
                     mod_name.clone(),
                     val.clone(),
                 ));
+            } else if crate::analyzer::elixir_spec::decode_elixir_ref_hint_entry(mod_name, val)
+                .is_some()
+            {
+                new_mod_path_aliases.push((
+                    extracted.rel_path.clone(),
+                    mod_name.clone(),
+                    val.clone(),
+                ));
             }
         }
     }
@@ -669,6 +677,7 @@ pub fn sync_repository_with_options(
             registry: effective_registry,
             index: &symbol_index,
             existing_files: &existing_files,
+            existing_mod_aliases: &existing_mod_aliases,
             existing_changed_ids: &existing_changed_ids,
             deleted_set: &deleted_set,
             replaced_uris: &replaced_uris,

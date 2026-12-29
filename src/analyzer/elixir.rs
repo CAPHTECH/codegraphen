@@ -8,14 +8,14 @@ use crate::analyzer::common::{
 };
 use crate::analyzer::elixir_spec::{
     encode_elixir_macro_entry, encode_elixir_min_arity_entry, encode_elixir_private_entry,
-    format_elixir_arity_name, format_exunit_test_name, is_elixir_test_path,
-    normalize_elixir_module_name, ElixirExtractor, ELIXIR_EXTENSIONS, ELIXIR_LANGUAGE_ID,
-    ELIXIR_LOCAL_CALL_HINT, ELIXIR_ONLY_FUNCTIONS_HINT, ELIXIR_ONLY_MACROS_HINT,
-    RESERVED_ELIXIR_ATTRIBUTES,
+    encode_elixir_ref_hint_entry, format_elixir_arity_name, format_exunit_test_name,
+    is_elixir_test_path, normalize_elixir_module_name, split_elixir_arity_name, ElixirExtractor,
+    ELIXIR_EXTENSIONS, ELIXIR_LANGUAGE_ID, ELIXIR_LOCAL_CALL_HINT, ELIXIR_ONLY_FUNCTIONS_HINT,
+    ELIXIR_ONLY_MACROS_HINT, RESERVED_ELIXIR_ATTRIBUTES,
 };
 use crate::analyzer::LanguageAnalyzer;
 use crate::error::Result;
-use crate::model::{ExtractedFile, SymbolKind, SymbolRefTarget};
+use crate::model::{ExtractedFile, RelationTarget, SymbolKind, SymbolRefTarget};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use tree_sitter::Node;
@@ -55,6 +55,27 @@ impl ElixirExtractor for ElixirAnalyzer {
             &mut scope,
             None,
         );
+
+        let mut ref_hints: BTreeSet<String> = BTreeSet::new();
+        for rel in &builder.relations {
+            if matches!(
+                rel.relation_type.as_str(),
+                "references" | "implements" | "implements_method"
+            ) {
+                if let RelationTarget::SymbolRef(t) = &rel.target {
+                    let tail = t.name.rsplit("::").next().unwrap_or(&t.name);
+                    if let Some((base, _)) = split_elixir_arity_name(tail) {
+                        ref_hints.insert(format!("fn:{base}"));
+                    } else if !tail.is_empty() {
+                        ref_hints.insert(format!("ty:{tail}"));
+                    }
+                }
+            }
+        }
+        for hint in ref_hints {
+            let (k, v) = encode_elixir_ref_hint_entry(&hint);
+            builder.add_import_alias(k, v);
+        }
 
         Ok(builder.finish())
     }
@@ -306,7 +327,7 @@ impl LexicalScope {
     }
 
     fn is_ignored_builtin(&self, name: &str, arity: usize) -> bool {
-        if is_special_form_or_exunit(name) {
+        if is_special_form(name) || (self.is_test && is_exunit_macro(name)) {
             return true;
         }
         if is_kernel_builtin(name, arity) {
@@ -799,7 +820,7 @@ fn extract_statements(
                             scan_expr(builder, arg, owner_id, scope, 0);
                         }
                     }
-                    "describe" => {
+                    "describe" if scope.is_test => {
                         let args = call_positional_args(*stmt);
                         let desc = args
                             .first()
@@ -817,10 +838,10 @@ fn extract_statements(
                             next_desc,
                         );
                     }
-                    "test" => {
+                    "test" if scope.is_test => {
                         handle_exunit_test(builder, *stmt, owner_id, scope, describe);
                     }
-                    "setup" | "setup_all" => {
+                    "setup" | "setup_all" if scope.is_test => {
                         let mut setup_scope = scope.clone();
                         for pat in call_positional_args(*stmt) {
                             if pat.kind() != "keywords" {
@@ -1660,7 +1681,7 @@ fn handle_exunit_test(
     scan_call_body(builder, call_node, &test_id, &test_scope);
 }
 
-fn is_special_form_or_exunit(name: &str) -> bool {
+fn is_special_form(name: &str) -> bool {
     matches!(
         name,
         "case"
@@ -1679,7 +1700,13 @@ fn is_special_form_or_exunit(name: &str) -> bool {
             | "require"
             | "use"
             | "when"
-            | "test"
+    )
+}
+
+fn is_exunit_macro(name: &str) -> bool {
+    matches!(
+        name,
+        "test"
             | "describe"
             | "setup"
             | "setup_all"
@@ -2049,6 +2076,16 @@ fn scan_expr(
                                         scope.resolve_module(node_text(left, builder.source));
                                     let fn_name = node_text(right, builder.source).trim();
                                     if !mod_name.is_empty() && !fn_name.is_empty() {
+                                        if mod_name == "Kernel"
+                                            && fn_name == "match?"
+                                            && piped_extra_arity == 0
+                                            && args.len() == 2
+                                        {
+                                            scan_pattern_first_arg_call(
+                                                builder, &args, from_id, scope, false,
+                                            );
+                                            return;
+                                        }
                                         builder.add_plain_ref(
                                             from_id,
                                             "calls",
@@ -2132,14 +2169,25 @@ fn scan_expr(
                                     && !scope.is_local_or_explicit_import("match?", 2)
                                     && scope.is_ignored_builtin("match?", 2) =>
                             {
-                                let mut match_scope = scope.clone();
-                                collect_pattern_vars(
-                                    args[0],
-                                    builder.source,
-                                    &mut match_scope.bound_vars,
-                                );
-                                scan_pattern_refs(builder, args[0], from_id, &mut match_scope);
-                                scan_expr(builder, args[1], from_id, scope, 0);
+                                scan_pattern_first_arg_call(builder, &args, from_id, scope, false);
+                                return;
+                            }
+                            "assert_receive" | "assert_received"
+                                if scope.is_test
+                                    && piped_extra_arity == 0
+                                    && !args.is_empty()
+                                    && !scope.is_local_or_explicit_import(fn_name, arity) =>
+                            {
+                                scan_pattern_first_arg_call(builder, &args, from_id, scope, true);
+                                return;
+                            }
+                            "refute_receive" | "refute_received"
+                                if scope.is_test
+                                    && piped_extra_arity == 0
+                                    && !args.is_empty()
+                                    && !scope.is_local_or_explicit_import(fn_name, arity) =>
+                            {
+                                scan_pattern_first_arg_call(builder, &args, from_id, scope, false);
                                 return;
                             }
                             _ => {}
@@ -2315,6 +2363,30 @@ fn scan_expr(
             for child in node.named_children(&mut cursor) {
                 scan_expr(builder, child, from_id, scope, 0);
             }
+        }
+    }
+}
+
+fn scan_pattern_first_arg_call(
+    builder: &mut FileBuilder<'_>,
+    args: &[Node<'_>],
+    from_id: &str,
+    scope: &mut LexicalScope,
+    propagate_bindings: bool,
+) {
+    // Evaluate non-pattern arguments (e.g. `match?` target expression, `assert_receive` timeout/msg)
+    // before binding variables from the pattern argument.
+    for arg in args.iter().skip(1) {
+        scan_expr(builder, *arg, from_id, scope, 0);
+    }
+    if let Some(pat) = args.first() {
+        if propagate_bindings {
+            collect_pattern_vars(*pat, builder.source, &mut scope.bound_vars);
+            scan_pattern_refs(builder, *pat, from_id, scope);
+        } else {
+            let mut pat_scope = scope.clone();
+            collect_pattern_vars(*pat, builder.source, &mut pat_scope.bound_vars);
+            scan_pattern_refs(builder, *pat, from_id, &mut pat_scope);
         }
     }
 }

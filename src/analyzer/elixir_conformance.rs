@@ -7,11 +7,11 @@
 
 use crate::analyzer::elixir_spec::{
     decode_elixir_macro_entry, decode_elixir_min_arity_entry, decode_elixir_private_entry,
-    encode_elixir_macro_entry, encode_elixir_min_arity_entry, encode_elixir_private_entry,
-    format_elixir_arity_name, format_exunit_test_name, is_elixir_test_path,
-    normalize_elixir_module_name, split_elixir_arity_name, ElixirExtractor, ELIXIR_EXTENSIONS,
-    ELIXIR_LANGUAGE_ID, ELIXIR_LOCAL_CALL_HINT, ELIXIR_ONLY_FUNCTIONS_HINT,
-    ELIXIR_ONLY_MACROS_HINT,
+    decode_elixir_ref_hint_entry, encode_elixir_macro_entry, encode_elixir_min_arity_entry,
+    encode_elixir_private_entry, encode_elixir_ref_hint_entry, format_elixir_arity_name,
+    format_exunit_test_name, is_elixir_test_path, normalize_elixir_module_name,
+    split_elixir_arity_name, ElixirExtractor, ELIXIR_EXTENSIONS, ELIXIR_LANGUAGE_ID,
+    ELIXIR_LOCAL_CALL_HINT, ELIXIR_ONLY_FUNCTIONS_HINT, ELIXIR_ONLY_MACROS_HINT,
 };
 use crate::error::CodeGraphenError;
 use crate::model::{ExtractedFile, ExtractedSymbol, RelationTarget, SymbolKind};
@@ -175,6 +175,15 @@ pub fn contract_spec_helpers() {
     assert_eq!(decode_elixir_private_entry(&pk, "wrong"), None);
     assert_eq!(
         decode_elixir_private_entry("__elixir_private__:", &pv),
+        None
+    );
+
+    let (hk, hv) = encode_elixir_ref_hint_entry("fn:fetch");
+    assert_eq!(decode_elixir_ref_hint_entry(&hk, &hv), Some("fn:fetch"));
+    assert_eq!(decode_elixir_ref_hint_entry("other", &hv), None);
+    assert_eq!(decode_elixir_ref_hint_entry(&hk, "wrong"), None);
+    assert_eq!(
+        decode_elixir_ref_hint_entry("__elixir_ref_hint__:", &hv),
         None
     );
 }
@@ -1942,6 +1951,146 @@ end
         "calls",
         "MyApp::Round17LocalGetIn::get_in/1",
     );
+
+    // Round 18: ExUnit DSL gated on test context, qualified `Kernel.match?/2` patterns,
+    // `assert_receive`/`assert_received`/`refute_receive` patterns, and stubless ref hints.
+    let r18_src = r#"defmodule MyApp.Round18ProdDsl do
+  import MyApp.Dsl
+  test(MyApp.Config.load())
+  setup(MyApp.Config.init())
+end
+
+defmodule MyApp.Round18QualMatch do
+  defp value, do: :v
+
+  def check(result) do
+    _a = Kernel.match?({:ok, value} when is_integer(value), result)
+    _b = Elixir.Kernel.match?(%MyApp.Inner{name: value}, result)
+    value
+  end
+end
+
+defmodule MyApp.Round18Hints do
+  @behaviour MyApp.SomeBeh
+  def cap, do: &MyApp.Client.fetch/1
+  def st, do: %MyApp.User{}
+end
+
+defmodule MyApp.Round18RecvTest do
+  use ExUnit.Case
+
+  defp value, do: :v
+  defp item, do: :i
+  defp timeout_ms, do: 50
+  defp use_item(x), do: x
+
+  test "assert receive binds pattern vars" do
+    assert_receive {:ok, value}, timeout_ms()
+    assert value == 1
+  end
+
+  test "assert received binds pattern vars" do
+    assert_received {:item, item}
+    use_item(item)
+  end
+
+  test "refute receive does not leak pattern vars" do
+    refute_receive {:err, value}
+    value
+  end
+end
+"#;
+    let r18 = must_ok(
+        ext.extract_elixir_file("lib/round18.ex", r18_src),
+        "extract round18",
+    );
+
+    let r18_prod = find_sym(&r18, SymbolKind::Module, "MyApp::Round18ProdDsl");
+    assert!(!r18_prod.is_test);
+    assert_eq!(
+        r18.symbols
+            .iter()
+            .filter(|s| s.name.starts_with("test:") && s.qualified_name.contains("Round18ProdDsl"))
+            .count(),
+        0
+    );
+    assert_has_ref(&r18, &r18_prod.id, "calls", "MyApp::Dsl::test/1");
+    assert_has_ref(&r18, &r18_prod.id, "calls", "MyApp::Config::load/0");
+    assert_has_ref(&r18, &r18_prod.id, "calls", "MyApp::Dsl::setup/1");
+    assert_has_ref(&r18, &r18_prod.id, "calls", "MyApp::Config::init/0");
+
+    let r18_qmatch = find_sym(
+        &r18,
+        SymbolKind::Function,
+        "MyApp::Round18QualMatch::check/1",
+    );
+    assert_has_ref(&r18, &r18_qmatch.id, "references", "MyApp::Inner");
+    // `value` after both Kernel.match? calls still binds local `value/0` (count == 1, not 3).
+    assert_eq!(
+        sym_ref_targets(&r18, &r18_qmatch.id, "calls")
+            .into_iter()
+            .filter(|t| *t == "MyApp::Round18QualMatch::value/0")
+            .count(),
+        1
+    );
+
+    let r18_recv_1 = find_sym(
+        &r18,
+        SymbolKind::Function,
+        "MyApp::Round18RecvTest::test:assert receive binds pattern vars",
+    );
+    assert_has_ref(
+        &r18,
+        &r18_recv_1.id,
+        "calls",
+        "MyApp::Round18RecvTest::timeout_ms/0",
+    );
+    assert_no_ref(
+        &r18,
+        &r18_recv_1.id,
+        "calls",
+        "MyApp::Round18RecvTest::value/0",
+    );
+
+    let r18_recv_2 = find_sym(
+        &r18,
+        SymbolKind::Function,
+        "MyApp::Round18RecvTest::test:assert received binds pattern vars",
+    );
+    assert_has_ref(
+        &r18,
+        &r18_recv_2.id,
+        "calls",
+        "MyApp::Round18RecvTest::use_item/1",
+    );
+    assert_no_ref(
+        &r18,
+        &r18_recv_2.id,
+        "calls",
+        "MyApp::Round18RecvTest::item/0",
+    );
+
+    let r18_refute = find_sym(
+        &r18,
+        SymbolKind::Function,
+        "MyApp::Round18RecvTest::test:refute receive does not leak pattern vars",
+    );
+    assert_eq!(
+        sym_ref_targets(&r18, &r18_refute.id, "calls")
+            .into_iter()
+            .filter(|t| *t == "MyApp::Round18RecvTest::value/0")
+            .count(),
+        1
+    );
+
+    for expected_hint in ["fn:fetch", "ty:User", "ty:SomeBeh", "ty:Inner"] {
+        let (hk, hv) = encode_elixir_ref_hint_entry(expected_hint);
+        assert_eq!(
+            r18.import_aliases.get(&hk).map(String::as_str),
+            Some(hv.as_str()),
+            "expected persisted ref hint {expected_hint}"
+        );
+    }
 }
 
 /// Verifies `defprotocol`, `defimpl` (single and list `for:`), `@behaviour`, `@callback`,

@@ -27,6 +27,7 @@ pub(crate) struct RebindContext<'a> {
     pub registry: &'a AnalyzerRegistry,
     pub index: &'a SymbolIndex,
     pub existing_files: &'a BTreeMap<String, IndexedFileRecord>,
+    pub existing_mod_aliases: &'a [(String, String, String)],
     pub existing_changed_ids: &'a BTreeSet<Id>,
     pub deleted_set: &'a BTreeSet<&'a str>,
     pub replaced_uris: &'a BTreeSet<&'a str>,
@@ -190,9 +191,10 @@ pub(crate) fn rebind_incremental_callers(
         }
     }
 
-    // Unresolved Elixir captures (`&Mod.fun/1`), struct literals (`%Mod.User{}`), and
-    // protocol impl targets (`defimpl P, for: Mod.User`) emit no placeholder stub, so
-    // re-parse surviving Elixir files whose source could reference a newly added target.
+    // Unresolved Elixir captures (`&Mod.fun/1`), struct literals (`%Mod.User{}`),
+    // protocol impl targets (`defimpl P, for: Mod.User`), and `@behaviour` references
+    // emit no placeholder stub; match persisted per-file ref hints in memory without
+    // reading unrelated Elixir source files from disk.
     let mut capture_bases = added_elixir_callable_bases;
     for name in ctx.widened_elixir_arity_names {
         if let Some((base, _)) = crate::analyzer::elixir_spec::split_elixir_arity_name(name) {
@@ -200,27 +202,21 @@ pub(crate) fn rebind_incremental_callers(
         }
     }
     if !capture_bases.is_empty() || !added_elixir_type_names.is_empty() {
-        for (uri, rec) in ctx.existing_files {
-            if rec.language != "elixir" || !real_caller(uri) || affected_callers.contains(uri) {
+        for (uri, key, val) in ctx.existing_mod_aliases {
+            if !real_caller(uri) || affected_callers.contains(uri.as_str()) {
                 continue;
             }
-            let maybe_affected = src_cache
-                .entry(uri.clone())
-                .or_insert_with(|| std::fs::read_to_string(ctx.repo_root.join(uri)).ok())
-                .as_deref()
-                .is_some_and(|src| {
-                    let has_capture = !capture_bases.is_empty()
-                        && (src.contains('&') || src.contains("defimpl"))
-                        && capture_bases.iter().any(|base| src.contains(base));
-                    let has_type_ref = !added_elixir_type_names.is_empty()
-                        && (src.contains('%')
-                            || src.contains("defimpl")
-                            || src.contains("@behaviour"))
-                        && added_elixir_type_names.iter().any(|ty| src.contains(ty));
-                    has_capture || has_type_ref
-                });
-            if maybe_affected {
-                affected_callers.insert(uri.clone());
+            if let Some(hint) = crate::analyzer::elixir_spec::decode_elixir_ref_hint_entry(key, val)
+            {
+                let matched = hint
+                    .strip_prefix("fn:")
+                    .is_some_and(|base| capture_bases.contains(base))
+                    || hint
+                        .strip_prefix("ty:")
+                        .is_some_and(|ty| added_elixir_type_names.contains(ty));
+                if matched {
+                    affected_callers.insert(uri.clone());
+                }
             }
         }
     }

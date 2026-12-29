@@ -774,6 +774,10 @@ pub(crate) fn build_symbol_index(
                 crate::analyzer::elixir_spec::decode_elixir_private_entry(mod_name, target)
             {
                 elixir_privates.insert(sym_id.to_owned());
+            } else if crate::analyzer::elixir_spec::decode_elixir_ref_hint_entry(mod_name, target)
+                .is_some()
+            {
+                // Per-file Elixir stubless-reference hint; consumed only by `sync_rebind`.
             } else {
                 register_alias(decl, mod_name, target);
             }
@@ -795,6 +799,10 @@ pub(crate) fn build_symbol_index(
                 crate::analyzer::elixir_spec::decode_elixir_private_entry(mod_name, val)
             {
                 elixir_privates.insert(sym_id.to_owned());
+            } else if crate::analyzer::elixir_spec::decode_elixir_ref_hint_entry(mod_name, val)
+                .is_some()
+            {
+                // Per-file Elixir stubless-reference hint; consumed only by `sync_rebind`.
             }
         }
     }
