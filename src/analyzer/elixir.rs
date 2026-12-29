@@ -1,12 +1,21 @@
 //! Tree-sitter based Elixir analyzer.
 //!
-//! Phase A Hole stub: Phase B replaces the body with a full implementation
-//! conforming to [`crate::analyzer::elixir_spec::ElixirExtractor`].
+//! Conforms to [`crate::analyzer::elixir_spec::ElixirExtractor`].
 
-use crate::analyzer::elixir_spec::{ElixirExtractor, ELIXIR_EXTENSIONS, ELIXIR_LANGUAGE_ID};
+use crate::analyzer::common::{
+    node_text, parse_tree, qualify, require_no_syntax_errors, strip_quotes, truncate_snippet,
+    FileBuilder,
+};
+use crate::analyzer::elixir_spec::{
+    format_elixir_arity_name, format_exunit_test_name, is_elixir_test_path,
+    normalize_elixir_module_name, ElixirExtractor, ELIXIR_EXTENSIONS, ELIXIR_LANGUAGE_ID,
+    RESERVED_ELIXIR_ATTRIBUTES,
+};
 use crate::analyzer::LanguageAnalyzer;
 use crate::error::Result;
-use crate::model::ExtractedFile;
+use crate::model::{ExtractedFile, SymbolKind};
+use std::collections::{BTreeMap, BTreeSet};
+use tree_sitter::Node;
 
 /// Extracts Elixir (`.ex`, `.exs`) modules, structs, protocols, implementations,
 /// functions/macros/guards/delegates with canonical `name/arity`, lexical directives,
@@ -23,8 +32,21 @@ impl ElixirAnalyzer {
 }
 
 impl ElixirExtractor for ElixirAnalyzer {
-    fn extract_elixir_file(&self, _rel_path: &str, _source: &str) -> Result<ExtractedFile> {
-        todo!("ASSUMPTION_NEEDED: Phase B implementation pending")
+    fn extract_elixir_file(&self, rel_path: &str, source: &str) -> Result<ExtractedFile> {
+        let language = tree_sitter_elixir::LANGUAGE.into();
+        let tree = parse_tree(&language, rel_path, source)?;
+        let root = tree.root_node();
+        require_no_syntax_errors(root, rel_path, source)?;
+
+        let mut builder = FileBuilder::new(rel_path, ELIXIR_LANGUAGE_ID, source);
+        let file_is_test = builder.file_is_test || is_elixir_test_path(rel_path);
+        builder.file_is_test = file_is_test;
+
+        let file_id = builder.file_id.clone();
+        let mut scope = LexicalScope::new(None, file_is_test);
+        extract_container_body(&mut builder, root, &file_id, ContainerKind::TopLevel, &mut scope, None);
+
+        Ok(builder.finish())
     }
 }
 
@@ -39,5 +61,1394 @@ impl LanguageAnalyzer for ElixirAnalyzer {
 
     fn extract_file(&self, rel_path: &str, source: &str) -> Result<ExtractedFile> {
         self.extract_elixir_file(rel_path, source)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ContainerKind {
+    TopLevel,
+    Module,
+    Protocol,
+    Impl,
+}
+
+#[derive(Clone, Debug)]
+struct LocalDefInfo {
+    min_arity: usize,
+    max_arity: usize,
+}
+
+#[derive(Clone, Debug)]
+struct LexicalScope {
+    enclosing_module: Option<String>,
+    is_test: bool,
+    aliases: BTreeMap<String, String>,
+    imported_functions: BTreeMap<(String, usize), String>,
+    unqualified_imports: Vec<String>,
+    local_defs: BTreeMap<String, Vec<LocalDefInfo>>,
+    emitted_consts: BTreeSet<String>,
+}
+
+impl LexicalScope {
+    fn new(enclosing_module: Option<String>, is_test: bool) -> Self {
+        Self {
+            enclosing_module,
+            is_test,
+            aliases: BTreeMap::new(),
+            imported_functions: BTreeMap::new(),
+            unqualified_imports: Vec::new(),
+            local_defs: BTreeMap::new(),
+            emitted_consts: BTreeSet::new(),
+        }
+    }
+
+    fn add_alias(&mut self, short: String, full: String) {
+        if !short.is_empty() && !full.is_empty() {
+            self.aliases.insert(short, full);
+        }
+    }
+
+    fn add_unqualified_import(&mut self, module: String) {
+        if !module.is_empty() && !self.unqualified_imports.contains(&module) {
+            self.unqualified_imports.push(module);
+        }
+    }
+
+    fn add_local_def(&mut self, name: &str, min_arity: usize, max_arity: usize) {
+        let entries = self.local_defs.entry(name.to_owned()).or_default();
+        if let Some(existing) = entries.iter_mut().find(|d| d.max_arity == max_arity) {
+            existing.min_arity = existing.min_arity.min(min_arity);
+        } else {
+            entries.push(LocalDefInfo {
+                min_arity,
+                max_arity,
+            });
+        }
+    }
+
+    fn resolve_module(&self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed == "__MODULE__" {
+            return self.enclosing_module.clone().unwrap_or_default();
+        }
+        let normalized = normalize_elixir_module_name(trimmed);
+        if normalized.is_empty() {
+            return String::new();
+        }
+        let mut parts = normalized.split("::");
+        let first = match parts.next() {
+            Some(f) => f,
+            None => return String::new(),
+        };
+        if let Some(aliased) = self.aliases.get(first) {
+            let rest: Vec<&str> = parts.collect();
+            if rest.is_empty() {
+                aliased.clone()
+            } else {
+                format!("{aliased}::{}", rest.join("::"))
+            }
+        } else {
+            normalized
+        }
+    }
+
+    fn resolve_local_call(&self, name: &str, arity: usize) -> String {
+        if let (Some(enclosing), Some(defs)) = (&self.enclosing_module, self.local_defs.get(name)) {
+            if let Some(exact) = defs.iter().find(|d| d.max_arity == arity) {
+                return format!("{enclosing}::{}", format_elixir_arity_name(name, exact.max_arity));
+            }
+            if let Some(range_match) = defs
+                .iter()
+                .find(|d| d.min_arity <= arity && arity <= d.max_arity)
+            {
+                return format!(
+                    "{enclosing}::{}",
+                    format_elixir_arity_name(name, range_match.max_arity)
+                );
+            }
+        }
+
+        if let Some(target_mod) = self.imported_functions.get(&(name.to_owned(), arity)) {
+            return format!("{target_mod}::{}", format_elixir_arity_name(name, arity));
+        }
+
+        if self.unqualified_imports.len() == 1 {
+            return format!(
+                "{}::{}",
+                self.unqualified_imports[0],
+                format_elixir_arity_name(name, arity)
+            );
+        }
+
+        format_elixir_arity_name(name, arity)
+    }
+}
+
+struct MergedClauseGroup<'tree> {
+    ident: String,
+    max_arity: usize,
+    is_delegate: bool,
+    clauses: Vec<Node<'tree>>,
+    first_node: Node<'tree>,
+    last_node: Node<'tree>,
+    delegate_target: Option<String>,
+    delegate_as: Option<String>,
+}
+
+struct ImplContext {
+    proto_qname: String,
+    scope_prefix: String,
+}
+
+fn call_target_name<'a>(node: Node<'a>, source: &'a str) -> Option<&'a str> {
+    let target = node.child_by_field_name("target")?;
+    if target.kind() == "identifier" {
+        let text = node_text(target, source).trim();
+        (!text.is_empty()).then_some(text)
+    } else {
+        None
+    }
+}
+
+fn call_positional_args<'tree>(node: Node<'tree>) -> Vec<Node<'tree>> {
+    let mut args = Vec::new();
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.kind() == "arguments" {
+            let mut ac = child.walk();
+            for arg in child.named_children(&mut ac) {
+                if arg.kind() != "comment" {
+                    args.push(arg);
+                }
+            }
+            break;
+        }
+    }
+    args
+}
+
+fn find_do_block<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
+    let mut cursor = node.walk();
+    let found = node
+        .children(&mut cursor)
+        .find(|c| c.kind() == "do_block");
+    found
+}
+
+fn find_keyword_value<'tree>(args: &[Node<'tree>], source: &str, key_name: &str) -> Option<Node<'tree>> {
+    for arg in args {
+        if arg.kind() == "keywords" {
+            let mut cursor = arg.walk();
+            for pair in arg.named_children(&mut cursor) {
+                if pair.kind() == "pair" {
+                    if let (Some(k), Some(v)) = (
+                        pair.child_by_field_name("key"),
+                        pair.child_by_field_name("value"),
+                    ) {
+                        let ktext = node_text(k, source).trim().trim_end_matches(':').trim();
+                        if ktext == key_name {
+                            return Some(v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn collect_body_statements<'tree>(container: Node<'tree>) -> Vec<Node<'tree>> {
+    let mut stmts = Vec::new();
+    let mut cursor = container.walk();
+    for child in container.named_children(&mut cursor) {
+        if child.kind() != "comment" {
+            stmts.push(child);
+        }
+    }
+    stmts
+}
+
+fn collect_call_body_nodes<'tree>(call_node: Node<'tree>, source: &str) -> Vec<Node<'tree>> {
+    let mut nodes = Vec::new();
+    if let Some(do_block) = find_do_block(call_node) {
+        nodes.extend(collect_body_statements(do_block));
+    }
+    let args = call_positional_args(call_node);
+    if let Some(do_val) = find_keyword_value(&args, source, "do") {
+        nodes.push(do_val);
+    }
+    nodes
+}
+
+fn collect_module_statements<'tree>(call_node: Node<'tree>, source: &str) -> Vec<Node<'tree>> {
+    collect_call_body_nodes(call_node, source)
+}
+
+fn is_struct_or_exception_decl(stmts: &[Node<'_>], source: &str) -> bool {
+    stmts.iter().any(|stmt| {
+        stmt.kind() == "call"
+            && matches!(call_target_name(*stmt, source), Some("defstruct" | "defexception"))
+    })
+}
+
+fn has_use_exunit_case(stmts: &[Node<'_>], source: &str) -> bool {
+    stmts.iter().any(|stmt| {
+        if stmt.kind() != "call" || call_target_name(*stmt, source) != Some("use") {
+            return false;
+        }
+        let args = call_positional_args(*stmt);
+        let Some(first) = args.first() else {
+            return false;
+        };
+        normalize_elixir_module_name(node_text(*first, source)) == "ExUnit::Case"
+    })
+}
+
+fn unwrap_when_head<'tree>(node: Node<'tree>, source: &str) -> (Node<'tree>, Option<Node<'tree>>) {
+    if node.kind() == "binary_operator" {
+        if let Some(op) = node.child_by_field_name("operator") {
+            if node_text(op, source).trim() == "when" {
+                if let (Some(left), Some(right)) = (
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("right"),
+                ) {
+                    return (left, Some(right));
+                }
+            }
+        }
+    }
+    (node, None)
+}
+
+fn is_default_arg(node: Node<'_>, source: &str) -> bool {
+    if node.kind() == "binary_operator" {
+        if let Some(op) = node.child_by_field_name("operator") {
+            return node_text(op, source).trim() == r"\\";
+        }
+    }
+    false
+}
+
+struct ParsedDefHead<'tree> {
+    ident: String,
+    min_arity: usize,
+    max_arity: usize,
+    param_nodes: Vec<Node<'tree>>,
+    guard_node: Option<Node<'tree>>,
+}
+
+fn parse_def_head<'tree>(call_node: Node<'tree>, source: &str) -> Option<ParsedDefHead<'tree>> {
+    let args = call_positional_args(call_node);
+    let first = *args.first()?;
+    let (head, guard_node) = unwrap_when_head(first, source);
+    match head.kind() {
+        "identifier" => {
+            let ident = node_text(head, source).trim().to_owned();
+            if ident.is_empty() {
+                return None;
+            }
+            Some(ParsedDefHead {
+                ident,
+                min_arity: 0,
+                max_arity: 0,
+                param_nodes: Vec::new(),
+                guard_node,
+            })
+        }
+        "call" => {
+            let ident = call_target_name(head, source)?.to_owned();
+            let raw_params = call_positional_args(head);
+            // Exclude trailing keywords only when they belong to a single-line `do:`?
+            // Wait: in `def foo(a, opts \\ [])`, `raw_params` are the parameters inside `(...)`.
+            let max_arity = raw_params.len();
+            let default_count = raw_params
+                .iter()
+                .filter(|p| is_default_arg(**p, source))
+                .count();
+            let min_arity = max_arity.saturating_sub(default_count);
+            Some(ParsedDefHead {
+                ident,
+                min_arity,
+                max_arity,
+                param_nodes: raw_params,
+                guard_node,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn is_def_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "def" | "defp" | "defmacro" | "defmacrop" | "defguard" | "defguardp" | "defdelegate"
+    )
+}
+
+fn extract_atom_name(node: Node<'_>, source: &str) -> Option<String> {
+    let text = node_text(node, source).trim();
+    if let Some(stripped) = text.strip_prefix(':') {
+        let clean = strip_quotes(stripped).trim();
+        if !clean.is_empty() {
+            return Some(clean.to_owned());
+        }
+    }
+    None
+}
+
+fn extract_container_body(
+    builder: &mut FileBuilder<'_>,
+    container: Node<'_>,
+    owner_id: &str,
+    kind: ContainerKind,
+    scope: &mut LexicalScope,
+    impl_ctx: Option<&ImplContext>,
+) {
+    let stmts = collect_body_statements(container);
+    extract_statements(builder, &stmts, owner_id, kind, scope, impl_ctx, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_statements(
+    builder: &mut FileBuilder<'_>,
+    stmts: &[Node<'_>],
+    owner_id: &str,
+    kind: ContainerKind,
+    scope: &mut LexicalScope,
+    impl_ctx: Option<&ImplContext>,
+    describe: Option<&str>,
+) {
+    // Pass 1: register all local function/macro/guard/delegate definitions for forward refs & defaults.
+    for stmt in stmts {
+        if stmt.kind() == "call" {
+            if let Some(kw) = call_target_name(*stmt, builder.source) {
+                if is_def_keyword(kw) {
+                    if let Some(head) = parse_def_head(*stmt, builder.source) {
+                        scope.add_local_def(&head.ident, head.min_arity, head.max_arity);
+                    }
+                }
+            }
+        }
+    }
+
+    // Track clause groups in order of first appearance for multi-clause merging.
+    let mut clause_groups: Vec<MergedClauseGroup<'_>> = Vec::new();
+    let mut group_indices: BTreeMap<(String, usize), usize> = BTreeMap::new();
+
+    // Also store non-def statements to scan in order with lexical directive updates.
+    // Wait: to keep lexical directives strictly accurate for calls inside functions too,
+    // we process directives as we encounter them, and record each clause's snapshot of
+    // aliases/imports at its definition site!
+    let mut clause_scopes: Vec<(usize, Node<'_>, LexicalScope)> = Vec::new();
+
+    for stmt in stmts {
+        match stmt.kind() {
+            "call" => {
+                let kw = call_target_name(*stmt, builder.source).unwrap_or("");
+                match kw {
+                    "defmodule" => {
+                        handle_defmodule(builder, *stmt, owner_id, scope);
+                    }
+                    "defprotocol" => {
+                        handle_defprotocol(builder, *stmt, owner_id, scope);
+                    }
+                    "defimpl" => {
+                        handle_defimpl(builder, *stmt, owner_id, scope);
+                    }
+                    "alias" => {
+                        handle_alias(builder, *stmt, owner_id, scope);
+                    }
+                    "import" => {
+                        handle_import(builder, *stmt, owner_id, scope);
+                    }
+                    "require" => {
+                        handle_require(builder, *stmt, owner_id, scope);
+                    }
+                    "use" => {
+                        handle_use(builder, *stmt, owner_id, scope);
+                    }
+                    "defstruct" | "defexception" => {
+                        let args = call_positional_args(*stmt);
+                        for arg in args {
+                            scan_expr(builder, arg, owner_id, scope, 0);
+                        }
+                    }
+                    "describe" => {
+                        let args = call_positional_args(*stmt);
+                        let desc = args
+                            .first()
+                            .map(|n| strip_quotes(node_text(*n, builder.source)).to_owned());
+                        let next_desc = desc.as_deref().or(describe);
+                        let body = collect_call_body_nodes(*stmt, builder.source);
+                        extract_statements(
+                            builder,
+                            &body,
+                            owner_id,
+                            kind,
+                            scope,
+                            impl_ctx,
+                            next_desc,
+                        );
+                    }
+                    "test" => {
+                        handle_exunit_test(builder, *stmt, owner_id, scope, describe);
+                    }
+                    "setup" | "setup_all" => {
+                        let body = collect_call_body_nodes(*stmt, builder.source);
+                        for b in body {
+                            scan_expr(builder, b, owner_id, scope, 0);
+                        }
+                    }
+                    k if is_def_keyword(k) => {
+                        if let Some(head) = parse_def_head(*stmt, builder.source) {
+                            let key = (head.ident.clone(), head.max_arity);
+                            let idx = match group_indices.get(&key) {
+                                Some(&i) => i,
+                                None => {
+                                    let i = clause_groups.len();
+                                    let (delegate_target, delegate_as) = if k == "defdelegate" {
+                                        extract_delegate_target(*stmt, builder.source, scope)
+                                    } else {
+                                        (None, None)
+                                    };
+                                    clause_groups.push(MergedClauseGroup {
+                                        ident: head.ident,
+                                        max_arity: head.max_arity,
+                                        is_delegate: k == "defdelegate",
+                                        clauses: Vec::new(),
+                                        first_node: *stmt,
+                                        last_node: *stmt,
+                                        delegate_target,
+                                        delegate_as,
+                                    });
+                                    group_indices.insert(key, i);
+                                    i
+                                }
+                            };
+                            let group = &mut clause_groups[idx];
+                            group.clauses.push(*stmt);
+                            group.last_node = *stmt;
+                            clause_scopes.push((idx, *stmt, scope.clone()));
+                        }
+                    }
+                    _ => {
+                        scan_expr(builder, *stmt, owner_id, scope, 0);
+                    }
+                }
+            }
+            "unary_operator" => {
+                if !handle_module_attribute(builder, *stmt, owner_id, scope) {
+                    scan_expr(builder, *stmt, owner_id, scope, 0);
+                }
+            }
+            _ => {
+                scan_expr(builder, *stmt, owner_id, scope, 0);
+            }
+        }
+    }
+
+    // Emit one merged symbol per (ident, max_arity) group.
+    let mut group_sym_ids: Vec<String> = Vec::with_capacity(clause_groups.len());
+    let sym_kind = match kind {
+        ContainerKind::Protocol | ContainerKind::Impl => SymbolKind::Method,
+        ContainerKind::TopLevel | ContainerKind::Module => SymbolKind::Function,
+    };
+
+    for group in &clause_groups {
+        let name = format_elixir_arity_name(&group.ident, group.max_arity);
+        let qname = if let Some(ictx) = impl_ctx {
+            format!("{}::{}", ictx.scope_prefix, name)
+        } else {
+            qualify(scope.enclosing_module.as_deref(), &name)
+        };
+        let sym_id = builder.add_symbol(
+            group.first_node,
+            owner_id,
+            sym_kind,
+            name.clone(),
+            qname,
+            scope.is_test,
+        );
+
+        // Merge span and snippet across first..=last clause.
+        let end_line = group.last_node.end_position().row + 1;
+        let start_byte = group.first_node.start_byte();
+        let end_byte = group.last_node.end_byte();
+        if let Some(sym) = builder.symbols.iter_mut().find(|s| s.id == sym_id) {
+            sym.end_line = end_line;
+            if let Some(merged_slice) = builder.source.get(start_byte..end_byte) {
+                sym.snippet = truncate_snippet(merged_slice, 4000);
+            }
+        }
+
+        if let Some(ictx) = impl_ctx {
+            let iface_method = format!("{}::{}", ictx.proto_qname, name);
+            builder.add_plain_ref(&sym_id, "implements_method", iface_method);
+        }
+
+        if group.is_delegate {
+            if let Some(target_mod) = &group.delegate_target {
+                let target_fn = group.delegate_as.as_deref().unwrap_or(&group.ident);
+                let target = format!(
+                    "{target_mod}::{}",
+                    format_elixir_arity_name(target_fn, group.max_arity)
+                );
+                builder.add_plain_ref(&sym_id, "calls", target);
+            }
+        }
+
+        group_sym_ids.push(sym_id);
+    }
+
+    // Scan every clause's parameter patterns, guards, and body using the merged symbol ID.
+    for (group_idx, clause_node, mut clause_scope) in clause_scopes {
+        let sym_id = &group_sym_ids[group_idx];
+        // Refresh local_defs to include all definitions in the module (already in clause_scope from Pass 1).
+        if let Some(head) = parse_def_head(clause_node, builder.source) {
+            for param in head.param_nodes {
+                scan_expr(builder, param, sym_id, &mut clause_scope, 0);
+            }
+            if let Some(guard) = head.guard_node {
+                scan_expr(builder, guard, sym_id, &mut clause_scope, 0);
+            }
+        }
+        let body_nodes = collect_call_body_nodes(clause_node, builder.source);
+        for body in body_nodes {
+            scan_expr(builder, body, sym_id, &mut clause_scope, 0);
+        }
+    }
+}
+
+fn extract_delegate_target(
+    call_node: Node<'_>,
+    source: &str,
+    scope: &LexicalScope,
+) -> (Option<String>, Option<String>) {
+    let args = call_positional_args(call_node);
+    let target_mod = find_keyword_value(&args, source, "to")
+        .map(|n| scope.resolve_module(node_text(n, source)))
+        .filter(|s| !s.is_empty());
+    let target_as = find_keyword_value(&args, source, "as")
+        .and_then(|n| extract_atom_name(n, source));
+    (target_mod, target_as)
+}
+
+fn handle_defmodule(
+    builder: &mut FileBuilder<'_>,
+    call_node: Node<'_>,
+    owner_id: &str,
+    parent_scope: &LexicalScope,
+) {
+    let args = call_positional_args(call_node);
+    let Some(name_node) = args.first() else {
+        return;
+    };
+    let raw_name = normalize_elixir_module_name(node_text(*name_node, builder.source));
+    if raw_name.is_empty() {
+        return;
+    }
+    let short_name = raw_name
+        .rsplit("::")
+        .next()
+        .unwrap_or(raw_name.as_str())
+        .to_owned();
+    let qname = qualify(parent_scope.enclosing_module.as_deref(), &raw_name);
+    let body_stmts = collect_module_statements(call_node, builder.source);
+
+    let sym_kind = if is_struct_or_exception_decl(&body_stmts, builder.source) {
+        SymbolKind::Struct
+    } else {
+        SymbolKind::Module
+    };
+    let is_test = parent_scope.is_test || has_use_exunit_case(&body_stmts, builder.source);
+    let mod_id = builder.add_symbol(call_node, owner_id, sym_kind, short_name, qname.clone(), is_test);
+
+    let mut mod_scope = LexicalScope::new(Some(qname), is_test);
+    extract_statements(
+        builder,
+        &body_stmts,
+        &mod_id,
+        ContainerKind::Module,
+        &mut mod_scope,
+        None,
+        None,
+    );
+}
+
+fn handle_defprotocol(
+    builder: &mut FileBuilder<'_>,
+    call_node: Node<'_>,
+    owner_id: &str,
+    parent_scope: &LexicalScope,
+) {
+    let args = call_positional_args(call_node);
+    let Some(name_node) = args.first() else {
+        return;
+    };
+    let raw_name = normalize_elixir_module_name(node_text(*name_node, builder.source));
+    if raw_name.is_empty() {
+        return;
+    }
+    let short_name = raw_name
+        .rsplit("::")
+        .next()
+        .unwrap_or(raw_name.as_str())
+        .to_owned();
+    let qname = qualify(parent_scope.enclosing_module.as_deref(), &raw_name);
+    let body_stmts = collect_module_statements(call_node, builder.source);
+
+    let proto_id = builder.add_symbol(
+        call_node,
+        owner_id,
+        SymbolKind::Interface,
+        short_name,
+        qname.clone(),
+        parent_scope.is_test,
+    );
+    let mut proto_scope = LexicalScope::new(Some(qname), parent_scope.is_test);
+    extract_statements(
+        builder,
+        &body_stmts,
+        &proto_id,
+        ContainerKind::Protocol,
+        &mut proto_scope,
+        None,
+        None,
+    );
+}
+
+fn handle_defimpl(
+    builder: &mut FileBuilder<'_>,
+    call_node: Node<'_>,
+    owner_id: &str,
+    parent_scope: &LexicalScope,
+) {
+    let args = call_positional_args(call_node);
+    let Some(proto_node) = args.first() else {
+        return;
+    };
+    let proto_qname = parent_scope.resolve_module(node_text(*proto_node, builder.source));
+    if proto_qname.is_empty() {
+        return;
+    }
+    builder.add_plain_ref(owner_id, "implements", proto_qname.clone());
+
+    let mut targets = Vec::new();
+    if let Some(for_node) = find_keyword_value(&args, builder.source, "for") {
+        if for_node.kind() == "list" {
+            let mut cursor = for_node.walk();
+            for item in for_node.named_children(&mut cursor) {
+                let resolved = parent_scope.resolve_module(node_text(item, builder.source));
+                if !resolved.is_empty() {
+                    builder.add_plain_ref(owner_id, "references", resolved.clone());
+                    targets.push(resolved);
+                }
+            }
+        } else {
+            let resolved = parent_scope.resolve_module(node_text(for_node, builder.source));
+            if !resolved.is_empty() {
+                builder.add_plain_ref(owner_id, "references", resolved.clone());
+                targets.push(resolved);
+            }
+        }
+    } else if let Some(enclosing) = &parent_scope.enclosing_module {
+        targets.push(enclosing.clone());
+    }
+
+    let proto_dotted = proto_qname.replace("::", ".");
+    let scope_prefix = format!("{}[{proto_dotted}]", targets.join(","));
+    let impl_ctx = ImplContext {
+        proto_qname,
+        scope_prefix,
+    };
+
+    let body_stmts = collect_module_statements(call_node, builder.source);
+    let enclosing_for_impl = if targets.len() == 1 {
+        targets.first().cloned()
+    } else {
+        None
+    };
+    let mut impl_scope = LexicalScope::new(enclosing_for_impl, parent_scope.is_test);
+    extract_statements(
+        builder,
+        &body_stmts,
+        owner_id,
+        ContainerKind::Impl,
+        &mut impl_scope,
+        Some(&impl_ctx),
+        None,
+    );
+}
+
+fn handle_alias(
+    builder: &mut FileBuilder<'_>,
+    call_node: Node<'_>,
+    owner_id: &str,
+    scope: &mut LexicalScope,
+) {
+    let args = call_positional_args(call_node);
+    let Some(first) = args.first() else {
+        return;
+    };
+
+    // Multi-alias: `alias A.B.{C, D}` parses as a `dot` with a `tuple` right child.
+    if first.kind() == "dot" {
+        if let (Some(left), Some(right)) = (
+            first.child_by_field_name("left"),
+            first.child_by_field_name("right"),
+        ) {
+            if right.kind() == "tuple" {
+                let prefix = scope.resolve_module(node_text(left, builder.source));
+                let mut cursor = right.walk();
+                for item in right.named_children(&mut cursor) {
+                    let suffix = normalize_elixir_module_name(node_text(item, builder.source));
+                    if suffix.is_empty() {
+                        continue;
+                    }
+                    let full = if prefix.is_empty() {
+                        suffix.clone()
+                    } else {
+                        format!("{prefix}::{suffix}")
+                    };
+                    let short = suffix
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(suffix.as_str())
+                        .to_owned();
+                    scope.add_alias(short, full.clone());
+                    builder.add_plain_ref(owner_id, "imports", full);
+                }
+                return;
+            }
+        }
+    }
+
+    let resolved = scope.resolve_module(node_text(*first, builder.source));
+    if resolved.is_empty() {
+        return;
+    }
+    let short = if let Some(as_node) = find_keyword_value(&args, builder.source, "as") {
+        let as_norm = normalize_elixir_module_name(node_text(as_node, builder.source));
+        as_norm
+            .rsplit("::")
+            .next()
+            .unwrap_or(as_norm.as_str())
+            .to_owned()
+    } else {
+        resolved
+            .rsplit("::")
+            .next()
+            .unwrap_or(resolved.as_str())
+            .to_owned()
+    };
+    scope.add_alias(short, resolved.clone());
+    builder.add_plain_ref(owner_id, "imports", resolved);
+}
+
+fn handle_import(
+    builder: &mut FileBuilder<'_>,
+    call_node: Node<'_>,
+    owner_id: &str,
+    scope: &mut LexicalScope,
+) {
+    let args = call_positional_args(call_node);
+    let Some(first) = args.first() else {
+        return;
+    };
+    let resolved = scope.resolve_module(node_text(*first, builder.source));
+    if resolved.is_empty() {
+        return;
+    }
+    builder.add_plain_ref(owner_id, "imports", resolved.clone());
+
+    if let Some(only_node) = find_keyword_value(&args, builder.source, "only") {
+        if only_node.kind() == "list" {
+            let mut cursor = only_node.walk();
+            for item in only_node.named_children(&mut cursor) {
+                if item.kind() == "keywords" {
+                    let mut kc = item.walk();
+                    for pair in item.named_children(&mut kc) {
+                        if pair.kind() == "pair" {
+                            record_import_only_pair(pair, builder.source, &resolved, scope);
+                        }
+                    }
+                } else if item.kind() == "pair" {
+                    record_import_only_pair(item, builder.source, &resolved, scope);
+                }
+            }
+            return;
+        }
+    }
+
+    if find_keyword_value(&args, builder.source, "except").is_none()
+        && find_keyword_value(&args, builder.source, "only").is_none()
+    {
+        scope.add_unqualified_import(resolved);
+    }
+}
+
+fn record_import_only_pair(
+    pair: Node<'_>,
+    source: &str,
+    resolved_mod: &str,
+    scope: &mut LexicalScope,
+) {
+    if let (Some(k), Some(v)) = (
+        pair.child_by_field_name("key"),
+        pair.child_by_field_name("value"),
+    ) {
+        let fn_name = node_text(k, source)
+            .trim()
+            .trim_end_matches(':')
+            .trim()
+            .to_owned();
+        if let Ok(arity) = node_text(v, source).trim().parse::<usize>() {
+            if !fn_name.is_empty() {
+                scope
+                    .imported_functions
+                    .insert((fn_name, arity), resolved_mod.to_owned());
+            }
+        }
+    }
+}
+
+fn handle_require(
+    builder: &mut FileBuilder<'_>,
+    call_node: Node<'_>,
+    owner_id: &str,
+    scope: &mut LexicalScope,
+) {
+    let args = call_positional_args(call_node);
+    let Some(first) = args.first() else {
+        return;
+    };
+    let resolved = scope.resolve_module(node_text(*first, builder.source));
+    if resolved.is_empty() {
+        return;
+    }
+    if let Some(as_node) = find_keyword_value(&args, builder.source, "as") {
+        let as_norm = normalize_elixir_module_name(node_text(as_node, builder.source));
+        if !as_norm.is_empty() {
+            let short = as_norm
+                .rsplit("::")
+                .next()
+                .unwrap_or(as_norm.as_str())
+                .to_owned();
+            scope.add_alias(short, resolved.clone());
+        }
+    }
+    builder.add_plain_ref(owner_id, "imports", resolved);
+}
+
+fn handle_use(
+    builder: &mut FileBuilder<'_>,
+    call_node: Node<'_>,
+    owner_id: &str,
+    scope: &mut LexicalScope,
+) {
+    let args = call_positional_args(call_node);
+    let Some(first) = args.first() else {
+        return;
+    };
+    let resolved = scope.resolve_module(node_text(*first, builder.source));
+    if resolved.is_empty() {
+        return;
+    }
+    builder.add_plain_ref(owner_id, "imports", resolved);
+}
+
+fn handle_module_attribute(
+    builder: &mut FileBuilder<'_>,
+    node: Node<'_>,
+    owner_id: &str,
+    scope: &mut LexicalScope,
+) -> bool {
+    let Some(op) = node.child_by_field_name("operator") else {
+        return false;
+    };
+    if node_text(op, builder.source).trim() != "@" {
+        return false;
+    }
+    let Some(operand) = node.child_by_field_name("operand") else {
+        return false;
+    };
+    if operand.kind() != "call" {
+        return false;
+    }
+    let Some(attr_name) = call_target_name(operand, builder.source) else {
+        return false;
+    };
+    let args = call_positional_args(operand);
+
+    match attr_name {
+        "behaviour" => {
+            if let Some(mod_node) = args.first() {
+                let resolved = scope.resolve_module(node_text(*mod_node, builder.source));
+                if !resolved.is_empty() {
+                    builder.add_plain_ref(owner_id, "implements", resolved);
+                }
+            }
+            true
+        }
+        "callback" | "macrocallback" => {
+            if let Some(spec_node) = args.first() {
+                if let Some((cb_name, arity)) = parse_spec_signature(*spec_node, builder.source) {
+                    let name = format_elixir_arity_name(&cb_name, arity);
+                    let qname = qualify(scope.enclosing_module.as_deref(), &name);
+                    builder.add_symbol(
+                        node,
+                        owner_id,
+                        SymbolKind::Method,
+                        name,
+                        qname,
+                        scope.is_test,
+                    );
+                }
+            }
+            true
+        }
+        "type" | "typep" | "opaque" => {
+            if let Some(spec_node) = args.first() {
+                if let Some((type_name, _arity)) = parse_spec_signature(*spec_node, builder.source) {
+                    let qname = qualify(scope.enclosing_module.as_deref(), &type_name);
+                    builder.add_symbol(
+                        node,
+                        owner_id,
+                        SymbolKind::TypeAlias,
+                        type_name,
+                        qname,
+                        scope.is_test,
+                    );
+                }
+            }
+            true
+        }
+        other => {
+            if !RESERVED_ELIXIR_ATTRIBUTES.contains(&other) && !other.is_empty() {
+                if scope.emitted_consts.insert(other.to_owned()) {
+                    let qname = qualify(scope.enclosing_module.as_deref(), other);
+                    builder.add_symbol(
+                        node,
+                        owner_id,
+                        SymbolKind::Const,
+                        other.to_owned(),
+                        qname,
+                        scope.is_test,
+                    );
+                }
+                for arg in args {
+                    scan_expr(builder, arg, owner_id, scope, 0);
+                }
+            }
+            true
+        }
+    }
+}
+
+fn parse_spec_signature(spec_node: Node<'_>, source: &str) -> Option<(String, usize)> {
+    let (without_when, _) = unwrap_when_head(spec_node, source);
+    let lhs = if without_when.kind() == "binary_operator" {
+        if let Some(op) = without_when.child_by_field_name("operator") {
+            if node_text(op, source).trim() == "::" {
+                without_when.child_by_field_name("left")?
+            } else {
+                without_when
+            }
+        } else {
+            without_when
+        }
+    } else {
+        without_when
+    };
+    match lhs.kind() {
+        "identifier" => {
+            let name = node_text(lhs, source).trim().to_owned();
+            (!name.is_empty()).then_some((name, 0))
+        }
+        "call" => {
+            let name = call_target_name(lhs, source)?.to_owned();
+            let arity = call_positional_args(lhs).len();
+            Some((name, arity))
+        }
+        _ => None,
+    }
+}
+
+fn handle_exunit_test(
+    builder: &mut FileBuilder<'_>,
+    call_node: Node<'_>,
+    owner_id: &str,
+    scope: &mut LexicalScope,
+    describe: Option<&str>,
+) {
+    let args = call_positional_args(call_node);
+    let Some(desc_node) = args.first() else {
+        return;
+    };
+    let desc = strip_quotes(node_text(*desc_node, builder.source));
+    let name = format_exunit_test_name(describe, desc);
+    let qname = qualify(scope.enclosing_module.as_deref(), &name);
+    let test_id = builder.add_symbol(
+        call_node,
+        owner_id,
+        SymbolKind::Function,
+        name,
+        qname,
+        true,
+    );
+
+    let body_nodes = collect_call_body_nodes(call_node, builder.source);
+    let mut test_scope = scope.clone();
+    test_scope.is_test = true;
+    for b in body_nodes {
+        scan_expr(builder, b, &test_id, &mut test_scope, 0);
+    }
+}
+
+fn is_ignored_local_call(name: &str) -> bool {
+    matches!(
+        name,
+        "if" | "unless"
+            | "cond"
+            | "case"
+            | "with"
+            | "for"
+            | "try"
+            | "receive"
+            | "fn"
+            | "quote"
+            | "unquote"
+            | "unquote_splicing"
+            | "super"
+            | "raise"
+            | "reraise"
+            | "throw"
+            | "exit"
+            | "def"
+            | "defp"
+            | "defmacro"
+            | "defmacrop"
+            | "defguard"
+            | "defguardp"
+            | "defdelegate"
+            | "defmodule"
+            | "defprotocol"
+            | "defimpl"
+            | "defstruct"
+            | "defexception"
+            | "alias"
+            | "import"
+            | "require"
+            | "use"
+            | "test"
+            | "describe"
+            | "setup"
+            | "setup_all"
+            | "and"
+            | "or"
+            | "not"
+            | "in"
+            | "when"
+            | "is_atom"
+            | "is_binary"
+            | "is_bitstring"
+            | "is_boolean"
+            | "is_exception"
+            | "is_float"
+            | "is_function"
+            | "is_integer"
+            | "is_list"
+            | "is_map"
+            | "is_map_key"
+            | "is_nil"
+            | "is_number"
+            | "is_pid"
+            | "is_port"
+            | "is_reference"
+            | "is_struct"
+            | "is_tuple"
+            | "length"
+            | "hd"
+            | "tl"
+            | "elem"
+            | "put_elem"
+            | "tuple_size"
+            | "map_size"
+            | "byte_size"
+            | "bit_size"
+            | "node"
+            | "self"
+            | "make_ref"
+            | "abs"
+            | "ceil"
+            | "floor"
+            | "round"
+            | "trunc"
+            | "div"
+            | "rem"
+            | "max"
+            | "min"
+            | "spawn"
+            | "spawn_link"
+            | "spawn_monitor"
+            | "send"
+            | "apply"
+            | "inspect"
+            | "to_string"
+            | "to_charlist"
+            | "assert"
+            | "refute"
+            | "assert_raise"
+            | "assert_receive"
+            | "assert_received"
+            | "refute_receive"
+            | "refute_received"
+            | "assert_in_delta"
+            | "refute_in_delta"
+            | "catch_error"
+            | "catch_exit"
+            | "catch_throw"
+            | "flunk"
+            | "doctest"
+    )
+}
+
+fn is_module_receiver(node: Node<'_>, source: &str) -> bool {
+    match node.kind() {
+        "alias" => true,
+        "identifier" => node_text(node, source).trim() == "__MODULE__",
+        "dot" => {
+            if let Some(left) = node.child_by_field_name("left") {
+                is_module_receiver(left, source)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn scan_expr(
+    builder: &mut FileBuilder<'_>,
+    node: Node<'_>,
+    from_id: &str,
+    scope: &mut LexicalScope,
+    piped_extra_arity: usize,
+) {
+    match node.kind() {
+        "binary_operator" => {
+            if let Some(op) = node.child_by_field_name("operator") {
+                if node_text(op, builder.source).trim() == "|>" {
+                    if let Some(left) = node.child_by_field_name("left") {
+                        scan_expr(builder, left, from_id, scope, 0);
+                    }
+                    if let Some(right) = node.child_by_field_name("right") {
+                        scan_expr(builder, right, from_id, scope, 1);
+                    }
+                    return;
+                }
+            }
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                scan_expr(builder, child, from_id, scope, 0);
+            }
+        }
+        "unary_operator" => {
+            if let (Some(op), Some(operand)) = (
+                node.child_by_field_name("operator"),
+                node.child_by_field_name("operand"),
+            ) {
+                if node_text(op, builder.source).trim() == "&" {
+                    if operand.kind() == "integer" {
+                        // Positional capture placeholder like `&1`.
+                        return;
+                    }
+                    if try_handle_function_capture(builder, operand, from_id, scope) {
+                        return;
+                    }
+                    scan_expr(builder, operand, from_id, scope, 0);
+                    return;
+                }
+            }
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                scan_expr(builder, child, from_id, scope, 0);
+            }
+        }
+        "struct" => {
+            let mut cursor = node.walk();
+            let mut first = true;
+            for child in node.named_children(&mut cursor) {
+                if first && is_module_receiver(child, builder.source) {
+                    let resolved = scope.resolve_module(node_text(child, builder.source));
+                    if !resolved.is_empty() {
+                        builder.add_plain_ref(from_id, "references", resolved);
+                    }
+                    first = false;
+                    continue;
+                }
+                first = false;
+                scan_expr(builder, child, from_id, scope, 0);
+            }
+        }
+        "call" => {
+            if let Some(target) = node.child_by_field_name("target") {
+                let args = call_positional_args(node);
+                let arity = args.len() + piped_extra_arity;
+
+                match target.kind() {
+                    "dot" => {
+                        if let (Some(left), Some(right)) = (
+                            target.child_by_field_name("left"),
+                            target.child_by_field_name("right"),
+                        ) {
+                            if is_module_receiver(left, builder.source)
+                                && right.kind() == "identifier"
+                            {
+                                let mod_name = scope.resolve_module(node_text(left, builder.source));
+                                let fn_name = node_text(right, builder.source).trim();
+                                if !mod_name.is_empty() && !fn_name.is_empty() {
+                                    builder.add_plain_ref(
+                                        from_id,
+                                        "calls",
+                                        format!(
+                                            "{mod_name}::{}",
+                                            format_elixir_arity_name(fn_name, arity)
+                                        ),
+                                    );
+                                }
+                            } else {
+                                scan_expr(builder, left, from_id, scope, 0);
+                            }
+                        }
+                    }
+                    "identifier" => {
+                        let fn_name = node_text(target, builder.source).trim();
+                        if !fn_name.is_empty() && !is_ignored_local_call(fn_name) {
+                            let resolved = scope.resolve_local_call(fn_name, arity);
+                            builder.add_plain_ref(from_id, "calls", resolved);
+                        }
+                    }
+                    _ => {
+                        scan_expr(builder, target, from_id, scope, 0);
+                    }
+                }
+
+                for arg in args {
+                    scan_expr(builder, arg, from_id, scope, 0);
+                }
+                if let Some(do_block) = find_do_block(node) {
+                    let mut cursor = do_block.walk();
+                    for child in do_block.named_children(&mut cursor) {
+                        scan_expr(builder, child, from_id, scope, 0);
+                    }
+                }
+            }
+        }
+        "dot" => {
+            if piped_extra_arity > 0 {
+                if let (Some(left), Some(right)) = (
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("right"),
+                ) {
+                    if is_module_receiver(left, builder.source) && right.kind() == "identifier" {
+                        let mod_name = scope.resolve_module(node_text(left, builder.source));
+                        let fn_name = node_text(right, builder.source).trim();
+                        if !mod_name.is_empty() && !fn_name.is_empty() {
+                            builder.add_plain_ref(
+                                from_id,
+                                "calls",
+                                format!(
+                                    "{mod_name}::{}",
+                                    format_elixir_arity_name(fn_name, piped_extra_arity)
+                                ),
+                            );
+                        }
+                        return;
+                    }
+                }
+            }
+            if let Some(left) = node.child_by_field_name("left") {
+                scan_expr(builder, left, from_id, scope, 0);
+            }
+        }
+        "identifier" => {
+            if piped_extra_arity > 0 {
+                let fn_name = node_text(node, builder.source).trim();
+                if !fn_name.is_empty() && !is_ignored_local_call(fn_name) {
+                    let resolved = scope.resolve_local_call(fn_name, piped_extra_arity);
+                    builder.add_plain_ref(from_id, "calls", resolved);
+                }
+            }
+        }
+        _ => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                scan_expr(builder, child, from_id, scope, 0);
+            }
+        }
+    }
+}
+
+fn try_handle_function_capture(
+    builder: &mut FileBuilder<'_>,
+    operand: Node<'_>,
+    from_id: &str,
+    scope: &LexicalScope,
+) -> bool {
+    if operand.kind() != "binary_operator" {
+        return false;
+    }
+    let (Some(op), Some(left), Some(right)) = (
+        operand.child_by_field_name("operator"),
+        operand.child_by_field_name("left"),
+        operand.child_by_field_name("right"),
+    ) else {
+        return false;
+    };
+    if node_text(op, builder.source).trim() != "/" {
+        return false;
+    }
+    let Ok(arity) = node_text(right, builder.source).trim().parse::<usize>() else {
+        return false;
+    };
+
+    let target = if left.kind() == "call" && call_positional_args(left).is_empty() {
+        left.child_by_field_name("target").unwrap_or(left)
+    } else {
+        left
+    };
+
+    match target.kind() {
+        "dot" => {
+            if let (Some(mod_node), Some(fn_node)) = (
+                target.child_by_field_name("left"),
+                target.child_by_field_name("right"),
+            ) {
+                if is_module_receiver(mod_node, builder.source) && fn_node.kind() == "identifier" {
+                    let mod_name = scope.resolve_module(node_text(mod_node, builder.source));
+                    let fn_name = node_text(fn_node, builder.source).trim();
+                    if !mod_name.is_empty() && !fn_name.is_empty() {
+                        builder.add_plain_ref(
+                            from_id,
+                            "references",
+                            format!("{mod_name}::{}", format_elixir_arity_name(fn_name, arity)),
+                        );
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        "identifier" => {
+            let fn_name = node_text(target, builder.source).trim();
+            if !fn_name.is_empty() {
+                let resolved = scope.resolve_local_call(fn_name, arity);
+                builder.add_plain_ref(from_id, "references", resolved);
+                return true;
+            }
+            false
+        }
+        _ => false,
     }
 }
