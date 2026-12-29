@@ -423,7 +423,7 @@ pub fn sync_repository_with_options(
             }
         }
     }
-    let (symbol_index, old_is_test_by_id) = if is_fresh_build {
+    let (symbol_index, old_is_test_by_id, old_elixir_method_exec) = if is_fresh_build {
         (
             build_symbol_index(
                 &[],
@@ -434,6 +434,7 @@ pub fn sync_repository_with_options(
                 workspace_crates,
                 &existing_mod_aliases,
             ),
+            BTreeMap::new(),
             BTreeMap::new(),
         )
     } else {
@@ -448,6 +449,31 @@ pub fn sync_repository_with_options(
                 )
             })
             .collect();
+        let old_elixir_protocol_owners: BTreeSet<String> = rows
+            .iter()
+            .filter(|r| {
+                r.cell_type == "code.interface"
+                    && existing_files.get(&r.source_uri).is_some_and(|rec| {
+                        crate::sync_rules::language_family(&rec.language) == "elixir"
+                    })
+            })
+            .map(|r| r.label.clone())
+            .collect();
+        let old_exec: BTreeMap<String, bool> = rows
+            .iter()
+            .filter(|r| {
+                r.cell_type == "code.method"
+                    && existing_files.get(&r.source_uri).is_some_and(|rec| {
+                        crate::sync_rules::language_family(&rec.language) == "elixir"
+                    })
+            })
+            .map(|r| {
+                let exec = r.label.rsplit_once("::").is_some_and(|(owner, _)| {
+                    owner.ends_with(']') || old_elixir_protocol_owners.contains(owner)
+                });
+                (r.cell_id.clone(), exec)
+            })
+            .collect();
         (
             build_symbol_index(
                 &rows,
@@ -459,8 +485,48 @@ pub fn sync_repository_with_options(
                 &existing_mod_aliases,
             ),
             old_tests,
+            old_exec,
         )
     };
+    if !old_elixir_method_exec.is_empty() {
+        for entry in &symbol_index.entries {
+            if entry.language_family != "elixir" || entry.cell_type != "code.method" {
+                continue;
+            }
+            if old_elixir_method_exec
+                .get(entry.id.as_str())
+                .is_some_and(|&old_exec| {
+                    old_exec != symbol_index.is_elixir_executable_callable(entry)
+                })
+            {
+                changed_meta_cell_ids.insert(entry.id.clone());
+                let short = entry
+                    .qualified_name
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(&entry.qualified_name);
+                widened_elixir_arity_names.insert(short.to_owned());
+                if let Some((base, max_arity)) =
+                    crate::analyzer::elixir_spec::split_elixir_arity_name(short)
+                {
+                    let min_a = match (
+                        old_elixir_min_arities.get(entry.id.as_str()),
+                        new_elixir_min_arities.get(entry.id.as_str()),
+                    ) {
+                        (Some(&o), Some(&n)) => o.min(n),
+                        (Some(&o), None) => o,
+                        (None, Some(&n)) => n,
+                        (None, None) => max_arity,
+                    };
+                    for arity in min_a..max_arity {
+                        widened_elixir_arity_names.insert(
+                            crate::analyzer::elixir_spec::format_elixir_arity_name(base, arity),
+                        );
+                    }
+                }
+            }
+        }
+    }
     if !old_is_test_by_id.is_empty() {
         for file in &parsed_files {
             let is_elixir = file.language == "elixir";

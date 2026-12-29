@@ -25,12 +25,7 @@ impl SymbolIndex {
         // Fast O(1) path for direct type-qualified calls (`Store::new`, `Service::transform`):
         // skip scanning all `by_short_name[short]` entries when `raw_path` goes straight to Case E.
         if let Some((mod_prefix, _)) = raw_path.rsplit_once("::") {
-            let first_seg = raw_path.split_once("::").map(|(f, _)| f).unwrap_or("");
-            let last_seg = mod_prefix.rsplit("::").next().unwrap_or(mod_prefix);
-            let is_case_e = !raw_path.starts_with("__path__:")
-                && !matches!(first_seg, "self" | "super" | "crate")
-                && !self.workspace_crates.contains_key(first_seg);
-            if caller_lang_family == "elixir" && is_case_e {
+            if caller_lang_family == "elixir" {
                 let exact: Vec<&SymbolEntry> = self
                     .by_qualified
                     .get(raw_path)
@@ -56,6 +51,11 @@ impl SymbolIndex {
                     .collect();
                 return pick_outcome(&fallback, caller_rel_path, caller_is_test);
             }
+            let first_seg = raw_path.split_once("::").map(|(f, _)| f).unwrap_or("");
+            let last_seg = mod_prefix.rsplit("::").next().unwrap_or(mod_prefix);
+            let is_case_e = !raw_path.starts_with("__path__:")
+                && !matches!(first_seg, "self" | "super" | "crate")
+                && !self.workspace_crates.contains_key(first_seg);
             if is_case_e
                 && last_seg
                     .chars()

@@ -1635,5 +1635,142 @@ end
     );
     assert_eq!(back_inc, fresh_sig("back"));
 
+    // Cross-file operator resolution: `import MyApp.OpsLib, only: [~>: 2]` + `a ~> b`.
+    write(
+        &repo,
+        "lib/my_app/ops_lib.ex",
+        r#"defmodule MyApp.OpsLib do
+  def left ~> right, do: {left, right}
+end
+"#,
+    );
+    write(
+        &repo,
+        "lib/my_app/ops_user.ex",
+        r#"defmodule MyApp.OpsUser do
+  import MyApp.OpsLib, only: [~>: 2]
+  def combine(a, b), do: a ~> b
+end
+"#,
+    );
+    sync_repository(&repo, &db, &registry).expect("sync ops_lib");
+    let q_ops = CodeGraphQuery::open(&db).expect("open query ops_lib");
+    let ops_ctx = q_ops
+        .context(
+            "sym:lib/my_app/ops_user.ex:function:MyApp::OpsUser::combine/2",
+            false,
+            false,
+        )
+        .expect("ops_user context");
+    assert!(
+        ops_ctx.outgoing.iter().any(|e| {
+            e.relation_type == "calls"
+                && e.peer_id.starts_with("sym:")
+                && e.peer_label == "MyApp::OpsLib::~>/2"
+        }),
+        "expected a ~> b to resolve to MyApp::OpsLib::~>/2: {:?}",
+        ops_ctx.outgoing
+    );
+
+    // Bidirectional `defprotocol` <-> `defmodule` (`@callback`) owner-kind transition must
+    // rebind unchanged callers and match a fresh sync for both `calls` and `&Proto.run/1`.
+    let as_proto = r#"defprotocol MyApp.FlipProto do
+  def run(x)
+end
+"#;
+    let as_beh = r#"defmodule MyApp.FlipProto do
+  @callback run(term()) :: term()
+end
+"#;
+    write(&repo, "lib/my_app/flip_proto.ex", as_proto);
+    write(
+        &repo,
+        "lib/my_app/flip_caller.ex",
+        r#"defmodule MyApp.FlipCaller do
+  alias MyApp.FlipProto
+  def go(x) do
+    f = &FlipProto.run/1
+    FlipProto.run(x)
+    f
+  end
+end
+"#,
+    );
+    let flip_sig = |db_path: &std::path::Path| -> Vec<(String, String, bool)> {
+        let q = CodeGraphQuery::open(db_path).expect("open query for flip_sig");
+        let ctx = q
+            .context(
+                "sym:lib/my_app/flip_caller.ex:function:MyApp::FlipCaller::go/1",
+                false,
+                false,
+            )
+            .expect("flip_caller context");
+        let mut sigs: Vec<(String, String, bool)> = ctx
+            .outgoing
+            .into_iter()
+            .filter(|e| matches!(e.relation_type.as_str(), "calls" | "references"))
+            .map(|e| (e.relation_type, e.peer_label, e.peer_id.starts_with("sym:")))
+            .collect();
+        sigs.sort();
+        sigs
+    };
+    let fresh_flip = |tag: &str| -> Vec<(String, String, bool)> {
+        let p = dir.join(format!("fresh_flip_{tag}.db"));
+        sync_repository(&repo, &p, &registry).expect("fresh flip sync");
+        let sig = flip_sig(&p);
+        let _ = fs::remove_file(&p);
+        sig
+    };
+
+    sync_repository(&repo, &db, &registry).expect("sync flip as protocol");
+    let proto_inc = flip_sig(&db);
+    assert!(
+        proto_inc.contains(&(
+            "calls".to_owned(),
+            "MyApp::FlipProto::run/1".to_owned(),
+            true
+        )) && proto_inc.contains(&(
+            "references".to_owned(),
+            "MyApp::FlipProto::run/1".to_owned(),
+            true
+        )),
+        "expected protocol caller to bind calls and references: {proto_inc:?}"
+    );
+    assert_eq!(proto_inc, fresh_flip("proto"));
+
+    write(&repo, "lib/my_app/flip_proto.ex", as_beh);
+    sync_repository(&repo, &db, &registry).expect("sync flip as behaviour");
+    let beh_inc = flip_sig(&db);
+    assert!(
+        !beh_inc.contains(&(
+            "calls".to_owned(),
+            "MyApp::FlipProto::run/1".to_owned(),
+            true
+        )) && !beh_inc.contains(&(
+            "references".to_owned(),
+            "MyApp::FlipProto::run/1".to_owned(),
+            true
+        )),
+        "expected caller to unbind when protocol becomes behaviour callback: {beh_inc:?}"
+    );
+    assert_eq!(beh_inc, fresh_flip("beh"));
+
+    write(&repo, "lib/my_app/flip_proto.ex", as_proto);
+    sync_repository(&repo, &db, &registry).expect("sync flip back to protocol");
+    let proto_back = flip_sig(&db);
+    assert!(
+        proto_back.contains(&(
+            "calls".to_owned(),
+            "MyApp::FlipProto::run/1".to_owned(),
+            true
+        )) && proto_back.contains(&(
+            "references".to_owned(),
+            "MyApp::FlipProto::run/1".to_owned(),
+            true
+        )),
+        "expected caller to rebind when behaviour reverts to protocol: {proto_back:?}"
+    );
+    assert_eq!(proto_back, fresh_flip("proto_back"));
+
     let _ = fs::remove_dir_all(dir);
 }

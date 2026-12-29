@@ -1308,5 +1308,32 @@ mod tests {
             ),
             ResolveOutcome::Unresolved
         ));
+
+        // Elixir qualified paths must resolve independently of Rust Cargo workspace crate names.
+        index
+            .workspace_crates
+            .insert("MyApp".to_owned(), vec!["crates/my_app".to_owned()]);
+        match index.resolve(
+            "calls",
+            "lib/my_app/service.ex",
+            "elixir",
+            false,
+            &SymbolRefTarget::plain("MyApp::Accounts::User::create/1"),
+            &no_aliases,
+        ) {
+            ResolveOutcome::Unique(id) => assert_eq!(id, acc_create),
+            _ => panic!("expected MyApp::Accounts::User::create/1 despite matching Rust crate"),
+        }
+        match index.resolve(
+            "calls",
+            "lib/my_app/service.ex",
+            "elixir",
+            false,
+            &SymbolRefTarget::plain("MyApp::Client::fetch/1"),
+            &no_aliases,
+        ) {
+            ResolveOutcome::Unique(id) => assert_eq!(id, client_fetch_2),
+            _ => panic!("expected MyApp::Client::fetch/1 default fallback despite Rust crate"),
+        }
     }
 }

@@ -552,7 +552,17 @@ struct ParsedDefHead<'tree> {
 fn parse_def_head<'tree>(call_node: Node<'tree>, source: &str) -> Option<ParsedDefHead<'tree>> {
     let args = call_positional_args(call_node);
     let first = *args.first()?;
-    let (head, guard_node) = unwrap_when_head(first, source);
+    let (mut head, guard_node) = unwrap_when_head(first, source);
+    if head.kind() == "block" {
+        let mut cursor = head.walk();
+        let found = head
+            .named_children(&mut cursor)
+            .find(|c| c.kind() != "comment");
+        drop(cursor);
+        if let Some(node) = found {
+            head = node;
+        }
+    }
     match head.kind() {
         "identifier" => {
             let ident = node_text(head, source).trim().to_owned();
@@ -583,6 +593,57 @@ fn parse_def_head<'tree>(call_node: Node<'tree>, source: &str) -> Option<ParsedD
                 min_arity,
                 max_arity,
                 param_nodes: raw_params,
+                guard_node,
+            })
+        }
+        "binary_operator" => {
+            let op = head.child_by_field_name("operator")?;
+            let ident = node_text(op, source).trim().to_owned();
+            if ident.is_empty() {
+                return None;
+            }
+            let mut param_nodes = Vec::with_capacity(2);
+            if let Some(left) = head.child_by_field_name("left") {
+                param_nodes.push(left);
+            }
+            if let Some(right) = head.child_by_field_name("right") {
+                param_nodes.push(right);
+            }
+            let max_arity = param_nodes.len();
+            let default_count = param_nodes
+                .iter()
+                .filter(|p| is_default_arg(**p, source))
+                .count();
+            let min_arity = max_arity.saturating_sub(default_count);
+            Some(ParsedDefHead {
+                ident,
+                min_arity,
+                max_arity,
+                param_nodes,
+                guard_node,
+            })
+        }
+        "unary_operator" => {
+            let op = head.child_by_field_name("operator")?;
+            let ident = node_text(op, source).trim().to_owned();
+            if ident.is_empty() {
+                return None;
+            }
+            let mut param_nodes = Vec::with_capacity(1);
+            if let Some(operand) = head.child_by_field_name("operand") {
+                param_nodes.push(operand);
+            }
+            let max_arity = param_nodes.len();
+            let default_count = param_nodes
+                .iter()
+                .filter(|p| is_default_arg(**p, source))
+                .count();
+            let min_arity = max_arity.saturating_sub(default_count);
+            Some(ParsedDefHead {
+                ident,
+                min_arity,
+                max_arity,
+                param_nodes,
                 guard_node,
             })
         }
@@ -1284,11 +1345,8 @@ fn parse_import_pair(pair: Node<'_>, source: &str) -> Option<(String, usize)> {
         pair.child_by_field_name("key")?,
         pair.child_by_field_name("value")?,
     );
-    let fn_name = node_text(k, source)
-        .trim()
-        .trim_end_matches(':')
-        .trim()
-        .to_owned();
+    let raw_key = node_text(k, source).trim().trim_end_matches(':').trim();
+    let fn_name = strip_quotes(raw_key).trim().to_owned();
     let arity = node_text(v, source).trim().parse::<usize>().ok()?;
     (!fn_name.is_empty()).then_some((fn_name, arity))
 }
@@ -1651,6 +1709,63 @@ fn is_module_receiver(node: Node<'_>, source: &str) -> bool {
     }
 }
 
+fn is_custom_elixir_binary_op(op: &str) -> bool {
+    matches!(
+        op,
+        "~>" | "<~" | "~>>" | "<<~" | "<~>" | "<|>" | "+++" | "---"
+    )
+}
+
+fn is_bitwise_elixir_binary_op(op: &str) -> bool {
+    matches!(op, "&&&" | "|||" | "^^^" | "<<<" | ">>>")
+}
+
+fn quote_allows_unquote(args: &[Node<'_>], source: &str) -> bool {
+    for arg in args {
+        match arg.kind() {
+            "keywords" => {
+                let mut kc = arg.walk();
+                for pair in arg.named_children(&mut kc) {
+                    if pair.kind() == "pair" && quote_pair_disables_unquote(pair, source) {
+                        return false;
+                    }
+                }
+            }
+            "list" => {
+                let mut lc = arg.walk();
+                for item in arg.named_children(&mut lc) {
+                    if item.kind() == "keywords" {
+                        let mut kc = item.walk();
+                        for pair in item.named_children(&mut kc) {
+                            if pair.kind() == "pair" && quote_pair_disables_unquote(pair, source) {
+                                return false;
+                            }
+                        }
+                    } else if item.kind() == "pair" && quote_pair_disables_unquote(item, source) {
+                        return false;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn quote_pair_disables_unquote(pair: Node<'_>, source: &str) -> bool {
+    let key = pair
+        .child_by_field_name("key")
+        .map(|k| node_text(k, source).trim().trim_end_matches(':').trim())
+        .unwrap_or("");
+    if key == "bind_quoted" {
+        return true;
+    }
+    key == "unquote"
+        && pair
+            .child_by_field_name("value")
+            .is_some_and(|v| node_text(v, source).trim() == "false")
+}
+
 fn scan_expr(
     builder: &mut FileBuilder<'_>,
     node: Node<'_>,
@@ -1680,6 +1795,16 @@ fn scan_expr(
                         collect_pattern_vars(left, builder.source, &mut scope.bound_vars);
                     }
                     return;
+                }
+                if !op_text.is_empty()
+                    && (scope.is_local_or_explicit_import(op_text, 2)
+                        || is_custom_elixir_binary_op(op_text)
+                        || (is_bitwise_elixir_binary_op(op_text)
+                            && scope
+                                .single_eligible_unqualified_import(op_text, 2, true)
+                                .is_some()))
+                {
+                    emit_local_call(builder, from_id, scope, op_text, 2);
                 }
             }
             let mut cursor = node.walk();
@@ -1712,6 +1837,15 @@ fn scan_expr(
                     }
                     scan_expr(builder, operand, from_id, scope, 0);
                     return;
+                }
+                if op_text != "^"
+                    && (scope.is_local_or_explicit_import(op_text, 1)
+                        || (op_text == "~~~"
+                            && scope
+                                .single_eligible_unqualified_import(op_text, 1, true)
+                                .is_some()))
+                {
+                    emit_local_call(builder, from_id, scope, op_text, 1);
                 }
             }
             let mut cursor = node.walk();
@@ -1750,7 +1884,7 @@ fn scan_expr(
                         if let Some(left) = target.child_by_field_name("left") {
                             if let Some(right) = target.child_by_field_name("right") {
                                 if is_module_receiver(left, builder.source)
-                                    && right.kind() == "identifier"
+                                    && matches!(right.kind(), "identifier" | "operator_identifier")
                                 {
                                     let mod_name =
                                         scope.resolve_module(node_text(left, builder.source));
@@ -1797,6 +1931,7 @@ fn scan_expr(
                                 return;
                             }
                             "quote" => {
+                                let stack = [quote_allows_unquote(&args, builder.source)];
                                 for arg in args {
                                     if arg.kind() == "keywords" {
                                         let mut kc = arg.walk();
@@ -1815,7 +1950,7 @@ fn scan_expr(
                                                 {
                                                     if key == "do" {
                                                         scan_quoted_ast(
-                                                            builder, val, from_id, scope, 1,
+                                                            builder, val, from_id, scope, &stack,
                                                         );
                                                     } else {
                                                         scan_expr(builder, val, from_id, scope, 0);
@@ -1828,7 +1963,7 @@ fn scan_expr(
                                     }
                                 }
                                 if let Some(do_block) = do_block {
-                                    scan_quoted_ast(builder, do_block, from_id, scope, 1);
+                                    scan_quoted_ast(builder, do_block, from_id, scope, &stack);
                                 }
                                 return;
                             }
@@ -1924,7 +2059,9 @@ fn scan_expr(
                     node.child_by_field_name("left"),
                     node.child_by_field_name("right"),
                 ) {
-                    if is_module_receiver(left, builder.source) && right.kind() == "identifier" {
+                    if is_module_receiver(left, builder.source)
+                        && matches!(right.kind(), "identifier" | "operator_identifier")
+                    {
                         let mod_name = scope.resolve_module(node_text(left, builder.source));
                         let fn_name = node_text(right, builder.source).trim();
                         if !mod_name.is_empty() && !fn_name.is_empty() {
@@ -2006,12 +2143,15 @@ fn scan_quoted_ast(
     node: Node<'_>,
     from_id: &str,
     scope: &mut LexicalScope,
-    quote_depth: usize,
+    quote_stack: &[bool],
 ) {
     if node.kind() == "call" {
         match call_target_name(node, builder.source) {
             Some("quote") => {
-                for arg in call_positional_args(node) {
+                let args = call_positional_args(node);
+                let mut next_stack = quote_stack.to_vec();
+                next_stack.push(quote_allows_unquote(&args, builder.source));
+                for arg in args {
                     if arg.kind() == "keywords" {
                         let mut kc = arg.walk();
                         for pair in arg.named_children(&mut kc) {
@@ -2026,30 +2166,32 @@ fn scan_quoted_ast(
                                     })
                                     .unwrap_or("");
                                 if let Some(val) = pair.child_by_field_name("value") {
-                                    let next_depth = if key == "do" {
-                                        quote_depth + 1
+                                    let active_stack = if key == "do" {
+                                        next_stack.as_slice()
                                     } else {
-                                        quote_depth
+                                        quote_stack
                                     };
-                                    scan_quoted_ast(builder, val, from_id, scope, next_depth);
+                                    scan_quoted_ast(builder, val, from_id, scope, active_stack);
                                 }
                             }
                         }
                     } else {
-                        scan_quoted_ast(builder, arg, from_id, scope, quote_depth);
+                        scan_quoted_ast(builder, arg, from_id, scope, quote_stack);
                     }
                 }
                 if let Some(do_block) = find_do_block(node) {
-                    scan_quoted_ast(builder, do_block, from_id, scope, quote_depth + 1);
+                    scan_quoted_ast(builder, do_block, from_id, scope, &next_stack);
                 }
                 return;
             }
             Some("unquote" | "unquote_splicing") => {
-                for arg in call_positional_args(node) {
-                    if quote_depth <= 1 {
-                        scan_expr(builder, arg, from_id, scope, 0);
-                    } else {
-                        scan_quoted_ast(builder, arg, from_id, scope, quote_depth - 1);
+                if let Some(idx) = quote_stack.iter().rposition(|&enabled| enabled) {
+                    for arg in call_positional_args(node) {
+                        if idx == 0 {
+                            scan_expr(builder, arg, from_id, scope, 0);
+                        } else {
+                            scan_quoted_ast(builder, arg, from_id, scope, &quote_stack[..idx]);
+                        }
                     }
                 }
                 return;
@@ -2059,7 +2201,7 @@ fn scan_quoted_ast(
     }
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        scan_quoted_ast(builder, child, from_id, scope, quote_depth);
+        scan_quoted_ast(builder, child, from_id, scope, quote_stack);
     }
 }
 
@@ -2348,7 +2490,9 @@ fn try_handle_function_capture(
                 target.child_by_field_name("left"),
                 target.child_by_field_name("right"),
             ) {
-                if is_module_receiver(mod_node, builder.source) && fn_node.kind() == "identifier" {
+                if is_module_receiver(mod_node, builder.source)
+                    && matches!(fn_node.kind(), "identifier" | "operator_identifier")
+                {
                     let mod_name = scope.resolve_module(node_text(mod_node, builder.source));
                     let fn_name = node_text(fn_node, builder.source).trim();
                     if !mod_name.is_empty() && !fn_name.is_empty() {
@@ -2363,7 +2507,7 @@ fn try_handle_function_capture(
             }
             false
         }
-        "identifier" => {
+        "identifier" | "operator_identifier" => {
             let fn_name = node_text(target, builder.source).trim();
             if !fn_name.is_empty() {
                 let resolved = scope.resolve_local_call(fn_name, arity, false);

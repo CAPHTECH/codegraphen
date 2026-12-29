@@ -1470,6 +1470,126 @@ end
         "calls",
         "MyApp::Round12LocalRegexSigil::sigil_r/2",
     );
+
+    // Round 13: operator definitions/expressions/captures and `quote unquote: false` / `bind_quoted`.
+    let r13_src = r#"defmodule MyApp.Round13Ops do
+  def left ~> right, do: MyApp.Helpers.combine(left, right)
+  def ~~~x, do: MyApp.Helpers.invert(x)
+  def a + b, do: MyApp.Helpers.add(a, b)
+
+  def use_ops(a, b, x) do
+    a ~> b
+    ~~~x
+    a + b
+    MyApp.Ops.~>(a, b)
+    {&MyApp.Ops.~>/2, &~>/2}
+  end
+end
+
+defmodule MyApp.Round13NoOverride do
+  def plain_add, do: 1 + 2
+end
+
+defmodule MyApp.Round13Quotes do
+  def q_disabled do
+    quote unquote: false do
+      unquote(MyApp.Helpers.run())
+    end
+  end
+
+  def q_bind_quoted do
+    quote bind_quoted: [v: MyApp.Helpers.compute()] do
+      unquote(MyApp.Helpers.run())
+    end
+  end
+
+  def q_nested_inner_disabled do
+    quote do
+      quote unquote: false do
+        unquote(MyApp.Helpers.run())
+      end
+    end
+  end
+
+  def q_nested_outer_disabled do
+    quote unquote: false do
+      quote do
+        unquote(MyApp.Helpers.run())
+      end
+    end
+  end
+end
+"#;
+    let r13 = must_ok(
+        ext.extract_elixir_file("lib/round13.ex", r13_src),
+        "extract round13",
+    );
+
+    let op_combine = find_sym(&r13, SymbolKind::Function, "MyApp::Round13Ops::~>/2");
+    assert_has_ref(&r13, &op_combine.id, "calls", "MyApp::Helpers::combine/2");
+    let op_invert = find_sym(&r13, SymbolKind::Function, "MyApp::Round13Ops::~~~/1");
+    assert_has_ref(&r13, &op_invert.id, "calls", "MyApp::Helpers::invert/1");
+    let op_add = find_sym(&r13, SymbolKind::Function, "MyApp::Round13Ops::+/2");
+    assert_has_ref(&r13, &op_add.id, "calls", "MyApp::Helpers::add/2");
+
+    let use_ops = find_sym(&r13, SymbolKind::Function, "MyApp::Round13Ops::use_ops/3");
+    assert_has_ref(&r13, &use_ops.id, "calls", "MyApp::Round13Ops::~>/2");
+    assert_has_ref(&r13, &use_ops.id, "calls", "MyApp::Round13Ops::~~~/1");
+    assert_has_ref(&r13, &use_ops.id, "calls", "MyApp::Round13Ops::+/2");
+    assert_has_ref(&r13, &use_ops.id, "calls", "MyApp::Ops::~>/2");
+    assert_has_ref(&r13, &use_ops.id, "references", "MyApp::Ops::~>/2");
+    assert_has_ref(&r13, &use_ops.id, "references", "MyApp::Round13Ops::~>/2");
+
+    let plain_add = find_sym(
+        &r13,
+        SymbolKind::Function,
+        "MyApp::Round13NoOverride::plain_add/0",
+    );
+    assert_no_ref(&r13, &plain_add.id, "calls", "+/2");
+
+    let q_disabled = find_sym(
+        &r13,
+        SymbolKind::Function,
+        "MyApp::Round13Quotes::q_disabled/0",
+    );
+    assert_no_ref(&r13, &q_disabled.id, "calls", "MyApp::Helpers::run/0");
+
+    let q_bind_quoted = find_sym(
+        &r13,
+        SymbolKind::Function,
+        "MyApp::Round13Quotes::q_bind_quoted/0",
+    );
+    assert_has_ref(
+        &r13,
+        &q_bind_quoted.id,
+        "calls",
+        "MyApp::Helpers::compute/0",
+    );
+    assert_no_ref(&r13, &q_bind_quoted.id, "calls", "MyApp::Helpers::run/0");
+
+    let q_nested_inner_disabled = find_sym(
+        &r13,
+        SymbolKind::Function,
+        "MyApp::Round13Quotes::q_nested_inner_disabled/0",
+    );
+    assert_has_ref(
+        &r13,
+        &q_nested_inner_disabled.id,
+        "calls",
+        "MyApp::Helpers::run/0",
+    );
+
+    let q_nested_outer_disabled = find_sym(
+        &r13,
+        SymbolKind::Function,
+        "MyApp::Round13Quotes::q_nested_outer_disabled/0",
+    );
+    assert_no_ref(
+        &r13,
+        &q_nested_outer_disabled.id,
+        "calls",
+        "MyApp::Helpers::run/0",
+    );
 }
 
 /// Verifies `defprotocol`, `defimpl` (single and list `for:`), `@behaviour`, `@callback`,
