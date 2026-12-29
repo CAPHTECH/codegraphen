@@ -755,6 +755,61 @@ end
     assert_no_ref(&r3, &use_except.id, "calls", "MyApp::Helpers::get_in/2");
     assert_no_ref(&r3, &use_except.id, "calls", "MyApp::Helpers::put_in/3");
     assert_no_ref(&r3, &use_except.id, "calls", "MyApp::Helpers::update_in/3");
+
+    // Bare zero-arity calls resolve unless shadowed by a parameter, match, or generator binding.
+    let zero_src = r#"defmodule MyApp.ZeroArity do
+  defp helper, do: :ok
+  def run, do: helper
+  def shadow_param(helper), do: helper
+  def shadow_assign do
+    helper = 1
+    helper
+  end
+  def rhs_before_bind do
+    helper = helper
+    helper
+  end
+end
+"#;
+    let zero = must_ok(
+        ext.extract_elixir_file("lib/zero.ex", zero_src),
+        "extract zero arity",
+    );
+    let run = find_sym(&zero, SymbolKind::Function, "MyApp::ZeroArity::run/0");
+    assert_has_ref(&zero, &run.id, "calls", "MyApp::ZeroArity::helper/0");
+    let shadow_param = find_sym(
+        &zero,
+        SymbolKind::Function,
+        "MyApp::ZeroArity::shadow_param/1",
+    );
+    assert_no_ref(
+        &zero,
+        &shadow_param.id,
+        "calls",
+        "MyApp::ZeroArity::helper/0",
+    );
+    let shadow_assign = find_sym(
+        &zero,
+        SymbolKind::Function,
+        "MyApp::ZeroArity::shadow_assign/0",
+    );
+    assert_no_ref(
+        &zero,
+        &shadow_assign.id,
+        "calls",
+        "MyApp::ZeroArity::helper/0",
+    );
+    let rhs_before_bind = find_sym(
+        &zero,
+        SymbolKind::Function,
+        "MyApp::ZeroArity::rhs_before_bind/0",
+    );
+    assert_has_ref(
+        &zero,
+        &rhs_before_bind.id,
+        "calls",
+        "MyApp::ZeroArity::helper/0",
+    );
 }
 
 /// Verifies `defprotocol`, `defimpl` (single and list `for:`), `@behaviour`, `@callback`,
@@ -769,7 +824,8 @@ defimpl MyApp.Serializable, for: MyApp.Item do
   defp helper(item), do: item.name
 end
 
-defimpl MyApp.Serializable, for: [Integer, Float] do
+defimpl MyApp.Serializable, for: [Integer, # numeric target
+  Float] do
   def serialize(num), do: to_string(num)
 end
 

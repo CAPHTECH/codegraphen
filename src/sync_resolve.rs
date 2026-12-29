@@ -219,6 +219,22 @@ impl SymbolIndex {
                     .map_or(ResolveOutcome::Unresolved, ResolveOutcome::Unique)
             }
             "imports" => {
+                if caller_lang_family == "elixir" {
+                    let exact: Vec<&SymbolEntry> = self
+                        .by_qualified
+                        .get(&target.name)
+                        .map(|idxs| {
+                            idxs.iter()
+                                .map(|&i| &self.entries[i])
+                                .filter(|e| {
+                                    e.language_family == "elixir" && e.cell_type != "code.file"
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    return pick_best(&exact, caller_rel_path, caller_is_test)
+                        .map_or(ResolveOutcome::Unresolved, ResolveOutcome::Unique);
+                }
                 let expanded = expand_leading_module_alias(&target.name, import_aliases);
                 if expanded.contains("::") {
                     let outcome = self.resolve_qualified_path(
@@ -483,6 +499,25 @@ impl SymbolIndex {
             caller_lang_family,
             caller_is_test,
         );
+        if caller_lang_family == "elixir" {
+            // Never bind an unimported bare Elixir call to an unrelated module's function.
+            let top_level_same_file: Vec<&SymbolEntry> = all_short
+                .into_iter()
+                .filter(|e| e.rel_path == caller_rel_path && !e.qualified_name.contains("::"))
+                .collect();
+            if top_level_same_file.len() == 1 {
+                return ResolveOutcome::Unique(top_level_same_file[0].id.clone());
+            }
+            let fallback: Vec<&SymbolEntry> = self
+                .elixir_default_arg_bare_candidates(short)
+                .into_iter()
+                .filter(|e| e.rel_path == caller_rel_path && !e.qualified_name.contains("::"))
+                .collect();
+            if fallback.len() == 1 {
+                return ResolveOutcome::Unique(fallback[0].id.clone());
+            }
+            return ResolveOutcome::Unresolved;
+        }
         let same_file: Vec<&SymbolEntry> = all_short
             .iter()
             .copied()
@@ -500,24 +535,6 @@ impl SymbolIndex {
             .collect();
         if !free_fns.is_empty() {
             return pick_outcome(&free_fns, caller_rel_path, caller_is_test);
-        }
-        if caller_lang_family == "elixir" {
-            let fallback = self.elixir_default_arg_bare_candidates(short);
-            let same_file_fb: Vec<&SymbolEntry> = fallback
-                .iter()
-                .copied()
-                .filter(|e| e.rel_path == caller_rel_path)
-                .collect();
-            if same_file_fb.len() == 1 {
-                return ResolveOutcome::Unique(same_file_fb[0].id.clone());
-            }
-            let free_fb: Vec<&SymbolEntry> = fallback
-                .into_iter()
-                .filter(|e| e.cell_type == "code.function")
-                .collect();
-            if !free_fb.is_empty() {
-                return pick_outcome(&free_fb, caller_rel_path, caller_is_test);
-            }
         }
         ResolveOutcome::Unresolved
     }
@@ -1070,5 +1087,47 @@ mod tests {
             ResolveOutcome::Unique(id) => assert_eq!(id, storage_mod),
             _ => panic!("expected exact MyApp::Storage behaviour match"),
         }
+
+        // Elixir `imports` requires exact qualified match (no suffix fallback), and bare
+        // unimported calls must not bind to another module's default-arg function.
+        let other_acc_user = insert_ex(
+            &mut index,
+            "lib/other/accounts/user.ex",
+            "struct",
+            "Other::Accounts::User",
+        );
+        assert!(matches!(
+            index.resolve(
+                "imports",
+                "lib/my_app/service.ex",
+                "elixir",
+                false,
+                &SymbolRefTarget::plain("Accounts::User"),
+                &no_aliases,
+            ),
+            ResolveOutcome::Unresolved
+        ));
+        match index.resolve(
+            "imports",
+            "lib/my_app/service.ex",
+            "elixir",
+            false,
+            &SymbolRefTarget::plain("Other::Accounts::User"),
+            &no_aliases,
+        ) {
+            ResolveOutcome::Unique(id) => assert_eq!(id, other_acc_user),
+            _ => panic!("expected exact Other::Accounts::User import match"),
+        }
+        assert!(matches!(
+            index.resolve(
+                "calls",
+                "lib/my_app/service.ex",
+                "elixir",
+                false,
+                &SymbolRefTarget::plain("fetch/1"),
+                &no_aliases,
+            ),
+            ResolveOutcome::Unresolved
+        ));
     }
 }
