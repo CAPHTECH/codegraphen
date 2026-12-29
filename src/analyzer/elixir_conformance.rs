@@ -1680,6 +1680,73 @@ end
         "MyApp::Helpers::custom_helper/1",
     );
     assert_has_ref(&r14, &r14_k_go.id, "calls", "MyApp::Helpers::length/1");
+
+    // Round 15: bitstring construction specifiers, `import Kernel, only: [...]`,
+    // and `require ExUnit.Case, as: Case` during ExUnit classification.
+    let r15_src = r#"defmodule MyApp.Round15Bitstring do
+  defp binary, do: :b
+  defp get_len, do: 4
+
+  def build(payload, x, y) do
+    <<payload::binary, x::size(8), y::binary-size(get_len())-unit(8)>>
+  end
+end
+
+defmodule MyApp.Round15KernelOnly do
+  import Kernel, only: [def: 2]
+  import MyApp.Helpers
+
+  def go(xs) do
+    case xs do
+      _ -> length(xs)
+    end
+  end
+end
+
+defmodule MyApp.Round15RequireExUnit do
+  require ExUnit.Case, as: Case
+  use Case
+
+  def helper, do: :ok
+end
+"#;
+    let r15 = must_ok(
+        ext.extract_elixir_file("lib/round15.ex", r15_src),
+        "extract round15",
+    );
+
+    let r15_build = find_sym(
+        &r15,
+        SymbolKind::Function,
+        "MyApp::Round15Bitstring::build/3",
+    );
+    assert_has_ref(
+        &r15,
+        &r15_build.id,
+        "calls",
+        "MyApp::Round15Bitstring::get_len/0",
+    );
+    assert_no_ref(
+        &r15,
+        &r15_build.id,
+        "calls",
+        "MyApp::Round15Bitstring::binary/0",
+    );
+    assert_no_ref(&r15, &r15_build.id, "calls", "size/1");
+    assert_no_ref(&r15, &r15_build.id, "calls", "unit/1");
+
+    let r15_go = find_sym(&r15, SymbolKind::Function, "MyApp::Round15KernelOnly::go/1");
+    assert_has_ref(&r15, &r15_go.id, "calls", "MyApp::Helpers::length/1");
+    assert_no_ref(&r15, &r15_go.id, "calls", "MyApp::Helpers::case/2");
+
+    let r15_req_eu = find_sym(&r15, SymbolKind::Module, "MyApp::Round15RequireExUnit");
+    assert!(r15_req_eu.is_test);
+    let r15_req_helper = find_sym(
+        &r15,
+        SymbolKind::Function,
+        "MyApp::Round15RequireExUnit::helper/0",
+    );
+    assert!(r15_req_helper.is_test);
 }
 
 /// Verifies `defprotocol`, `defimpl` (single and list `for:`), `@behaviour`, `@callback`,

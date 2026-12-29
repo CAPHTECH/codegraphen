@@ -126,6 +126,7 @@ struct DirectiveSnapshot {
     imported_functions: BTreeMap<(String, usize), String>,
     unqualified_imports: Vec<UnqualifiedImport>,
     excluded_kernel: BTreeSet<(String, usize)>,
+    kernel_only: Option<BTreeSet<(String, usize)>>,
 }
 
 #[derive(Clone, Debug)]
@@ -136,6 +137,7 @@ struct LexicalScope {
     imported_functions: BTreeMap<(String, usize), String>,
     unqualified_imports: Vec<UnqualifiedImport>,
     excluded_kernel: BTreeSet<(String, usize)>,
+    kernel_only: Option<BTreeSet<(String, usize)>>,
     local_defs: Rc<BTreeMap<String, Vec<LocalDefInfo>>>,
     emitted_consts: BTreeSet<String>,
     bound_vars: BTreeSet<String>,
@@ -150,6 +152,7 @@ impl LexicalScope {
             imported_functions: BTreeMap::new(),
             unqualified_imports: Vec::new(),
             excluded_kernel: BTreeSet::new(),
+            kernel_only: None,
             local_defs: Rc::new(BTreeMap::new()),
             emitted_consts: BTreeSet::new(),
             bound_vars: BTreeSet::new(),
@@ -168,6 +171,7 @@ impl LexicalScope {
             imported_functions: parent.imported_functions.clone(),
             unqualified_imports: parent.unqualified_imports.clone(),
             excluded_kernel: parent.excluded_kernel.clone(),
+            kernel_only: parent.kernel_only.clone(),
             local_defs: Rc::new(BTreeMap::new()),
             emitted_consts: BTreeSet::new(),
             bound_vars: BTreeSet::new(),
@@ -181,6 +185,7 @@ impl LexicalScope {
             imported_functions: self.imported_functions.clone(),
             unqualified_imports: self.unqualified_imports.clone(),
             excluded_kernel: self.excluded_kernel.clone(),
+            kernel_only: self.kernel_only.clone(),
         }
     }
 
@@ -196,6 +201,7 @@ impl LexicalScope {
             imported_functions: snap.imported_functions,
             unqualified_imports: snap.unqualified_imports,
             excluded_kernel: snap.excluded_kernel,
+            kernel_only: snap.kernel_only,
             local_defs,
             emitted_consts: BTreeSet::new(),
             bound_vars: BTreeSet::new(),
@@ -299,7 +305,20 @@ impl LexicalScope {
     }
 
     fn is_ignored_builtin(&self, name: &str, arity: usize) -> bool {
-        is_ignored_local_call(name) && !self.excluded_kernel.contains(&(name.to_owned(), arity))
+        if is_special_form_or_exunit(name) {
+            return true;
+        }
+        if is_kernel_builtin(name) {
+            let key = (name.to_owned(), arity);
+            if self.excluded_kernel.contains(&key) {
+                return false;
+            }
+            return match &self.kernel_only {
+                Some(only) => only.contains(&key),
+                None => true,
+            };
+        }
+        false
     }
 
     fn resolve_local_call(
@@ -500,6 +519,9 @@ fn has_use_exunit_case(
         match call_target_name(*stmt, source) {
             Some("alias") => {
                 let _ = apply_alias_to_scope(*stmt, source, &mut probe_scope);
+            }
+            Some("require") => {
+                let _ = apply_require_to_scope(*stmt, source, &mut probe_scope);
             }
             Some("defmodule" | "defprotocol") => {
                 if let Some(name_node) = call_positional_args(*stmt).first() {
@@ -1273,19 +1295,24 @@ fn handle_import(
 
         if resolved == "Kernel" {
             if let Some(ex) = except_node.filter(|n| n.kind() == "list") {
-                scope
-                    .excluded_kernel
-                    .extend(parse_import_fn_arity_list(ex, builder.source));
-            } else if let Some(on) = only_node.filter(|n| n.kind() == "list") {
-                scope.imported_functions.retain(|_, m| m != "Kernel");
-                for (fn_name, arity) in parse_import_fn_arity_list(on, builder.source) {
-                    scope.excluded_kernel.remove(&(fn_name.clone(), arity));
-                    scope
-                        .imported_functions
-                        .insert((fn_name, arity), resolved.clone());
+                let pairs = parse_import_fn_arity_list(ex, builder.source);
+                for pair in &pairs {
+                    if let Some(only) = &mut scope.kernel_only {
+                        only.remove(pair);
+                    }
+                    scope.excluded_kernel.insert(pair.clone());
                 }
+            } else if let Some(on) = only_node.filter(|n| n.kind() == "list") {
+                let pairs: BTreeSet<(String, usize)> =
+                    parse_import_fn_arity_list(on, builder.source)
+                        .into_iter()
+                        .collect();
+                scope.imported_functions.retain(|_, m| m != "Kernel");
+                scope.excluded_kernel.clear();
+                scope.kernel_only = Some(pairs);
             } else {
                 scope.excluded_kernel.clear();
+                scope.kernel_only = None;
             }
             continue;
         }
@@ -1394,22 +1421,22 @@ fn parse_import_pair(pair: Node<'_>, source: &str) -> Option<(String, usize)> {
     (!fn_name.is_empty()).then_some((fn_name, arity))
 }
 
-fn handle_require(
-    builder: &mut FileBuilder<'_>,
+fn apply_require_to_scope(
     call_node: Node<'_>,
-    owner_id: &str,
+    source: &str,
     scope: &mut LexicalScope,
-) {
+) -> Vec<String> {
+    let mut imported = Vec::new();
     let args = call_positional_args(call_node);
     let Some(first) = args.first() else {
-        return;
+        return imported;
     };
-    let (is_grouped, targets) = expand_module_targets(*first, builder.source, scope);
+    let (is_grouped, targets) = expand_module_targets(*first, source, scope);
     let as_override = (!is_grouped)
-        .then(|| find_keyword_value(&args, builder.source, "as"))
+        .then(|| find_keyword_value(&args, source, "as"))
         .flatten()
         .map(|as_node| {
-            let as_norm = normalize_elixir_module_name(node_text(as_node, builder.source));
+            let as_norm = normalize_elixir_module_name(node_text(as_node, source));
             as_norm
                 .rsplit("::")
                 .next()
@@ -1421,6 +1448,18 @@ fn handle_require(
         if let Some(ref short) = as_override {
             scope.add_alias(short.clone(), resolved.clone());
         }
+        imported.push(resolved);
+    }
+    imported
+}
+
+fn handle_require(
+    builder: &mut FileBuilder<'_>,
+    call_node: Node<'_>,
+    owner_id: &str,
+    scope: &mut LexicalScope,
+) {
+    for resolved in apply_require_to_scope(call_node, builder.source, scope) {
         builder.add_plain_ref(owner_id, "imports", resolved);
     }
 }
@@ -1587,12 +1626,11 @@ fn handle_exunit_test(
     scan_call_body(builder, call_node, &test_id, &test_scope);
 }
 
-fn is_ignored_local_call(name: &str) -> bool {
+fn is_special_form_or_exunit(name: &str) -> bool {
     matches!(
         name,
-        "if" | "unless"
+        "case"
             | "cond"
-            | "case"
             | "with"
             | "for"
             | "try"
@@ -1602,6 +1640,36 @@ fn is_ignored_local_call(name: &str) -> bool {
             | "unquote"
             | "unquote_splicing"
             | "super"
+            | "alias"
+            | "import"
+            | "require"
+            | "use"
+            | "when"
+            | "test"
+            | "describe"
+            | "setup"
+            | "setup_all"
+            | "assert"
+            | "refute"
+            | "assert_raise"
+            | "assert_receive"
+            | "assert_received"
+            | "refute_receive"
+            | "refute_received"
+            | "assert_in_delta"
+            | "refute_in_delta"
+            | "catch_error"
+            | "catch_exit"
+            | "catch_throw"
+            | "flunk"
+            | "doctest"
+    )
+}
+
+fn is_kernel_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "if" | "unless"
             | "raise"
             | "reraise"
             | "throw"
@@ -1618,19 +1686,10 @@ fn is_ignored_local_call(name: &str) -> bool {
             | "defimpl"
             | "defstruct"
             | "defexception"
-            | "alias"
-            | "import"
-            | "require"
-            | "use"
-            | "test"
-            | "describe"
-            | "setup"
-            | "setup_all"
             | "and"
             | "or"
             | "not"
             | "in"
-            | "when"
             | "is_atom"
             | "is_binary"
             | "is_bitstring"
@@ -1696,20 +1755,6 @@ fn is_ignored_local_call(name: &str) -> bool {
             | "function_exported?"
             | "macro_exported?"
             | "is_non_struct_map"
-            | "assert"
-            | "refute"
-            | "assert_raise"
-            | "assert_receive"
-            | "assert_received"
-            | "refute_receive"
-            | "refute_received"
-            | "assert_in_delta"
-            | "refute_in_delta"
-            | "catch_error"
-            | "catch_exit"
-            | "catch_throw"
-            | "flunk"
-            | "doctest"
             | "sigil_c"
             | "sigil_C"
             | "sigil_D"
@@ -2155,6 +2200,12 @@ fn scan_expr(
                 scan_expr(builder, left, from_id, scope, 0);
             }
         }
+        "bitstring" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                scan_bitstring_segment(builder, child, from_id, scope);
+            }
+        }
         "sigil" => {
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
@@ -2208,6 +2259,79 @@ fn scan_expr(
                 scan_expr(builder, child, from_id, scope, 0);
             }
         }
+    }
+}
+
+fn scan_bitstring_segment(
+    builder: &mut FileBuilder<'_>,
+    segment: Node<'_>,
+    from_id: &str,
+    scope: &mut LexicalScope,
+) {
+    if segment.kind() == "binary_operator" {
+        if let Some(op) = segment.child_by_field_name("operator") {
+            if node_text(op, builder.source).trim() == "::" {
+                if let Some(left) = segment.child_by_field_name("left") {
+                    scan_expr(builder, left, from_id, scope, 0);
+                }
+                if let Some(right) = segment.child_by_field_name("right") {
+                    scan_bitstring_specifier(builder, right, from_id, scope);
+                }
+                return;
+            }
+        }
+    }
+    scan_expr(builder, segment, from_id, scope, 0);
+}
+
+fn scan_bitstring_specifier(
+    builder: &mut FileBuilder<'_>,
+    node: Node<'_>,
+    from_id: &str,
+    scope: &mut LexicalScope,
+) {
+    match node.kind() {
+        "comment" | "identifier" | "integer" | "atom" => {}
+        "binary_operator" => {
+            let op_text = node
+                .child_by_field_name("operator")
+                .map(|op| node_text(op, builder.source).trim())
+                .unwrap_or("");
+            if op_text == "-" {
+                if let Some(left) = node.child_by_field_name("left") {
+                    scan_bitstring_specifier(builder, left, from_id, scope);
+                }
+                if let Some(right) = node.child_by_field_name("right") {
+                    scan_bitstring_specifier(builder, right, from_id, scope);
+                }
+            } else {
+                if let Some(left) = node.child_by_field_name("left") {
+                    scan_expr(builder, left, from_id, scope, 0);
+                }
+                if let Some(right) = node.child_by_field_name("right") {
+                    scan_expr(builder, right, from_id, scope, 0);
+                }
+            }
+        }
+        "call" => {
+            if matches!(
+                call_target_name(node, builder.source),
+                Some("size" | "unit")
+            ) {
+                for arg in call_positional_args(node) {
+                    scan_expr(builder, arg, from_id, scope, 0);
+                }
+            } else {
+                scan_expr(builder, node, from_id, scope, 0);
+            }
+        }
+        "block" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                scan_bitstring_specifier(builder, child, from_id, scope);
+            }
+        }
+        _ => scan_expr(builder, node, from_id, scope, 0),
     }
 }
 
