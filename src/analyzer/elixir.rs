@@ -7,14 +7,15 @@ use crate::analyzer::common::{
     FileBuilder,
 };
 use crate::analyzer::elixir_spec::{
-    format_elixir_arity_name, format_exunit_test_name, is_elixir_test_path,
-    normalize_elixir_module_name, ElixirExtractor, ELIXIR_EXTENSIONS, ELIXIR_LANGUAGE_ID,
-    RESERVED_ELIXIR_ATTRIBUTES,
+    encode_elixir_min_arity_entry, format_elixir_arity_name, format_exunit_test_name,
+    is_elixir_test_path, normalize_elixir_module_name, ElixirExtractor, ELIXIR_EXTENSIONS,
+    ELIXIR_LANGUAGE_ID, RESERVED_ELIXIR_ATTRIBUTES,
 };
 use crate::analyzer::LanguageAnalyzer;
 use crate::error::Result;
 use crate::model::{ExtractedFile, SymbolKind};
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 use tree_sitter::Node;
 
 /// Extracts Elixir (`.ex`, `.exs`) modules, structs, protocols, implementations,
@@ -86,13 +87,21 @@ struct LocalDefInfo {
 }
 
 #[derive(Clone, Debug)]
+struct DirectiveSnapshot {
+    is_test: bool,
+    aliases: BTreeMap<String, String>,
+    imported_functions: BTreeMap<(String, usize), String>,
+    unqualified_imports: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
 struct LexicalScope {
     enclosing_module: Option<String>,
     is_test: bool,
     aliases: BTreeMap<String, String>,
     imported_functions: BTreeMap<(String, usize), String>,
     unqualified_imports: Vec<String>,
-    local_defs: BTreeMap<String, Vec<LocalDefInfo>>,
+    local_defs: Rc<BTreeMap<String, Vec<LocalDefInfo>>>,
     emitted_consts: BTreeSet<String>,
 }
 
@@ -104,7 +113,48 @@ impl LexicalScope {
             aliases: BTreeMap::new(),
             imported_functions: BTreeMap::new(),
             unqualified_imports: Vec::new(),
-            local_defs: BTreeMap::new(),
+            local_defs: Rc::new(BTreeMap::new()),
+            emitted_consts: BTreeSet::new(),
+        }
+    }
+
+    fn child_container(
+        parent: &LexicalScope,
+        enclosing_module: Option<String>,
+        is_test: bool,
+    ) -> Self {
+        Self {
+            enclosing_module,
+            is_test,
+            aliases: parent.aliases.clone(),
+            imported_functions: parent.imported_functions.clone(),
+            unqualified_imports: parent.unqualified_imports.clone(),
+            local_defs: Rc::new(BTreeMap::new()),
+            emitted_consts: BTreeSet::new(),
+        }
+    }
+
+    fn snapshot_directives(&self) -> DirectiveSnapshot {
+        DirectiveSnapshot {
+            is_test: self.is_test,
+            aliases: self.aliases.clone(),
+            imported_functions: self.imported_functions.clone(),
+            unqualified_imports: self.unqualified_imports.clone(),
+        }
+    }
+
+    fn from_snapshot(
+        enclosing_module: Option<String>,
+        local_defs: Rc<BTreeMap<String, Vec<LocalDefInfo>>>,
+        snap: DirectiveSnapshot,
+    ) -> Self {
+        Self {
+            enclosing_module,
+            is_test: snap.is_test,
+            aliases: snap.aliases,
+            imported_functions: snap.imported_functions,
+            unqualified_imports: snap.unqualified_imports,
+            local_defs,
             emitted_consts: BTreeSet::new(),
         }
     }
@@ -122,7 +172,8 @@ impl LexicalScope {
     }
 
     fn add_local_def(&mut self, name: &str, min_arity: usize, max_arity: usize) {
-        let entries = self.local_defs.entry(name.to_owned()).or_default();
+        let map = Rc::make_mut(&mut self.local_defs);
+        let entries = map.entry(name.to_owned()).or_default();
         if let Some(existing) = entries.iter_mut().find(|d| d.max_arity == max_arity) {
             existing.min_arity = existing.min_arity.min(min_arity);
         } else {
@@ -196,6 +247,7 @@ impl LexicalScope {
 
 struct MergedClauseGroup<'tree> {
     ident: String,
+    min_arity: usize,
     max_arity: usize,
     is_delegate: bool,
     clauses: Vec<Node<'tree>>,
@@ -450,11 +502,8 @@ fn extract_statements(
     let mut clause_groups: Vec<MergedClauseGroup<'_>> = Vec::new();
     let mut group_indices: BTreeMap<(String, usize), usize> = BTreeMap::new();
 
-    // Also store non-def statements to scan in order with lexical directive updates.
-    // Wait: to keep lexical directives strictly accurate for calls inside functions too,
-    // we process directives as we encounter them, and record each clause's snapshot of
-    // aliases/imports at its definition site!
-    let mut clause_scopes: Vec<(usize, Node<'_>, LexicalScope)> = Vec::new();
+    // Snapshot only the mutable lexical directives per clause; `local_defs` is shared via `Rc`.
+    let mut clause_scopes: Vec<(usize, Node<'_>, DirectiveSnapshot)> = Vec::new();
 
     for stmt in stmts {
         match stmt.kind() {
@@ -522,6 +571,7 @@ fn extract_statements(
                                     };
                                     clause_groups.push(MergedClauseGroup {
                                         ident: head.ident,
+                                        min_arity: head.min_arity,
                                         max_arity: head.max_arity,
                                         is_delegate: k == "defdelegate",
                                         clauses: Vec::new(),
@@ -535,9 +585,10 @@ fn extract_statements(
                                 }
                             };
                             let group = &mut clause_groups[idx];
+                            group.min_arity = group.min_arity.min(head.min_arity);
                             group.clauses.push(*stmt);
                             group.last_node = *stmt;
-                            clause_scopes.push((idx, *stmt, scope.clone()));
+                            clause_scopes.push((idx, *stmt, scope.snapshot_directives()));
                         }
                     }
                     _ => {
@@ -595,6 +646,11 @@ fn extract_statements(
             builder.add_plain_ref(&sym_id, "implements_method", iface_method);
         }
 
+        if group.min_arity < group.max_arity {
+            let (k, v) = encode_elixir_min_arity_entry(&sym_id, group.min_arity);
+            builder.add_import_alias(k, v);
+        }
+
         if group.is_delegate {
             if let Some(target_mod) = &group.delegate_target {
                 let target_fn = group.delegate_as.as_deref().unwrap_or(&group.ident);
@@ -610,9 +666,15 @@ fn extract_statements(
     }
 
     // Scan every clause's parameter patterns, guards, and body using the merged symbol ID.
-    for (group_idx, clause_node, mut clause_scope) in clause_scopes {
+    let shared_local_defs = Rc::clone(&scope.local_defs);
+    let enclosing_module = scope.enclosing_module.clone();
+    for (group_idx, clause_node, directive_snap) in clause_scopes {
         let sym_id = &group_sym_ids[group_idx];
-        // Refresh local_defs to include all definitions in the module (already in clause_scope from Pass 1).
+        let mut clause_scope = LexicalScope::from_snapshot(
+            enclosing_module.clone(),
+            Rc::clone(&shared_local_defs),
+            directive_snap,
+        );
         if let Some(head) = parse_def_head(clause_node, builder.source) {
             for param in head.param_nodes {
                 scan_expr(builder, param, sym_id, &mut clause_scope, 0);
@@ -679,7 +741,7 @@ fn handle_defmodule(
         is_test,
     );
 
-    let mut mod_scope = LexicalScope::new(Some(qname), is_test);
+    let mut mod_scope = LexicalScope::child_container(parent_scope, Some(qname), is_test);
     extract_statements(
         builder,
         &body_stmts,
@@ -721,7 +783,8 @@ fn handle_defprotocol(
         qname.clone(),
         parent_scope.is_test,
     );
-    let mut proto_scope = LexicalScope::new(Some(qname), parent_scope.is_test);
+    let mut proto_scope =
+        LexicalScope::child_container(parent_scope, Some(qname), parent_scope.is_test);
     extract_statements(
         builder,
         &body_stmts,
@@ -784,7 +847,8 @@ fn handle_defimpl(
     } else {
         None
     };
-    let mut impl_scope = LexicalScope::new(enclosing_for_impl, parent_scope.is_test);
+    let mut impl_scope =
+        LexicalScope::child_container(parent_scope, enclosing_for_impl, parent_scope.is_test);
     extract_statements(
         builder,
         &body_stmts,
@@ -1335,6 +1399,25 @@ fn scan_expr(
                     }
                     "identifier" => {
                         let fn_name = node_text(target, builder.source).trim();
+                        match fn_name {
+                            "alias" => {
+                                handle_alias(builder, node, from_id, scope);
+                                return;
+                            }
+                            "import" => {
+                                handle_import(builder, node, from_id, scope);
+                                return;
+                            }
+                            "require" => {
+                                handle_require(builder, node, from_id, scope);
+                                return;
+                            }
+                            "use" => {
+                                handle_use(builder, node, from_id, scope);
+                                return;
+                            }
+                            _ => {}
+                        }
                         if !fn_name.is_empty() && !is_ignored_local_call(fn_name) {
                             let resolved = scope.resolve_local_call(fn_name, arity);
                             builder.add_plain_ref(from_id, "calls", resolved);
@@ -1349,11 +1432,19 @@ fn scan_expr(
                     scan_expr(builder, arg, from_id, scope, 0);
                 }
                 if let Some(do_block) = find_do_block(node) {
-                    let mut cursor = do_block.walk();
-                    for child in do_block.named_children(&mut cursor) {
-                        scan_expr(builder, child, from_id, scope, 0);
-                    }
+                    scan_do_block(builder, do_block, from_id, scope);
                 }
+            }
+        }
+        "do_block" => {
+            scan_do_block(builder, node, from_id, scope);
+        }
+        "block" | "stab_clause" | "else_block" | "rescue_block" | "catch_block" | "after_block"
+        | "anonymous_function" => {
+            let mut block_scope = scope.clone();
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                scan_expr(builder, child, from_id, &mut block_scope, 0);
             }
         }
         "dot" => {
@@ -1397,6 +1488,27 @@ fn scan_expr(
             for child in node.named_children(&mut cursor) {
                 scan_expr(builder, child, from_id, scope, 0);
             }
+        }
+    }
+}
+
+fn scan_do_block(
+    builder: &mut FileBuilder<'_>,
+    do_block: Node<'_>,
+    from_id: &str,
+    outer_scope: &LexicalScope,
+) {
+    let mut main_scope = outer_scope.clone();
+    let mut cursor = do_block.walk();
+    for child in do_block.named_children(&mut cursor) {
+        if matches!(
+            child.kind(),
+            "else_block" | "rescue_block" | "catch_block" | "after_block"
+        ) {
+            let mut alt_scope = outer_scope.clone();
+            scan_expr(builder, child, from_id, &mut alt_scope, 0);
+        } else {
+            scan_expr(builder, child, from_id, &mut main_scope, 0);
         }
     }
 }

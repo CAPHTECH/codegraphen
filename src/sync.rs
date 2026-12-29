@@ -308,22 +308,54 @@ pub fn sync_repository_with_options(
         db.load_mod_path_aliases()?
     };
     let mut new_mod_path_aliases: Vec<(String, String, String)> = Vec::new();
+    let mut new_rust_path_aliases: Vec<(String, String, String)> = Vec::new();
+    let mut new_elixir_min_arities: BTreeMap<String, usize> = BTreeMap::new();
     for extracted in &parsed_files {
         for (mod_name, val) in &extracted.import_aliases {
             if let Some(target_rel) = val.strip_prefix("__path__:") {
-                new_mod_path_aliases.push((
+                let entry = (
                     extracted.rel_path.clone(),
                     mod_name.clone(),
                     target_rel.to_owned(),
+                );
+                new_rust_path_aliases.push(entry.clone());
+                new_mod_path_aliases.push(entry);
+            } else if let Some((sym_id, min_arity)) =
+                crate::analyzer::elixir_spec::decode_elixir_min_arity_entry(mod_name, val)
+            {
+                new_elixir_min_arities.insert(sym_id.to_owned(), min_arity);
+                new_mod_path_aliases.push((
+                    extracted.rel_path.clone(),
+                    mod_name.clone(),
+                    val.clone(),
                 ));
             }
         }
     }
     let existing_mod_alias_set: BTreeSet<&(String, String, String)> =
         existing_mod_aliases.iter().collect();
-    let has_new_mod_path_alias = new_mod_path_aliases
+    let has_new_mod_path_alias = new_rust_path_aliases
         .iter()
         .any(|a| !existing_mod_alias_set.contains(a));
+    let mut changed_elixir_arity_ids: BTreeSet<Id> = BTreeSet::new();
+    for (decl, key, val) in &existing_mod_aliases {
+        if !replaced_uris.contains(decl.as_str()) {
+            continue;
+        }
+        if let Some((sym_id, old_min)) =
+            crate::analyzer::elixir_spec::decode_elixir_min_arity_entry(key, val)
+        {
+            let narrowed_or_removed = match new_elixir_min_arities.get(sym_id) {
+                None => true,
+                Some(&new_min) => new_min > old_min,
+            };
+            if narrowed_or_removed {
+                if let Ok(id) = Id::new(sym_id) {
+                    changed_elixir_arity_ids.insert(id);
+                }
+            }
+        }
+    }
     let symbol_index = if is_fresh_build {
         build_symbol_index(
             &[],
@@ -435,6 +467,7 @@ pub fn sync_repository_with_options(
             replaced_uris: &replaced_uris,
             parsed_files: &parsed_files,
             doomed_cell_ids: &doomed_cell_ids,
+            changed_arity_cell_ids: &changed_elixir_arity_ids,
             accepted_pairs: &accepted_pairs,
             has_new_mod_path_alias,
         };

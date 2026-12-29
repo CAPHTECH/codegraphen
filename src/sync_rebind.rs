@@ -32,6 +32,7 @@ pub(crate) struct RebindContext<'a> {
     pub replaced_uris: &'a BTreeSet<&'a str>,
     pub parsed_files: &'a [ExtractedFile],
     pub doomed_cell_ids: &'a BTreeSet<Id>,
+    pub changed_arity_cell_ids: &'a BTreeSet<Id>,
     pub accepted_pairs: &'a BTreeSet<(String, String, String)>,
     pub has_new_mod_path_alias: bool,
 }
@@ -67,7 +68,11 @@ pub(crate) fn rebind_incremental_callers(
 
     let mut affected_callers = BTreeSet::new();
     let mut doomed_fallback_incs = Vec::new();
-    for doomed_id in ctx.doomed_cell_ids {
+    for doomed_id in ctx
+        .doomed_cell_ids
+        .iter()
+        .chain(ctx.changed_arity_cell_ids.iter())
+    {
         for inc in ctx.db.space_store().incident_edges(
             ctx.space_id,
             doomed_id,
@@ -80,7 +85,9 @@ pub(crate) fn rebind_incremental_callers(
                 let uri = inc_source_uri(&inc);
                 if real_caller(uri) {
                     affected_callers.insert(uri.to_owned());
-                    doomed_fallback_incs.push(inc);
+                    if ctx.doomed_cell_ids.contains(doomed_id) {
+                        doomed_fallback_incs.push(inc);
+                    }
                 }
             }
         }

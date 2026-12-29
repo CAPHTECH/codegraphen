@@ -6,9 +6,9 @@
 //! placeholders, and zero `.unwrap()` / `.expect()` calls.
 
 use crate::analyzer::elixir_spec::{
-    format_elixir_arity_name, format_exunit_test_name, is_elixir_test_path,
-    normalize_elixir_module_name, split_elixir_arity_name, ElixirExtractor, ELIXIR_EXTENSIONS,
-    ELIXIR_LANGUAGE_ID,
+    decode_elixir_min_arity_entry, encode_elixir_min_arity_entry, format_elixir_arity_name,
+    format_exunit_test_name, is_elixir_test_path, normalize_elixir_module_name,
+    split_elixir_arity_name, ElixirExtractor, ELIXIR_EXTENSIONS, ELIXIR_LANGUAGE_ID,
 };
 use crate::error::CodeGraphenError;
 use crate::model::{ExtractedFile, ExtractedSymbol, RelationTarget, SymbolKind};
@@ -136,6 +136,22 @@ pub fn contract_spec_helpers() {
     assert_eq!(
         format_exunit_test_name(Some("create/1"), "rejects empty"),
         "test:create/1: rejects empty"
+    );
+
+    let (k, v) = encode_elixir_min_arity_entry("sym:lib/a.ex:function:M::fetch/2", 1);
+    assert_eq!(
+        decode_elixir_min_arity_entry(&k, &v),
+        Some(("sym:lib/a.ex:function:M::fetch/2", 1))
+    );
+    assert_eq!(decode_elixir_min_arity_entry("other", &v), None);
+    assert_eq!(decode_elixir_min_arity_entry(&k, "1"), None);
+    assert_eq!(
+        decode_elixir_min_arity_entry(&k, "__elixir_min_arity__:abc"),
+        None
+    );
+    assert_eq!(
+        decode_elixir_min_arity_entry("__elixir_min_arity__:", &v),
+        None
     );
 }
 
@@ -297,6 +313,21 @@ end
 
     let bang = find_sym(&file, SymbolKind::Function, "MyApp::Client::bang!/0");
     assert_eq!(bang.name, "bang!/0");
+
+    // Declared default arity metadata is recorded only for functions with defaults.
+    let (fetch_key, fetch_val) = encode_elixir_min_arity_entry(&fetch.id, 1);
+    assert_eq!(
+        file.import_aliases.get(&fetch_key).map(String::as_str),
+        Some(fetch_val.as_str()),
+        "expected min_arity=1 entry for fetch/2 in {:?}",
+        file.import_aliases
+    );
+    let do_get = find_sym(&file, SymbolKind::Function, "MyApp::Client::do_get/2");
+    let (do_get_key, _) = encode_elixir_min_arity_entry(&do_get.id, 2);
+    assert!(
+        !file.import_aliases.contains_key(&do_get_key),
+        "must not emit min_arity entry for non-default function do_get/2"
+    );
 }
 
 /// Verifies `defmacro`, `defmacrop`, `defguard`, `defguardp`, and `defdelegate`.
@@ -477,6 +508,97 @@ end
     assert_no_ref(&file, &beta_run.id, "calls", "MyApp::Helpers::fmt/1");
     assert_has_ref(&file, &beta_run.id, "calls", "double/1");
     assert_no_ref(&file, &beta_run.id, "calls", "MyApp::MathOps::double/1");
+
+    // Nested module inherits parent directives without leaking its own to parent or siblings.
+    let nested_src = r#"defmodule MyApp.Parent do
+  alias MyApp.Accounts.User
+
+  defmodule Child do
+    alias MyApp.Internal.Secret
+
+    def go(x) do
+      User.create(x)
+      Secret.open(x)
+    end
+  end
+
+  defmodule Child2 do
+    def go(x) do
+      User.create(x)
+      Secret.open(x)
+    end
+  end
+
+  def parent_fn(id, ok) do
+    alias MyApp.Client, as: C
+    import MyApp.Helpers, only: [fmt: 1]
+    C.fetch(id)
+    fmt(id)
+    if ok do
+      alias MyApp.Hidden, as: H
+      H.go()
+    end
+    H.go()
+  end
+
+  def sibling_fn(id) do
+    C.fetch(id)
+    fmt(id)
+    Secret.open(id)
+  end
+end
+"#;
+    let nested = must_ok(
+        ext.extract_elixir_file("lib/nested.ex", nested_src),
+        "extract nested",
+    );
+    let child_go = find_sym(&nested, SymbolKind::Function, "MyApp::Parent::Child::go/1");
+    assert_has_ref(
+        &nested,
+        &child_go.id,
+        "calls",
+        "MyApp::Accounts::User::create/1",
+    );
+    assert_has_ref(
+        &nested,
+        &child_go.id,
+        "calls",
+        "MyApp::Internal::Secret::open/1",
+    );
+
+    let child2_go = find_sym(&nested, SymbolKind::Function, "MyApp::Parent::Child2::go/1");
+    assert_has_ref(
+        &nested,
+        &child2_go.id,
+        "calls",
+        "MyApp::Accounts::User::create/1",
+    );
+    assert_has_ref(&nested, &child2_go.id, "calls", "Secret::open/1");
+    assert_no_ref(
+        &nested,
+        &child2_go.id,
+        "calls",
+        "MyApp::Internal::Secret::open/1",
+    );
+
+    let parent_fn = find_sym(&nested, SymbolKind::Function, "MyApp::Parent::parent_fn/2");
+    assert_has_ref(&nested, &parent_fn.id, "calls", "MyApp::Client::fetch/1");
+    assert_has_ref(&nested, &parent_fn.id, "calls", "MyApp::Helpers::fmt/1");
+    assert_has_ref(&nested, &parent_fn.id, "calls", "MyApp::Hidden::go/0");
+    assert_has_ref(&nested, &parent_fn.id, "calls", "H::go/0");
+
+    let sibling_fn = find_sym(&nested, SymbolKind::Function, "MyApp::Parent::sibling_fn/1");
+    assert_has_ref(&nested, &sibling_fn.id, "calls", "C::fetch/1");
+    assert_no_ref(&nested, &sibling_fn.id, "calls", "MyApp::Client::fetch/1");
+    assert_has_ref(&nested, &sibling_fn.id, "calls", "fmt/1");
+    assert_no_ref(&nested, &sibling_fn.id, "calls", "MyApp::Helpers::fmt/1");
+    assert_has_ref(&nested, &sibling_fn.id, "calls", "Secret::open/1");
+    assert_no_ref(
+        &nested,
+        &sibling_fn.id,
+        "calls",
+        "MyApp::Internal::Secret::open/1",
+    );
 }
 
 /// Verifies `defprotocol`, `defimpl` (single and list `for:`), `@behaviour`, `@callback`,

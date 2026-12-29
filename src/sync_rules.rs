@@ -7,7 +7,7 @@ use crate::storage::is_test_rel_path;
 use crate::sync::{
     code_provenance, code_provenance_uri_only, compact_inc_id, UNRESOLVED_SOURCE_URI,
 };
-use crate::sync_qualified::{expand_leading_module_alias, is_external_stdlib_path};
+use crate::sync_qualified::{expand_leading_module_alias, is_external_stdlib_path_for_family};
 use crate::sync_resolve::{ResolveOutcome, SymbolIndex};
 use higher_graphen_core::{Confidence, Id, Provenance, SourceKind, SourceRef};
 use higher_graphen_structure::space::{Cell, Incidence, IncidenceOrientation};
@@ -467,7 +467,7 @@ fn is_known_stdlib_assoc_call(
         return false;
     };
     if let Some(aliased) = import_aliases.get(ty) {
-        if !is_external_stdlib_path(aliased) {
+        if !is_external_stdlib_path_for_family(aliased, "rust") {
             return false;
         }
     }
@@ -520,7 +520,7 @@ pub(crate) fn should_suppress_unresolved_stub(
     {
         return false;
     }
-    if is_external_stdlib_path(&expanded) {
+    if is_external_stdlib_path_for_family(&expanded, caller_fam) {
         return true;
     }
     if relation_type != "calls" {
@@ -555,7 +555,7 @@ pub(crate) fn should_suppress_unresolved_stub(
         if let Some(recv) = target.receiver_type_hint.as_deref() {
             let shadowed = import_aliases
                 .get(recv)
-                .is_some_and(|a| !is_external_stdlib_path(a));
+                .is_some_and(|a| !is_external_stdlib_path_for_family(a, caller_fam));
             if !shadowed
                 && matches!(
                     recv,

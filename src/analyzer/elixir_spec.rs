@@ -13,6 +13,10 @@ pub const ELIXIR_LANGUAGE_ID: &str = "elixir";
 /// File extensions handled by the Elixir analyzer (without leading dots).
 pub const ELIXIR_EXTENSIONS: &[&str] = &["ex", "exs"];
 
+/// Prefix used to encode declared Elixir default-argument minimum arities inside
+/// [`crate::model::ExtractedFile::import_aliases`] (and persisted in `mod_path_aliases`).
+pub const ELIXIR_MIN_ARITY_PREFIX: &str = "__elixir_min_arity__:";
+
 /// Reserved Elixir module attributes that are NOT emitted as [`crate::model::SymbolKind::Const`].
 pub const RESERVED_ELIXIR_ATTRIBUTES: &[&str] = &[
     "doc",
@@ -112,6 +116,31 @@ pub fn format_exunit_test_name(describe: Option<&str>, description: &str) -> Str
     }
 }
 
+/// Encodes a symbol's declared minimum accepted arity (for functions with default arguments)
+/// as a `(key, value)` pair suitable for storage in `ExtractedFile::import_aliases`.
+#[must_use]
+pub fn encode_elixir_min_arity_entry(sym_id: &str, min_arity: usize) -> (String, String) {
+    (
+        format!("{ELIXIR_MIN_ARITY_PREFIX}{sym_id}"),
+        format!("{ELIXIR_MIN_ARITY_PREFIX}{min_arity}"),
+    )
+}
+
+/// Decodes a `(key, value)` pair previously produced by [`encode_elixir_min_arity_entry`].
+///
+/// Returns `Some((sym_id, min_arity))` only when both `key` and `value` start with
+/// [`ELIXIR_MIN_ARITY_PREFIX`], `sym_id` is non-empty, and `min_arity` parses as a `usize`.
+#[must_use]
+pub fn decode_elixir_min_arity_entry<'a>(key: &'a str, val: &str) -> Option<(&'a str, usize)> {
+    let sym_id = key.strip_prefix(ELIXIR_MIN_ARITY_PREFIX)?;
+    let arity_str = val.strip_prefix(ELIXIR_MIN_ARITY_PREFIX)?;
+    if sym_id.is_empty() || arity_str.is_empty() || !arity_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let min_arity = arity_str.parse::<usize>().ok()?;
+    Some((sym_id, min_arity))
+}
+
 fn collapse_inline(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -155,6 +184,10 @@ fn collapse_inline(raw: &str) -> String {
 ///    - Distinct arities (`sum/1` vs `sum/2`) produce distinct symbols.
 ///    - **Default arguments**: `def fetch(url, opts \\ [])` has canonical symbol `fetch/2`;
 ///      local calls `fetch(url)` inside the same module bind directly to `<Mod>::fetch/2`.
+///      Whenever a merged definition has declared default arguments (`min_arity < max_arity`),
+///      it records `encode_elixir_min_arity_entry(&sym_id, min_arity)` in
+///      `ExtractedFile::import_aliases`; definitions with `min_arity == max_arity` MUST NOT
+///      emit this entry.
 ///    - `defdelegate foo(a, b), to: Target` defines `<Mod>::foo/2` and emits `calls` ->
 ///      `<ResolvedTarget>::foo/2`. With `as: :bar`, it emits `calls` -> `<ResolvedTarget>::bar/2`.
 /// 4. **Module attributes & Behaviours**:
@@ -175,7 +208,14 @@ fn collapse_inline(raw: &str) -> String {
 ///    - `use ExUnit.Case` (with or without options) marks the enclosing module and its
 ///      children `is_test = true`.
 ///    - **Lexical scoping**: Sibling `defmodule` blocks in the same file MUST NOT share
-///      aliases or imports.
+///      aliases or imports. Nested `defmodule` (and `defprotocol` / `defimpl`) inherit the
+///      parent scope's lexical `aliases`, `imported_functions`, and `unqualified_imports`
+///      visible at their declaration site, while keeping `local_defs` and subsequent
+///      sibling/parent mutations isolated. Directives (`alias`, `import`, `require`, `use`)
+///      inside function bodies, ExUnit `test` / `setup` blocks, and nested expression blocks
+///      (`do_block`, `stab_clause`, `block`, `after_block`, `else_block`, `rescue_block`,
+///      `catch_block`) take effect in statement order within that block and MUST NOT leak
+///      out to enclosing or subsequent functions/clauses.
 /// 6. **Calls, Pipes, Captures, `__MODULE__`, Struct Literals**:
 ///    - Remote call `Mod.fun(a, b)` expands leading alias segment(s) lexically (e.g.
 ///      `alias MyApp.Accounts` + `Accounts.User.create(x)` -> `MyApp::Accounts::User::create/1`),

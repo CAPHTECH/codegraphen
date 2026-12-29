@@ -3,7 +3,7 @@
 use crate::model::{ExtractedFile, SymbolKind, SymbolRefTarget};
 use crate::storage::{is_test_rel_path, IndexedFileRecord};
 use crate::sync_qualified::{
-    expand_leading_module_alias, filter_prod_candidates, is_external_stdlib_path,
+    expand_leading_module_alias, filter_prod_candidates, is_external_stdlib_path_for_family,
     is_stdlib_concrete_type, pick_best, pick_outcome,
 };
 use crate::sync_rules::{is_generic_method_name, language_family};
@@ -70,6 +70,7 @@ pub(crate) struct SymbolIndex {
     pub(crate) by_qualified: HashMap<String, Vec<usize>>,
     pub(crate) by_type_method: HashMap<String, HashMap<String, Vec<usize>>>,
     pub(crate) elixir_by_base_name: HashMap<String, Vec<usize>>,
+    pub(crate) elixir_min_arities: HashMap<String, usize>,
     pub(crate) workspace_crates: BTreeMap<String, Vec<String>>,
     pub(crate) non_empty_crate_roots: Vec<String>,
     pub(crate) manifest_dirs: BTreeSet<String>,
@@ -246,7 +247,7 @@ impl SymbolIndex {
         // 1. Honor file-local `use` / import aliases first (e.g. `use crate::alpha::compute as run_compute;`).
         if !target.is_method_call && !target.name.contains("::") {
             if let Some(aliased) = import_aliases.get(&target.name) {
-                if is_external_stdlib_path(aliased) {
+                if is_external_stdlib_path_for_family(aliased, caller_lang_family) {
                     return ResolveOutcome::Unresolved;
                 }
                 let outcome = self.resolve_qualified_path(
@@ -557,6 +558,7 @@ pub(crate) fn build_symbol_index(
         by_qualified: HashMap::new(),
         by_type_method: HashMap::new(),
         elixir_by_base_name: HashMap::new(),
+        elixir_min_arities: HashMap::new(),
         workspace_crates: BTreeMap::new(),
         non_empty_crate_roots: Vec::new(),
         manifest_dirs: BTreeSet::new(),
@@ -657,18 +659,30 @@ pub(crate) fn build_symbol_index(
                 .insert(mod_name.to_owned(), target_rel.to_owned());
         }
     };
+    let mut elixir_min_arities: HashMap<String, usize> = HashMap::new();
     for (decl, mod_name, target) in existing_mod_aliases {
         if !deleted_uris.contains(decl.as_str()) && !replaced_uris.contains(decl.as_str()) {
-            register_alias(decl, mod_name, target);
+            if let Some((sym_id, min_arity)) =
+                crate::analyzer::elixir_spec::decode_elixir_min_arity_entry(mod_name, target)
+            {
+                elixir_min_arities.insert(sym_id.to_owned(), min_arity);
+            } else {
+                register_alias(decl, mod_name, target);
+            }
         }
     }
     for file in parsed_files {
         for (mod_name, val) in &file.import_aliases {
             if let Some(target_rel) = val.strip_prefix("__path__:") {
                 register_alias(&file.rel_path, mod_name, target_rel);
+            } else if let Some((sym_id, min_arity)) =
+                crate::analyzer::elixir_spec::decode_elixir_min_arity_entry(mod_name, val)
+            {
+                elixir_min_arities.insert(sym_id.to_owned(), min_arity);
             }
         }
     }
+    index.elixir_min_arities = elixir_min_arities;
     index
 }
 
@@ -720,6 +734,7 @@ mod tests {
             by_qualified: HashMap::new(),
             by_type_method: HashMap::new(),
             elixir_by_base_name: HashMap::new(),
+            elixir_min_arities: HashMap::new(),
             workspace_crates: BTreeMap::new(),
             non_empty_crate_roots: Vec::new(),
             manifest_dirs: BTreeSet::new(),
@@ -760,6 +775,15 @@ mod tests {
             "function",
             "MyApp::Client::fetch/2",
         );
+        index
+            .elixir_min_arities
+            .insert(client_fetch_2.as_str().to_owned(), 1);
+        let _client_strict_2 = insert_ex(
+            &mut index,
+            "lib/my_app/client.ex",
+            "function",
+            "MyApp::Client::strict/2",
+        );
         let exact_1 = insert_ex(
             &mut index,
             "lib/my_app/exact.ex",
@@ -772,6 +796,16 @@ mod tests {
             "function",
             "MyApp::Exact::fetch/2",
         );
+        let rust_kernel_new = Id::new("sym:src/kernel.rs:method:Kernel::new").expect("id");
+        index.insert(SymbolEntry {
+            id: rust_kernel_new.clone(),
+            rel_path: "src/kernel.rs".to_owned(),
+            crate_root: String::new(),
+            cell_type: "code.method".to_owned(),
+            qualified_name: "Kernel::new".to_owned(),
+            is_test: false,
+            language_family: "rust",
+        });
 
         let no_aliases = BTreeMap::new();
         // Multi-segment disambiguation resolves strictly to Accounts::User::create/1.
@@ -786,19 +820,29 @@ mod tests {
             ResolveOutcome::Unique(id) => assert_eq!(id, acc_create),
             _ => panic!("expected unique MyApp::Accounts::User::create/1"),
         }
-        // Unindexed multi-segment namespace must NOT fall back to bare leaf `User`.
-        assert!(matches!(
-            index.resolve(
-                "calls",
-                "lib/my_app/service.ex",
-                "elixir",
-                false,
-                &SymbolRefTarget::plain("OtherApp::User::create/1"),
-                &no_aliases,
-            ),
-            ResolveOutcome::Unresolved
-        ));
-        // Default-arg fallback binds fetch/1 -> fetch/2 when fetch/1 does not exist.
+        // Suffix-only module names MUST NOT match full Elixir owner paths.
+        for wrong in [
+            "Accounts::User::create/1",
+            "User::create/1",
+            "OtherApp::User::create/1",
+            "Client::fetch/1",
+        ] {
+            assert!(
+                matches!(
+                    index.resolve(
+                        "calls",
+                        "lib/my_app/service.ex",
+                        "elixir",
+                        false,
+                        &SymbolRefTarget::plain(wrong),
+                        &no_aliases,
+                    ),
+                    ResolveOutcome::Unresolved
+                ),
+                "suffix/unindexed module name {wrong} must not resolve"
+            );
+        }
+        // Default-arg fallback binds fetch/1 -> fetch/2 when min_arity=1 is declared.
         match index.resolve(
             "calls",
             "lib/my_app/service.ex",
@@ -810,6 +854,29 @@ mod tests {
             ResolveOutcome::Unique(id) => assert_eq!(id, client_fetch_2),
             _ => panic!("expected default-arg fallback to MyApp::Client::fetch/2"),
         }
+        // Higher-arity definition WITHOUT declared default args must NOT match fewer args.
+        assert!(matches!(
+            index.resolve(
+                "calls",
+                "lib/my_app/service.ex",
+                "elixir",
+                false,
+                &SymbolRefTarget::plain("MyApp::Client::strict/1"),
+                &no_aliases,
+            ),
+            ResolveOutcome::Unresolved
+        ));
+        assert!(matches!(
+            index.resolve(
+                "calls",
+                "lib/my_app/service.ex",
+                "elixir",
+                false,
+                &SymbolRefTarget::plain("strict/1"),
+                &no_aliases,
+            ),
+            ResolveOutcome::Unresolved
+        ));
         // Exact arity match takes priority over higher-arity definition.
         match index.resolve(
             "calls",
@@ -822,5 +889,22 @@ mod tests {
             ResolveOutcome::Unique(id) => assert_eq!(id, exact_1),
             _ => panic!("expected exact match MyApp::Exact::fetch/1"),
         }
+        // Rust user-defined `Kernel::new` is NOT suppressed, while Elixir `Kernel::is_nil/1` is.
+        match index.resolve(
+            "calls",
+            "src/main.rs",
+            "rust",
+            false,
+            &SymbolRefTarget::plain("Kernel::new"),
+            &no_aliases,
+        ) {
+            ResolveOutcome::Unique(id) => assert_eq!(id, rust_kernel_new),
+            _ => panic!("expected Rust Kernel::new to resolve cleanly"),
+        }
+        assert!(is_external_stdlib_path_for_family(
+            "Kernel::is_nil/1",
+            "elixir"
+        ));
+        assert!(!is_external_stdlib_path_for_family("Kernel::new", "rust"));
     }
 }

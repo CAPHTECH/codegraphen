@@ -809,9 +809,12 @@ end
   defp sum([h | t], acc), do: sum(t, h + acc)
 
   def fetch(id, opts \\ []) do
+    # _old = System.get_env("OLD_COMMENTED_KEY")
     _env = System.get_env("MY_APP_API_KEY")
     {id, opts}
   end
+
+  def strict(id, opts), do: {id, opts}
 
   def load(id), do: fetch(id)
 
@@ -840,6 +843,10 @@ end
 
   def load_user(id) do
     User.fetch(id)
+  end
+
+  def bad_strict_call(id) do
+    User.strict(id)
   end
 
   def capture_ref do
@@ -1006,13 +1013,91 @@ end
         "expected ExUnit test in callers: {all_callers:?}"
     );
 
-    // Environment boundary extraction picks up System.get_env("MY_APP_API_KEY").
+    // Environment boundary extraction picks up System.get_env("MY_APP_API_KEY")
+    // and ignores commented-out `# _old = System.get_env("OLD_COMMENTED_KEY")`.
     let env_hits = q
         .search("MY_APP_API_KEY", None, None, false, 10)
         .expect("search env boundary");
     assert!(
         env_hits.iter().any(|h| h.label.contains("MY_APP_API_KEY")),
         "expected MY_APP_API_KEY env boundary cell in {env_hits:?}"
+    );
+    let old_env_hits = q
+        .search("OLD_COMMENTED_KEY", None, None, false, 10)
+        .expect("search commented env boundary");
+    assert!(
+        old_env_hits.is_empty(),
+        "commented-out env key must not be indexed: {old_env_hits:?}"
+    );
+
+    // Calling User.strict(id) without declared defaults must NOT resolve to User::strict/2.
+    let strict_callees = q
+        .callees(
+            "sym:lib/my_app/service.ex:function:MyApp::Service::bad_strict_call/1",
+            "calls",
+            1,
+            false,
+        )
+        .expect("bad_strict_call callees");
+    assert!(
+        !strict_callees
+            .iter()
+            .any(|n| n.label == "MyApp::Accounts::User::strict/2"),
+        "strict/2 without defaults must not bind from strict/1: {strict_callees:?}"
+    );
+
+    // Incremental sync touching only service.ex preserves User.fetch/1 -> User::fetch/2
+    // via persisted min_arity metadata in SQLite mod_path_aliases.
+    write(
+        &repo,
+        "lib/my_app/service.ex",
+        r#"defmodule MyApp.Service do
+  alias MyApp.Accounts.User
+
+  def register(attrs) do
+    attrs
+    |> User.create()
+  end
+
+  def load_user(id) do
+    User.fetch(id)
+  end
+
+  def load_user_again(id) do
+    User.fetch(id)
+  end
+
+  def bad_strict_call(id) do
+    User.strict(id)
+  end
+
+  def capture_ref do
+    &User.create/1
+  end
+end
+
+defimpl MyApp.Serializable, for: MyApp.Accounts.User do
+  def serialize(user), do: user.name
+end
+"#,
+    );
+    let inc = sync_repository(&repo, &db, &registry).expect("incremental sync elixir");
+    assert_eq!(inc.files_modified, 1);
+    assert_eq!(inc.files_unchanged, 4);
+    let q_inc = CodeGraphQuery::open(&db).expect("reopen query after incremental sync");
+    let inc_load_callees = q_inc
+        .callees(
+            "sym:lib/my_app/service.ex:function:MyApp::Service::load_user_again/1",
+            "calls",
+            1,
+            false,
+        )
+        .expect("load_user_again callees");
+    assert!(
+        inc_load_callees
+            .iter()
+            .any(|n| n.label == "MyApp::Accounts::User::fetch/2"),
+        "expected persisted default-arg fallback after incremental sync: {inc_load_callees:?}"
     );
 
     let _ = fs::remove_dir_all(dir);

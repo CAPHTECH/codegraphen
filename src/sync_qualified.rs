@@ -17,7 +17,7 @@ impl SymbolIndex {
         caller_lang_family: &str,
         caller_is_test: bool,
     ) -> ResolveOutcome {
-        if is_external_stdlib_path(raw_path) {
+        if is_external_stdlib_path_for_family(raw_path, caller_lang_family) {
             return ResolveOutcome::Unresolved;
         }
         let short = raw_path.rsplit("::").next().unwrap_or(raw_path);
@@ -29,6 +29,23 @@ impl SymbolIndex {
             let is_case_e = !raw_path.starts_with("__path__:")
                 && !matches!(first_seg, "self" | "super" | "crate")
                 && !self.workspace_crates.contains_key(first_seg);
+            if caller_lang_family == "elixir" && is_case_e {
+                let exact: Vec<&SymbolEntry> = self
+                    .by_qualified
+                    .get(raw_path)
+                    .map(|idxs| {
+                        idxs.iter()
+                            .map(|&i| &self.entries[i])
+                            .filter(|e| e.language_family == "elixir" && is_callable(&e.cell_type))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !exact.is_empty() {
+                    return pick_outcome(&exact, caller_rel_path, caller_is_test);
+                }
+                let fallback = self.elixir_default_arg_type_candidates(mod_prefix, short);
+                return pick_outcome(&fallback, caller_rel_path, caller_is_test);
+            }
             if is_case_e
                 && last_seg
                     .chars()
@@ -48,23 +65,6 @@ impl SymbolIndex {
                     if !exact_mod_typed.is_empty() {
                         return pick_outcome(&exact_mod_typed, caller_rel_path, caller_is_test);
                     }
-                }
-                if caller_lang_family == "elixir" {
-                    if !mod_prefix.contains("::") {
-                        let exact_typed = self.callable_type_method_candidates(
-                            mod_prefix,
-                            short,
-                            caller_crate_root,
-                            caller_lang_family,
-                            caller_is_test,
-                            false,
-                        );
-                        if !exact_typed.is_empty() {
-                            return pick_outcome(&exact_typed, caller_rel_path, caller_is_test);
-                        }
-                    }
-                    let fallback = self.elixir_default_arg_type_candidates(mod_prefix, short);
-                    return pick_outcome(&fallback, caller_rel_path, caller_is_test);
                 }
                 let typed = self.callable_type_method_candidates(
                     last_seg,
@@ -541,8 +541,14 @@ impl SymbolIndex {
                     return false;
                 };
                 def_base == base
-                    && def_arity > call_arity
-                    && e.matches_type_method(mod_prefix, def_short)
+                    && e.qualified_name
+                        .strip_suffix(def_short)
+                        .and_then(|s| s.strip_suffix("::"))
+                        == Some(mod_prefix)
+                    && self
+                        .elixir_min_arities
+                        .get(e.id.as_str())
+                        .is_some_and(|&min_a| call_arity >= min_a && call_arity < def_arity)
             })
             .collect()
     }
@@ -569,8 +575,15 @@ impl SymbolIndex {
                     .rsplit("::")
                     .next()
                     .unwrap_or(&e.qualified_name);
-                crate::analyzer::elixir_spec::split_elixir_arity_name(def_short)
-                    .is_some_and(|(def_base, def_arity)| def_base == base && def_arity > call_arity)
+                crate::analyzer::elixir_spec::split_elixir_arity_name(def_short).is_some_and(
+                    |(def_base, def_arity)| {
+                        def_base == base
+                            && self
+                                .elixir_min_arities
+                                .get(e.id.as_str())
+                                .is_some_and(|&min_a| call_arity >= min_a && call_arity < def_arity)
+                    },
+                )
             })
             .collect()
     }
@@ -600,12 +613,23 @@ impl SymbolIndex {
 
 pub(crate) fn is_external_stdlib_path(path: &str) -> bool {
     let p = path.trim_start_matches("::");
-    matches!(p, "std" | "core" | "alloc" | "Kernel")
+    matches!(p, "std" | "core" | "alloc")
         || p.starts_with("std::")
         || p.starts_with("core::")
         || p.starts_with("alloc::")
-        || p.starts_with("Kernel::")
-        || p.starts_with("Elixir::Kernel::")
+}
+
+pub(crate) fn is_external_stdlib_path_for_family(path: &str, lang_family: &str) -> bool {
+    if is_external_stdlib_path(path) {
+        return true;
+    }
+    if lang_family == "elixir" {
+        let p = path.trim_start_matches("::");
+        return matches!(p, "Kernel" | "Elixir::Kernel")
+            || p.starts_with("Kernel::")
+            || p.starts_with("Elixir::Kernel::");
+    }
+    false
 }
 
 pub(crate) fn is_stdlib_concrete_type(ty: &str) -> bool {
