@@ -1100,5 +1100,65 @@ end
         "expected persisted default-arg fallback after incremental sync: {inc_load_callees:?}"
     );
 
+    // Struct literal and defimpl target references resolve to the struct cell (non-callable).
+    let file_ctx = q_inc
+        .context("file:lib/my_app/service.ex", false, false)
+        .expect("service file context");
+    assert!(
+        file_ctx.outgoing.iter().any(|e| {
+            e.relation_type == "references" && e.peer_label == "MyApp::Accounts::User"
+        }),
+        "expected defimpl reference to MyApp::Accounts::User struct in {:?}",
+        file_ctx.outgoing
+    );
+
+    // Incremental sync adding a default argument to an existing strict/2 rebinds
+    // the unchanged caller Service.bad_strict_call/1 -> User::strict/2.
+    write(
+        &repo,
+        "lib/my_app/accounts/user.ex",
+        r#"defmodule MyApp.Accounts.User do
+  @behaviour MyApp.Storage
+  defstruct [:id, :name]
+
+  def create(attrs) do
+    attrs |> sum()
+  end
+
+  def sum(items), do: sum(items, 0)
+  defp sum([], acc), do: acc
+  defp sum([h | t], acc), do: sum(t, h + acc)
+
+  def fetch(id, opts \\ []) do
+    # _old = System.get_env("OLD_COMMENTED_KEY")
+    _env = System.get_env("MY_APP_API_KEY")
+    {id, opts}
+  end
+
+  def strict(id, opts \\ []), do: {id, opts}
+
+  def load(id), do: fetch(id)
+
+  defdelegate lookup(id), to: __MODULE__, as: :fetch
+end
+"#,
+    );
+    sync_repository(&repo, &db, &registry).expect("sync after adding default arg");
+    let q_widened = CodeGraphQuery::open(&db).expect("reopen query after default arg widened");
+    let widened_callees = q_widened
+        .callees(
+            "sym:lib/my_app/service.ex:function:MyApp::Service::bad_strict_call/1",
+            "calls",
+            1,
+            false,
+        )
+        .expect("widened bad_strict_call callees");
+    assert!(
+        widened_callees
+            .iter()
+            .any(|n| n.label == "MyApp::Accounts::User::strict/2"),
+        "expected unchanged caller to rebind after default arg added: {widened_callees:?}"
+    );
+
     let _ = fs::remove_dir_all(dir);
 }

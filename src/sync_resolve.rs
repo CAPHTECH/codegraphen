@@ -245,6 +245,43 @@ impl SymbolIndex {
         is_reference: bool,
     ) -> ResolveOutcome {
         // 1. Honor file-local `use` / import aliases first (e.g. `use crate::alpha::compute as run_compute;`).
+        if caller_lang_family == "elixir"
+            && is_reference
+            && crate::analyzer::elixir_spec::split_elixir_arity_name(&target.name).is_none()
+        {
+            let expanded = if target.name.contains("::") {
+                expand_leading_module_alias(&target.name, import_aliases)
+            } else {
+                import_aliases
+                    .get(&target.name)
+                    .cloned()
+                    .unwrap_or_else(|| target.name.clone())
+            };
+            if is_external_stdlib_path_for_family(&expanded, caller_lang_family) {
+                return ResolveOutcome::Unresolved;
+            }
+            let exact: Vec<&SymbolEntry> = self
+                .by_qualified
+                .get(&expanded)
+                .map(|idxs| {
+                    idxs.iter()
+                        .map(|&i| &self.entries[i])
+                        .filter(|e| {
+                            e.language_family == "elixir"
+                                && matches!(
+                                    e.cell_type.as_str(),
+                                    "code.module"
+                                        | "code.struct"
+                                        | "code.interface"
+                                        | "code.type_alias"
+                                )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            return pick_outcome(&exact, caller_rel_path, caller_is_test);
+        }
+
         if !target.is_method_call && !target.name.contains("::") {
             if let Some(aliased) = import_aliases.get(&target.name) {
                 if is_external_stdlib_path_for_family(aliased, caller_lang_family) {

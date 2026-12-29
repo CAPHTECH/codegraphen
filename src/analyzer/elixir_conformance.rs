@@ -412,6 +412,45 @@ end
     );
     assert_has_ref(&file, &run.id, "calls", "MyApp::Pipeline::finalize/1");
 
+    // `do`-blocks count as the final keyword argument without double-counting inline keywords.
+    let do_src = r#"defmodule MyApp.Tx do
+  def run(id) do
+    MyApp.Repo.transaction do
+      id
+    end
+    MyApp.Repo.transaction(timeout: 5000) do
+      id
+    end
+    MyApp.Repo.with_lock(id) do
+      id
+    end
+  end
+
+  def send(msg), do: msg
+  def call_local_send(pid, msg) do
+    send(msg)
+    send(pid, msg)
+  end
+end
+"#;
+    let do_file = must_ok(
+        ext.extract_elixir_file("lib/tx.ex", do_src),
+        "extract do blocks",
+    );
+    let tx_run = find_sym(&do_file, SymbolKind::Function, "MyApp::Tx::run/1");
+    assert_has_ref(&do_file, &tx_run.id, "calls", "MyApp::Repo::transaction/1");
+    assert_no_ref(&do_file, &tx_run.id, "calls", "MyApp::Repo::transaction/0");
+    assert_no_ref(&do_file, &tx_run.id, "calls", "MyApp::Repo::transaction/2");
+    assert_has_ref(&do_file, &tx_run.id, "calls", "MyApp::Repo::with_lock/2");
+
+    let send_caller = find_sym(
+        &do_file,
+        SymbolKind::Function,
+        "MyApp::Tx::call_local_send/2",
+    );
+    assert_has_ref(&do_file, &send_caller.id, "calls", "MyApp::Tx::send/1");
+    assert_no_ref(&do_file, &send_caller.id, "calls", "send/2");
+
     let caps = find_sym(&file, SymbolKind::Function, "MyApp::Pipeline::captures/0");
     assert_has_ref(
         &file,
@@ -599,6 +638,24 @@ end
         "calls",
         "MyApp::Internal::Secret::open/1",
     );
+
+    // Nested defmodule implicitly aliases itself in its enclosing module.
+    let implicit_src = r#"defmodule MyApp.Outer do
+  defmodule Inner do
+    def run, do: :ok
+  end
+
+  def invoke do
+    Inner.run()
+  end
+end
+"#;
+    let implicit = must_ok(
+        ext.extract_elixir_file("lib/implicit.ex", implicit_src),
+        "extract implicit alias",
+    );
+    let invoke = find_sym(&implicit, SymbolKind::Function, "MyApp::Outer::invoke/0");
+    assert_has_ref(&implicit, &invoke.id, "calls", "MyApp::Outer::Inner::run/0");
 }
 
 /// Verifies `defprotocol`, `defimpl` (single and list `for:`), `@behaviour`, `@callback`,
@@ -609,7 +666,8 @@ pub fn contract_protocols_impls_behaviours_and_attributes<E: ElixirExtractor>(ex
 end
 
 defimpl MyApp.Serializable, for: MyApp.Item do
-  def serialize(item), do: item.name
+  def serialize(item), do: helper(item)
+  defp helper(item), do: item.name
 end
 
 defimpl MyApp.Serializable, for: [Integer, Float] do
@@ -656,6 +714,13 @@ end
         "implements_method",
         "MyApp::Serializable::serialize/1",
     );
+    assert_has_ref(
+        &file,
+        &impl_fn.id,
+        "calls",
+        "MyApp::Item[MyApp.Serializable]::helper/1",
+    );
+    assert_no_ref(&file, &impl_fn.id, "calls", "MyApp::Item::helper/1");
     let file_id = format!("file:{}", file.rel_path);
     assert_has_ref(&file, &file_id, "implements", "MyApp::Serializable");
     assert_has_ref(&file, &file_id, "references", "MyApp::Item");
@@ -697,11 +762,14 @@ pub fn contract_exunit_tests_and_describe_blocks<E: ElixirExtractor>(ext: &E) {
   alias MyApp.Service
 
   setup do
+    alias MyApp.SetupOnly, as: S
+    S.init()
     Service.reset()
     :ok
   end
 
   test "runs standalone" do
+    S.init()
     assert Service.ping() == :pong
   end
 
@@ -721,6 +789,7 @@ end
     let test_mod = find_sym(&file, SymbolKind::Module, "MyApp::ServiceTest");
     assert!(test_mod.is_test);
     assert_has_ref(&file, &test_mod.id, "imports", "ExUnit::Case");
+    assert_has_ref(&file, &test_mod.id, "calls", "MyApp::SetupOnly::init/0");
     assert_has_ref(&file, &test_mod.id, "calls", "MyApp::Service::reset/0");
 
     let standalone = find_sym(
@@ -730,6 +799,8 @@ end
     );
     assert!(standalone.is_test);
     assert_eq!(standalone.name, "test:runs standalone");
+    assert_has_ref(&file, &standalone.id, "calls", "S::init/0");
+    assert_no_ref(&file, &standalone.id, "calls", "MyApp::SetupOnly::init/0");
     assert_has_ref(&file, &standalone.id, "calls", "MyApp::Service::ping/0");
     assert_no_ref(&file, &standalone.id, "calls", "assert/1");
 

@@ -33,6 +33,7 @@ pub(crate) struct RebindContext<'a> {
     pub parsed_files: &'a [ExtractedFile],
     pub doomed_cell_ids: &'a BTreeSet<Id>,
     pub changed_arity_cell_ids: &'a BTreeSet<Id>,
+    pub widened_elixir_arity_names: &'a BTreeSet<String>,
     pub accepted_pairs: &'a BTreeSet<(String, String, String)>,
     pub has_new_mod_path_alias: bool,
 }
@@ -57,6 +58,10 @@ pub(crate) fn rebind_incremental_callers(
                 }
             }
         }
+    }
+
+    for widened in ctx.widened_elixir_arity_names {
+        added_short_names.insert(widened.as_str());
     }
 
     let real_caller = |uri: &str| {

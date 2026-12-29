@@ -338,6 +338,7 @@ pub fn sync_repository_with_options(
         .iter()
         .any(|a| !existing_mod_alias_set.contains(a));
     let mut changed_elixir_arity_ids: BTreeSet<Id> = BTreeSet::new();
+    let mut old_elixir_min_arities: BTreeMap<String, usize> = BTreeMap::new();
     for (decl, key, val) in &existing_mod_aliases {
         if !replaced_uris.contains(decl.as_str()) {
             continue;
@@ -345,6 +346,7 @@ pub fn sync_repository_with_options(
         if let Some((sym_id, old_min)) =
             crate::analyzer::elixir_spec::decode_elixir_min_arity_entry(key, val)
         {
+            old_elixir_min_arities.insert(sym_id.to_owned(), old_min);
             let narrowed_or_removed = match new_elixir_min_arities.get(sym_id) {
                 None => true,
                 Some(&new_min) => new_min > old_min,
@@ -352,6 +354,30 @@ pub fn sync_repository_with_options(
             if narrowed_or_removed {
                 if let Ok(id) = Id::new(sym_id) {
                     changed_elixir_arity_ids.insert(id);
+                }
+            }
+        }
+    }
+    let mut widened_elixir_arity_names: BTreeSet<String> = BTreeSet::new();
+    let sym_name_by_id: BTreeMap<&str, &str> = parsed_files
+        .iter()
+        .flat_map(|f| f.symbols.iter().map(|s| (s.id.as_str(), s.name.as_str())))
+        .collect();
+    for (sym_id, &new_min) in &new_elixir_min_arities {
+        if let Some(def_short) = sym_name_by_id.get(sym_id.as_str()) {
+            if let Some((base, max_arity)) =
+                crate::analyzer::elixir_spec::split_elixir_arity_name(def_short)
+            {
+                let upper = old_elixir_min_arities
+                    .get(sym_id)
+                    .copied()
+                    .unwrap_or(max_arity);
+                if new_min < upper {
+                    for arity in new_min..upper {
+                        widened_elixir_arity_names.insert(
+                            crate::analyzer::elixir_spec::format_elixir_arity_name(base, arity),
+                        );
+                    }
                 }
             }
         }
@@ -468,6 +494,7 @@ pub fn sync_repository_with_options(
             parsed_files: &parsed_files,
             doomed_cell_ids: &doomed_cell_ids,
             changed_arity_cell_ids: &changed_elixir_arity_ids,
+            widened_elixir_arity_names: &widened_elixir_arity_names,
             accepted_pairs: &accepted_pairs,
             has_new_mod_path_alias,
         };

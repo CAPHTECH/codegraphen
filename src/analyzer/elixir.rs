@@ -210,6 +210,14 @@ impl LexicalScope {
         }
     }
 
+    fn has_local_def(&self, name: &str, arity: usize) -> bool {
+        self.enclosing_module.is_some()
+            && self.local_defs.get(name).is_some_and(|defs| {
+                defs.iter()
+                    .any(|d| d.min_arity <= arity && arity <= d.max_arity)
+            })
+    }
+
     fn resolve_local_call(&self, name: &str, arity: usize) -> String {
         if let (Some(enclosing), Some(defs)) = (&self.enclosing_module, self.local_defs.get(name)) {
             if let Some(exact) = defs.iter().find(|d| d.max_arity == arity) {
@@ -553,8 +561,9 @@ fn extract_statements(
                     }
                     "setup" | "setup_all" => {
                         let body = collect_call_body_nodes(*stmt, builder.source);
+                        let mut setup_scope = scope.clone();
                         for b in body {
-                            scan_expr(builder, b, owner_id, scope, 0);
+                            scan_expr(builder, b, owner_id, &mut setup_scope, 0);
                         }
                     }
                     k if is_def_keyword(k) => {
@@ -708,7 +717,7 @@ fn handle_defmodule(
     builder: &mut FileBuilder<'_>,
     call_node: Node<'_>,
     owner_id: &str,
-    parent_scope: &LexicalScope,
+    parent_scope: &mut LexicalScope,
 ) {
     let args = call_positional_args(call_node);
     let Some(name_node) = args.first() else {
@@ -724,6 +733,13 @@ fn handle_defmodule(
         .unwrap_or(raw_name.as_str())
         .to_owned();
     let qname = qualify(parent_scope.enclosing_module.as_deref(), &raw_name);
+    if let Some(parent_mod) = &parent_scope.enclosing_module {
+        if let Some(first_seg) = raw_name.split("::").next() {
+            if !first_seg.is_empty() {
+                parent_scope.add_alias(first_seg.to_owned(), format!("{parent_mod}::{first_seg}"));
+            }
+        }
+    }
     let body_stmts = collect_module_statements(call_node, builder.source);
 
     let sym_kind = if is_struct_or_exception_decl(&body_stmts, builder.source) {
@@ -842,13 +858,11 @@ fn handle_defimpl(
     };
 
     let body_stmts = collect_module_statements(call_node, builder.source);
-    let enclosing_for_impl = if targets.len() == 1 {
-        targets.first().cloned()
-    } else {
-        None
-    };
-    let mut impl_scope =
-        LexicalScope::child_container(parent_scope, enclosing_for_impl, parent_scope.is_test);
+    let mut impl_scope = LexicalScope::child_container(
+        parent_scope,
+        Some(impl_ctx.scope_prefix.clone()),
+        parent_scope.is_test,
+    );
     extract_statements(
         builder,
         &body_stmts,
@@ -1368,7 +1382,10 @@ fn scan_expr(
         "call" => {
             if let Some(target) = node.child_by_field_name("target") {
                 let args = call_positional_args(node);
-                let arity = args.len() + piped_extra_arity;
+                let do_block = find_do_block(node);
+                let has_trailing_keywords = args.last().is_some_and(|n| n.kind() == "keywords");
+                let do_extra_arity = usize::from(do_block.is_some() && !has_trailing_keywords);
+                let arity = args.len() + piped_extra_arity + do_extra_arity;
 
                 match target.kind() {
                     "dot" => {
@@ -1418,7 +1435,13 @@ fn scan_expr(
                             }
                             _ => {}
                         }
-                        if !fn_name.is_empty() && !is_ignored_local_call(fn_name) {
+                        let is_local_or_explicit_import = scope.has_local_def(fn_name, arity)
+                            || scope
+                                .imported_functions
+                                .contains_key(&(fn_name.to_owned(), arity));
+                        if !fn_name.is_empty()
+                            && (is_local_or_explicit_import || !is_ignored_local_call(fn_name))
+                        {
                             let resolved = scope.resolve_local_call(fn_name, arity);
                             builder.add_plain_ref(from_id, "calls", resolved);
                         }
@@ -1431,7 +1454,7 @@ fn scan_expr(
                 for arg in args {
                     scan_expr(builder, arg, from_id, scope, 0);
                 }
-                if let Some(do_block) = find_do_block(node) {
+                if let Some(do_block) = do_block {
                     scan_do_block(builder, do_block, from_id, scope);
                 }
             }
