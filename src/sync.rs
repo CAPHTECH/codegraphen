@@ -347,7 +347,7 @@ pub fn sync_repository_with_options(
     let has_new_mod_path_alias = new_rust_path_aliases
         .iter()
         .any(|a| !existing_mod_alias_set.contains(a));
-    let mut changed_elixir_arity_ids: BTreeSet<Id> = BTreeSet::new();
+    let mut changed_meta_cell_ids: BTreeSet<Id> = BTreeSet::new();
     let mut old_elixir_min_arities: BTreeMap<String, usize> = BTreeMap::new();
     let mut old_elixir_macros: BTreeSet<String> = BTreeSet::new();
     for (decl, key, val) in &existing_mod_aliases {
@@ -364,7 +364,7 @@ pub fn sync_repository_with_options(
             };
             if narrowed_or_removed {
                 if let Ok(id) = Id::new(sym_id) {
-                    changed_elixir_arity_ids.insert(id);
+                    changed_meta_cell_ids.insert(id);
                 }
             }
         } else if let Some(sym_id) =
@@ -380,7 +380,7 @@ pub fn sync_repository_with_options(
         .collect();
     for sym_id in old_elixir_macros.symmetric_difference(&new_elixir_macros) {
         if let Ok(id) = Id::new(sym_id) {
-            changed_elixir_arity_ids.insert(id);
+            changed_meta_cell_ids.insert(id);
         }
         if let Some(def_short) = sym_name_by_id.get(sym_id.as_str()) {
             widened_elixir_arity_names.insert((*def_short).to_owned());
@@ -423,28 +423,84 @@ pub fn sync_repository_with_options(
             }
         }
     }
-    let symbol_index = if is_fresh_build {
-        build_symbol_index(
-            &[],
-            &existing_files,
-            &deleted_set,
-            &replaced_uris,
-            &parsed_files,
-            workspace_crates,
-            &existing_mod_aliases,
+    let (symbol_index, old_is_test_by_id) = if is_fresh_build {
+        (
+            build_symbol_index(
+                &[],
+                &existing_files,
+                &deleted_set,
+                &replaced_uris,
+                &parsed_files,
+                workspace_crates,
+                &existing_mod_aliases,
+            ),
+            BTreeMap::new(),
         )
     } else {
         let rows = db.load_symbol_index_rows(&space_id)?;
-        build_symbol_index(
-            &rows,
-            &existing_files,
-            &deleted_set,
-            &replaced_uris,
-            &parsed_files,
-            workspace_crates,
-            &existing_mod_aliases,
+        let old_tests: BTreeMap<String, bool> = rows
+            .iter()
+            .filter(|r| replaced_uris.contains(r.source_uri.as_str()))
+            .map(|r| {
+                (
+                    r.cell_id.clone(),
+                    r.is_test || crate::storage::is_test_rel_path(&r.source_uri),
+                )
+            })
+            .collect();
+        (
+            build_symbol_index(
+                &rows,
+                &existing_files,
+                &deleted_set,
+                &replaced_uris,
+                &parsed_files,
+                workspace_crates,
+                &existing_mod_aliases,
+            ),
+            old_tests,
         )
     };
+    if !old_is_test_by_id.is_empty() {
+        for file in &parsed_files {
+            let is_elixir = file.language == "elixir";
+            for sym in &file.symbols {
+                if sym.kind == crate::model::SymbolKind::File {
+                    continue;
+                }
+                if old_is_test_by_id
+                    .get(&sym.id)
+                    .is_some_and(|&old_test| old_test != sym.is_test)
+                {
+                    if let Ok(id) = Id::new(sym.id.as_str()) {
+                        changed_meta_cell_ids.insert(id);
+                    }
+                    if is_elixir {
+                        if let Some((base, max_arity)) =
+                            crate::analyzer::elixir_spec::split_elixir_arity_name(&sym.name)
+                        {
+                            let min_a = match (
+                                old_elixir_min_arities.get(&sym.id),
+                                new_elixir_min_arities.get(&sym.id),
+                            ) {
+                                (Some(&o), Some(&n)) => o.min(n),
+                                (Some(&o), None) => o,
+                                (None, Some(&n)) => n,
+                                (None, None) => max_arity,
+                            };
+                            for arity in min_a..max_arity {
+                                widened_elixir_arity_names.insert(
+                                    crate::analyzer::elixir_spec::format_elixir_arity_name(
+                                        base, arity,
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let mut drop_inc_ids = BTreeSet::new();
     let mut existing_changed_cells = Vec::new();
@@ -534,7 +590,7 @@ pub fn sync_repository_with_options(
             replaced_uris: &replaced_uris,
             parsed_files: &parsed_files,
             doomed_cell_ids: &doomed_cell_ids,
-            changed_arity_cell_ids: &changed_elixir_arity_ids,
+            changed_meta_cell_ids: &changed_meta_cell_ids,
             widened_elixir_arity_names: &widened_elixir_arity_names,
             accepted_pairs: &accepted_pairs,
             has_new_mod_path_alias,

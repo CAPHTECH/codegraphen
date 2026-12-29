@@ -284,6 +284,17 @@ fn collapse_inline(raw: &str) -> String {
 ///      enclosing module.
 /// 8. **Determinism & Safety**: Repeated calls return identical [`ExtractedFile`]; never
 ///    panics on arbitrary input; zero `.unwrap()` / `.expect()` / `panic!` / direct I/O.
+/// 9. **Static-Analysis Boundaries & Non-Goals**:
+///    - Custom sigils (`~x"..."`) resolve as local/imported calls to `sigil_<x>/2` while
+///      scanning embedded interpolations. Built-in Kernel sigils (`~c`, `~C`, `~D`, `~N`,
+///      `~r`, `~R`, `~s`, `~S`, `~T`, `~U`, `~w`, `~W`) are suppressed unless locally defined
+///      or explicitly imported.
+///    - Intentional static-analysis non-goals: dynamic dispatch (`apply/2`, `apply/3`, or
+///      variable module receivers), compile-time macro expansion / dynamically generated
+///      `def`s / `@before_compile` hooks, and disambiguation across multiple overlapping
+///      unrestricted `import` directives.
+///    - Incremental sync maintains parity with fresh builds across symbol additions/deletions
+///      and ID-preserving resolution-attribute transitions (`min_arity`, `is_macro`, `is_test`).
 pub trait ElixirExtractor: Send + Sync {
     /// Parses `source` at repository-relative `rel_path` and extracts Elixir symbols and relations.
     fn extract_elixir_file(&self, rel_path: &str, source: &str) -> Result<ExtractedFile>;

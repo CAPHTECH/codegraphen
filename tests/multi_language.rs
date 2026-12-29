@@ -1495,5 +1495,145 @@ end
         mac_ctx2.outgoing
     );
 
+    // Cross-file custom sigil syntax `~p"/users"` resolves through `import ..., only: :sigils`.
+    write(
+        &repo,
+        "lib/my_app/custom_sigils.ex",
+        r#"defmodule MyApp.CustomSigils do
+  def sigil_p(path, _mods), do: path
+end
+"#,
+    );
+    write(
+        &repo,
+        "lib/my_app/sigil_user.ex",
+        r#"defmodule MyApp.SigilUser do
+  import MyApp.CustomSigils, only: :sigils
+  def route, do: ~p"/users"
+end
+"#,
+    );
+    sync_repository(&repo, &db, &registry).expect("sync custom sigils");
+    let q_sig = CodeGraphQuery::open(&db).expect("open query custom sigils");
+    let sig_ctx = q_sig
+        .context(
+            "sym:lib/my_app/sigil_user.ex:function:MyApp::SigilUser::route/0",
+            false,
+            false,
+        )
+        .expect("sigil_user context");
+    assert!(
+        sig_ctx.outgoing.iter().any(|e| {
+            e.relation_type == "calls"
+                && e.peer_id.starts_with("sym:")
+                && e.peer_label == "MyApp::CustomSigils::sigil_p/2"
+        }),
+        "expected ~p\"/users\" to resolve to MyApp::CustomSigils::sigil_p/2: {:?}",
+        sig_ctx.outgoing
+    );
+
+    // Bidirectional `use ExUnit.Case` (`is_test` toggle) outside `test/` must match a fresh sync
+    // for both `calls` and `&Mod.fun/1` `references` on an unchanged production caller.
+    let target_prod = r#"defmodule MyApp.ToggleTarget do
+  def ping(x), do: x
+end
+"#;
+    let target_test = r#"defmodule MyApp.ToggleTarget do
+  use ExUnit.Case
+  def ping(x), do: x
+end
+"#;
+    write(&repo, "lib/my_app/toggle_target.ex", target_prod);
+    write(
+        &repo,
+        "lib/my_app/toggle_caller.ex",
+        r#"defmodule MyApp.ToggleCaller do
+  alias MyApp.ToggleTarget
+  def run(x) do
+    f = &ToggleTarget.ping/1
+    ToggleTarget.ping(x)
+    f
+  end
+end
+"#,
+    );
+    let edge_sig = |db_path: &std::path::Path| -> Vec<(String, String, bool)> {
+        let q = CodeGraphQuery::open(db_path).expect("open query for edge_sig");
+        let ctx = q
+            .context(
+                "sym:lib/my_app/toggle_caller.ex:function:MyApp::ToggleCaller::run/1",
+                false,
+                false,
+            )
+            .expect("toggle_caller context");
+        let mut sigs: Vec<(String, String, bool)> = ctx
+            .outgoing
+            .into_iter()
+            .filter(|e| matches!(e.relation_type.as_str(), "calls" | "references"))
+            .map(|e| (e.relation_type, e.peer_label, e.peer_id.starts_with("sym:")))
+            .collect();
+        sigs.sort();
+        sigs
+    };
+    let fresh_sig = |tag: &str| -> Vec<(String, String, bool)> {
+        let fresh_db_path = dir.join(format!("fresh_{tag}.db"));
+        sync_repository(&repo, &fresh_db_path, &registry).expect("fresh sync");
+        let sig = edge_sig(&fresh_db_path);
+        let _ = fs::remove_file(&fresh_db_path);
+        sig
+    };
+
+    sync_repository(&repo, &db, &registry).expect("sync toggle prod");
+    let prod_inc = edge_sig(&db);
+    assert!(
+        prod_inc.contains(&(
+            "calls".to_owned(),
+            "MyApp::ToggleTarget::ping/1".to_owned(),
+            true
+        )) && prod_inc.contains(&(
+            "references".to_owned(),
+            "MyApp::ToggleTarget::ping/1".to_owned(),
+            true
+        )),
+        "expected prod caller to bind calls and references: {prod_inc:?}"
+    );
+    assert_eq!(prod_inc, fresh_sig("prod"));
+
+    // Flip `false -> true` (add `use ExUnit.Case`).
+    write(&repo, "lib/my_app/toggle_target.ex", target_test);
+    sync_repository(&repo, &db, &registry).expect("sync toggle to test");
+    let test_inc = edge_sig(&db);
+    assert!(
+        !test_inc.contains(&(
+            "calls".to_owned(),
+            "MyApp::ToggleTarget::ping/1".to_owned(),
+            true
+        )) && !test_inc.contains(&(
+            "references".to_owned(),
+            "MyApp::ToggleTarget::ping/1".to_owned(),
+            true
+        )),
+        "expected prod caller to unbind when target becomes ExUnit.Case: {test_inc:?}"
+    );
+    assert_eq!(test_inc, fresh_sig("test"));
+
+    // Flip `true -> false` (remove `use ExUnit.Case`).
+    write(&repo, "lib/my_app/toggle_target.ex", target_prod);
+    sync_repository(&repo, &db, &registry).expect("sync toggle back to prod");
+    let back_inc = edge_sig(&db);
+    assert!(
+        back_inc.contains(&(
+            "calls".to_owned(),
+            "MyApp::ToggleTarget::ping/1".to_owned(),
+            true
+        )) && back_inc.contains(&(
+            "references".to_owned(),
+            "MyApp::ToggleTarget::ping/1".to_owned(),
+            true
+        )),
+        "expected prod caller to rebind when target reverts to prod: {back_inc:?}"
+    );
+    assert_eq!(back_inc, fresh_sig("back"));
+
     let _ = fs::remove_dir_all(dir);
 }

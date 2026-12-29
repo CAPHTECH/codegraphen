@@ -32,7 +32,7 @@ pub(crate) struct RebindContext<'a> {
     pub replaced_uris: &'a BTreeSet<&'a str>,
     pub parsed_files: &'a [ExtractedFile],
     pub doomed_cell_ids: &'a BTreeSet<Id>,
-    pub changed_arity_cell_ids: &'a BTreeSet<Id>,
+    pub changed_meta_cell_ids: &'a BTreeSet<Id>,
     pub widened_elixir_arity_names: &'a BTreeSet<String>,
     pub accepted_pairs: &'a BTreeSet<(String, String, String)>,
     pub has_new_mod_path_alias: bool,
@@ -54,7 +54,9 @@ pub(crate) fn rebind_incremental_callers(
     for extracted in ctx.parsed_files {
         let is_elixir = extracted.language == "elixir";
         for sym in &extracted.symbols {
-            if Id::new(sym.id.as_str()).is_ok_and(|cid| !ctx.existing_changed_ids.contains(&cid)) {
+            if Id::new(sym.id.as_str()).is_ok_and(|cid| {
+                !ctx.existing_changed_ids.contains(&cid) || ctx.changed_meta_cell_ids.contains(&cid)
+            }) {
                 added_short_names.insert(sym.name.as_str());
                 if let Some((_, tail)) = sym.qualified_name.rsplit_once("::") {
                     added_short_names.insert(tail);
@@ -99,7 +101,7 @@ pub(crate) fn rebind_incremental_callers(
     for doomed_id in ctx
         .doomed_cell_ids
         .iter()
-        .chain(ctx.changed_arity_cell_ids.iter())
+        .chain(ctx.changed_meta_cell_ids.iter())
     {
         for inc in ctx.db.space_store().incident_edges(
             ctx.space_id,

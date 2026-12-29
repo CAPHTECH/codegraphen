@@ -285,6 +285,13 @@ impl LexicalScope {
             })
     }
 
+    fn is_local_or_explicit_import(&self, name: &str, arity: usize) -> bool {
+        self.has_local_def(name, arity)
+            || self
+                .imported_functions
+                .contains_key(&(name.to_owned(), arity))
+    }
+
     fn resolve_local_call(
         &self,
         name: &str,
@@ -1599,7 +1606,34 @@ fn is_ignored_local_call(name: &str) -> bool {
             | "catch_throw"
             | "flunk"
             | "doctest"
+            | "sigil_c"
+            | "sigil_C"
+            | "sigil_D"
+            | "sigil_N"
+            | "sigil_r"
+            | "sigil_R"
+            | "sigil_s"
+            | "sigil_S"
+            | "sigil_T"
+            | "sigil_U"
+            | "sigil_w"
+            | "sigil_W"
     )
+}
+
+fn emit_local_call(
+    builder: &mut FileBuilder<'_>,
+    from_id: &str,
+    scope: &LexicalScope,
+    fn_name: &str,
+    arity: usize,
+) {
+    if !fn_name.is_empty()
+        && (scope.is_local_or_explicit_import(fn_name, arity) || !is_ignored_local_call(fn_name))
+    {
+        let resolved = scope.resolve_local_call(fn_name, arity, true);
+        builder.add_ref(from_id, "calls", resolved);
+    }
 }
 
 fn is_module_receiver(node: Node<'_>, source: &str) -> bool {
@@ -1800,16 +1834,7 @@ fn scan_expr(
                             }
                             _ => {}
                         }
-                        let is_local_or_explicit_import = scope.has_local_def(fn_name, arity)
-                            || scope
-                                .imported_functions
-                                .contains_key(&(fn_name.to_owned(), arity));
-                        if !fn_name.is_empty()
-                            && (is_local_or_explicit_import || !is_ignored_local_call(fn_name))
-                        {
-                            let resolved = scope.resolve_local_call(fn_name, arity, true);
-                            builder.add_ref(from_id, "calls", resolved);
-                        }
+                        emit_local_call(builder, from_id, scope, fn_name, arity);
                     }
                     _ => {
                         scan_expr(builder, target, from_id, scope, 0);
@@ -1920,23 +1945,29 @@ fn scan_expr(
                 scan_expr(builder, left, from_id, scope, 0);
             }
         }
+        "sigil" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if child.kind() == "sigil_name" {
+                    let name = node_text(child, builder.source).trim();
+                    if !name.is_empty() {
+                        emit_local_call(builder, from_id, scope, &format!("sigil_{name}"), 2);
+                    }
+                } else {
+                    scan_expr(builder, child, from_id, scope, 0);
+                }
+            }
+        }
         "identifier" => {
             let fn_name = node_text(node, builder.source).trim();
             if piped_extra_arity > 0 {
-                if !fn_name.is_empty() && !is_ignored_local_call(fn_name) {
-                    let resolved = scope.resolve_local_call(fn_name, piped_extra_arity, true);
-                    builder.add_ref(from_id, "calls", resolved);
-                }
+                emit_local_call(builder, from_id, scope, fn_name, piped_extra_arity);
             } else if !fn_name.is_empty()
                 && !fn_name.starts_with('_')
                 && !matches!(fn_name, "__MODULE__" | "__ENV__" | "__CALLER__" | "__DIR__")
                 && !scope.bound_vars.contains(fn_name)
             {
-                if scope.has_local_def(fn_name, 0)
-                    || scope
-                        .imported_functions
-                        .contains_key(&(fn_name.to_owned(), 0))
-                {
+                if scope.is_local_or_explicit_import(fn_name, 0) {
                     let resolved = scope.resolve_local_call(fn_name, 0, true);
                     builder.add_ref(from_id, "calls", resolved);
                 } else if !is_ignored_local_call(fn_name) {
@@ -2046,7 +2077,7 @@ fn collect_pattern_vars(node: Node<'_>, source: &str, out: &mut BTreeSet<String>
         }
         "unary_operator" => {
             if let Some(op) = node.child_by_field_name("operator") {
-                if node_text(op, source).trim() == "^" {
+                if matches!(node_text(op, source).trim(), "^" | "@") {
                     return;
                 }
             }
@@ -2063,7 +2094,11 @@ fn collect_pattern_vars(node: Node<'_>, source: &str, out: &mut BTreeSet<String>
                 if let Some(left) = node.child_by_field_name("left") {
                     collect_pattern_vars(left, source, out);
                 }
-            } else if matches!(op_text, "=" | "|" | "<>") {
+            } else if op_text == "=>" {
+                if let Some(right) = node.child_by_field_name("right") {
+                    collect_pattern_vars(right, source, out);
+                }
+            } else if matches!(op_text, "=" | "|" | "<>" | "++" | ".." | "//") {
                 if let Some(left) = node.child_by_field_name("left") {
                     collect_pattern_vars(left, source, out);
                 }
@@ -2083,7 +2118,8 @@ fn collect_pattern_vars(node: Node<'_>, source: &str, out: &mut BTreeSet<String>
                 collect_pattern_vars(child, source, out);
             }
         }
-        "map" | "map_content" | "tuple" | "list" | "bitstring" | "arguments" | "keywords" => {
+        "block" | "map" | "map_content" | "tuple" | "list" | "bitstring" | "arguments"
+        | "keywords" => {
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 collect_pattern_vars(child, source, out);
@@ -2103,7 +2139,7 @@ fn scan_pattern_refs(
         "comment" | "identifier" => {}
         "unary_operator" => {
             if let Some(op) = node.child_by_field_name("operator") {
-                if node_text(op, builder.source).trim() == "^" {
+                if matches!(node_text(op, builder.source).trim(), "^" | "@") {
                     return;
                 }
             }
@@ -2135,7 +2171,11 @@ fn scan_pattern_refs(
                 if let Some(left) = node.child_by_field_name("left") {
                     scan_pattern_refs(builder, left, from_id, scope);
                 }
-            } else if matches!(op_text, "=" | "|" | "<>") {
+            } else if op_text == "=>" {
+                if let Some(right) = node.child_by_field_name("right") {
+                    scan_pattern_refs(builder, right, from_id, scope);
+                }
+            } else if matches!(op_text, "=" | "|" | "<>" | "++" | ".." | "//") {
                 if let Some(left) = node.child_by_field_name("left") {
                     scan_pattern_refs(builder, left, from_id, scope);
                 }
@@ -2168,7 +2208,8 @@ fn scan_pattern_refs(
                 scan_pattern_refs(builder, val, from_id, scope);
             }
         }
-        "map" | "map_content" | "tuple" | "list" | "bitstring" | "arguments" | "keywords" => {
+        "block" | "map" | "map_content" | "tuple" | "list" | "bitstring" | "arguments"
+        | "keywords" => {
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 scan_pattern_refs(builder, child, from_id, scope);

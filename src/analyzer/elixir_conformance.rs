@@ -1257,6 +1257,219 @@ end
         "MyApp::Round11ShadowedExUnit::helper/0",
     );
     assert!(!shadowed_eu_helper.is_test);
+
+    // Round 12 / systematic cleanup: map association (`=>`), list prefix (`++`), range (`..//`),
+    // parenthesized patterns, `@attr` patterns, bare pipe precedence, and custom/Kernel sigils.
+    let r12_src = r#"defmodule MyApp.Round12Patterns do
+  @tag :v1
+  defp user, do: :u
+  defp n, do: :n
+  defp a, do: :a
+  defp tail, do: :t
+  defp first, do: 0
+  defp last, do: 1
+  defp step, do: 1
+  defp rec, do: :r
+  defp id, do: 0
+  defp tag, do: :tag
+
+  def map_assoc(%{"user" => user, "inner" => %MyApp.Inner{name: n}}), do: {user, n}
+  def list_prefix([a] ++ tail), do: {a, tail}
+  def range_pat(first..last//step), do: {first, last, step}
+  def paren_pat((%MyApp.Inner{id: id} = rec)), do: {id, rec}
+  def attr_pat(@tag), do: tag
+end
+
+defmodule MyApp.Round12PipeLocal do
+  defp inspect(v), do: v
+  def bare(v), do: v |> inspect
+  def parens(v), do: v |> inspect()
+end
+
+defmodule MyApp.Round12PipeImport do
+  import MyApp.Fmt, only: [inspect: 1]
+  def bare(v), do: v |> inspect
+  def parens(v), do: v |> inspect()
+end
+
+defmodule MyApp.Round12Sigils do
+  import MyApp.Sigils, only: :sigils
+
+  defp user_id, do: 1
+  def use_custom, do: ~p"/users/#{user_id()}"
+  def use_kernel, do: ~r/foo/
+end
+
+defmodule MyApp.Round12KernelSigil do
+  import MyApp.Helpers
+  def use_kernel, do: ~r/foo/
+end
+
+defmodule MyApp.Round12LocalRegexSigil do
+  def sigil_r(text, _mods), do: text
+  def run, do: ~r/foo/
+end
+"#;
+    let r12 = must_ok(
+        ext.extract_elixir_file("lib/round12.ex", r12_src),
+        "extract round12",
+    );
+
+    let map_assoc = find_sym(
+        &r12,
+        SymbolKind::Function,
+        "MyApp::Round12Patterns::map_assoc/1",
+    );
+    assert_no_ref(
+        &r12,
+        &map_assoc.id,
+        "calls",
+        "MyApp::Round12Patterns::user/0",
+    );
+    assert_no_ref(&r12, &map_assoc.id, "calls", "MyApp::Round12Patterns::n/0");
+    assert_has_ref(&r12, &map_assoc.id, "references", "MyApp::Inner");
+
+    let list_prefix = find_sym(
+        &r12,
+        SymbolKind::Function,
+        "MyApp::Round12Patterns::list_prefix/1",
+    );
+    assert_no_ref(
+        &r12,
+        &list_prefix.id,
+        "calls",
+        "MyApp::Round12Patterns::a/0",
+    );
+    assert_no_ref(
+        &r12,
+        &list_prefix.id,
+        "calls",
+        "MyApp::Round12Patterns::tail/0",
+    );
+
+    let range_pat = find_sym(
+        &r12,
+        SymbolKind::Function,
+        "MyApp::Round12Patterns::range_pat/1",
+    );
+    assert_no_ref(
+        &r12,
+        &range_pat.id,
+        "calls",
+        "MyApp::Round12Patterns::first/0",
+    );
+    assert_no_ref(
+        &r12,
+        &range_pat.id,
+        "calls",
+        "MyApp::Round12Patterns::last/0",
+    );
+    assert_no_ref(
+        &r12,
+        &range_pat.id,
+        "calls",
+        "MyApp::Round12Patterns::step/0",
+    );
+
+    let paren_pat = find_sym(
+        &r12,
+        SymbolKind::Function,
+        "MyApp::Round12Patterns::paren_pat/1",
+    );
+    assert_no_ref(&r12, &paren_pat.id, "calls", "MyApp::Round12Patterns::id/0");
+    assert_no_ref(
+        &r12,
+        &paren_pat.id,
+        "calls",
+        "MyApp::Round12Patterns::rec/0",
+    );
+    assert_has_ref(&r12, &paren_pat.id, "references", "MyApp::Inner");
+
+    let attr_pat = find_sym(
+        &r12,
+        SymbolKind::Function,
+        "MyApp::Round12Patterns::attr_pat/1",
+    );
+    assert_has_ref(&r12, &attr_pat.id, "calls", "MyApp::Round12Patterns::tag/0");
+
+    let pipe_local_bare = find_sym(
+        &r12,
+        SymbolKind::Function,
+        "MyApp::Round12PipeLocal::bare/1",
+    );
+    let pipe_local_parens = find_sym(
+        &r12,
+        SymbolKind::Function,
+        "MyApp::Round12PipeLocal::parens/1",
+    );
+    assert_has_ref(
+        &r12,
+        &pipe_local_bare.id,
+        "calls",
+        "MyApp::Round12PipeLocal::inspect/1",
+    );
+    assert_has_ref(
+        &r12,
+        &pipe_local_parens.id,
+        "calls",
+        "MyApp::Round12PipeLocal::inspect/1",
+    );
+
+    let pipe_imp_bare = find_sym(
+        &r12,
+        SymbolKind::Function,
+        "MyApp::Round12PipeImport::bare/1",
+    );
+    let pipe_imp_parens = find_sym(
+        &r12,
+        SymbolKind::Function,
+        "MyApp::Round12PipeImport::parens/1",
+    );
+    assert_has_ref(&r12, &pipe_imp_bare.id, "calls", "MyApp::Fmt::inspect/1");
+    assert_has_ref(&r12, &pipe_imp_parens.id, "calls", "MyApp::Fmt::inspect/1");
+
+    let use_custom = find_sym(
+        &r12,
+        SymbolKind::Function,
+        "MyApp::Round12Sigils::use_custom/0",
+    );
+    assert_has_ref(&r12, &use_custom.id, "calls", "MyApp::Sigils::sigil_p/2");
+    assert_has_ref(
+        &r12,
+        &use_custom.id,
+        "calls",
+        "MyApp::Round12Sigils::user_id/0",
+    );
+    let use_kernel = find_sym(
+        &r12,
+        SymbolKind::Function,
+        "MyApp::Round12Sigils::use_kernel/0",
+    );
+    assert_no_ref(&r12, &use_kernel.id, "calls", "MyApp::Sigils::sigil_r/2");
+
+    let use_kernel_all = find_sym(
+        &r12,
+        SymbolKind::Function,
+        "MyApp::Round12KernelSigil::use_kernel/0",
+    );
+    assert_no_ref(
+        &r12,
+        &use_kernel_all.id,
+        "calls",
+        "MyApp::Helpers::sigil_r/2",
+    );
+
+    let local_regex = find_sym(
+        &r12,
+        SymbolKind::Function,
+        "MyApp::Round12LocalRegexSigil::run/0",
+    );
+    assert_has_ref(
+        &r12,
+        &local_regex.id,
+        "calls",
+        "MyApp::Round12LocalRegexSigil::sigil_r/2",
+    );
 }
 
 /// Verifies `defprotocol`, `defimpl` (single and list `for:`), `@behaviour`, `@callback`,
