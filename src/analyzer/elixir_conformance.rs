@@ -1,0 +1,570 @@
+//! Implementation-independent BoDD Phase A conformance suite for
+//! [`crate::analyzer::elixir_spec`].
+//!
+//! Every assertion traces directly to the [`ElixirExtractor`] contract in
+//! `elixir_spec.rs`. Contains zero imports from `elixir.rs`, zero `todo!()`
+//! placeholders, and zero `.unwrap()` / `.expect()` calls.
+
+use crate::analyzer::elixir_spec::{
+    format_elixir_arity_name, format_exunit_test_name, is_elixir_test_path,
+    normalize_elixir_module_name, split_elixir_arity_name, ElixirExtractor, ELIXIR_EXTENSIONS,
+    ELIXIR_LANGUAGE_ID,
+};
+use crate::error::CodeGraphenError;
+use crate::model::{ExtractedFile, ExtractedSymbol, RelationTarget, SymbolKind};
+
+fn must_ok<T, E: std::fmt::Debug>(res: Result<T, E>, msg: &str) -> T {
+    match res {
+        Ok(v) => v,
+        Err(err) => panic!("{msg}: {err:?}"),
+    }
+}
+
+fn find_sym<'a>(file: &'a ExtractedFile, kind: SymbolKind, qname: &str) -> &'a ExtractedSymbol {
+    match file
+        .symbols
+        .iter()
+        .find(|s| s.kind == kind && s.qualified_name == qname)
+    {
+        Some(sym) => sym,
+        None => {
+            let summary: Vec<String> = file
+                .symbols
+                .iter()
+                .map(|s| format!("{}:{}", s.kind.as_str(), s.qualified_name))
+                .collect();
+            panic!(
+                "missing symbol {}:{} in {} (found: {:?})",
+                kind.as_str(),
+                qname,
+                file.rel_path,
+                summary
+            );
+        }
+    }
+}
+
+fn count_sym(file: &ExtractedFile, kind: SymbolKind, qname: &str) -> usize {
+    file.symbols
+        .iter()
+        .filter(|s| s.kind == kind && s.qualified_name == qname)
+        .count()
+}
+
+fn sym_ref_targets<'a>(file: &'a ExtractedFile, from_id: &str, rel_type: &str) -> Vec<&'a str> {
+    file.relations
+        .iter()
+        .filter(|r| r.from_id == from_id && r.relation_type == rel_type)
+        .filter_map(|r| match &r.target {
+            RelationTarget::SymbolRef(t) => Some(t.name.as_str()),
+            RelationTarget::LocalCell(_) => None,
+        })
+        .collect()
+}
+
+fn contains_children<'a>(file: &'a ExtractedFile, owner_id: &str) -> Vec<&'a str> {
+    file.relations
+        .iter()
+        .filter(|r| r.from_id == owner_id && r.relation_type == "contains")
+        .filter_map(|r| match &r.target {
+            RelationTarget::LocalCell(id) => Some(id.as_str()),
+            RelationTarget::SymbolRef(_) => None,
+        })
+        .collect()
+}
+
+fn assert_has_ref(file: &ExtractedFile, from_id: &str, rel_type: &str, target: &str) {
+    let targets = sym_ref_targets(file, from_id, rel_type);
+    assert!(
+        targets.contains(&target),
+        "expected {from_id} --{rel_type}--> {target}; got {targets:?}"
+    );
+}
+
+fn assert_no_ref(file: &ExtractedFile, from_id: &str, rel_type: &str, target: &str) {
+    let targets = sym_ref_targets(file, from_id, rel_type);
+    assert!(
+        !targets.contains(&target),
+        "did NOT expect {from_id} --{rel_type}--> {target}; got {targets:?}"
+    );
+}
+
+/// Verifies pure spec helper functions and constants in `elixir_spec`.
+pub fn contract_spec_helpers() {
+    assert_eq!(ELIXIR_LANGUAGE_ID, "elixir");
+    assert_eq!(ELIXIR_EXTENSIONS, &["ex", "exs"]);
+
+    assert_eq!(format_elixir_arity_name("sum", 2), "sum/2");
+    assert_eq!(format_elixir_arity_name("valid?", 1), "valid?/1");
+
+    assert_eq!(split_elixir_arity_name("sum/2"), Some(("sum", 2)));
+    assert_eq!(
+        split_elixir_arity_name("MyApp::Math::sum/10"),
+        Some(("MyApp::Math::sum", 10))
+    );
+    assert_eq!(split_elixir_arity_name("sum"), None);
+    assert_eq!(split_elixir_arity_name("/1"), None);
+    assert_eq!(split_elixir_arity_name("sum/"), None);
+    assert_eq!(split_elixir_arity_name("sum/abc"), None);
+    assert_eq!(split_elixir_arity_name("sum/-1"), None);
+    assert_eq!(split_elixir_arity_name("a/b/3"), Some(("a/b", 3)));
+
+    assert_eq!(normalize_elixir_module_name("Foo.Bar"), "Foo::Bar");
+    assert_eq!(
+        normalize_elixir_module_name("Elixir.Foo.Bar.Baz"),
+        "Foo::Bar::Baz"
+    );
+    assert_eq!(
+        normalize_elixir_module_name("  Foo . Bar  "),
+        "Foo::Bar"
+    );
+    assert_eq!(normalize_elixir_module_name(".Foo..Bar."), "Foo::Bar");
+
+    assert!(is_elixir_test_path("test/my_app/user_test.exs"));
+    assert!(is_elixir_test_path("apps/web/test/support/helper.ex"));
+    assert!(is_elixir_test_path("foo_test.exs"));
+    assert!(is_elixir_test_path("test\\user_test.exs"));
+    assert!(!is_elixir_test_path("lib/my_app/user.ex"));
+    assert!(!is_elixir_test_path("lib/my_app/testing.ex"));
+    assert!(!is_elixir_test_path("mix.exs"));
+
+    assert_eq!(format_exunit_test_name(None, "creates user"), "test:creates user");
+    assert_eq!(
+        format_exunit_test_name(Some("  "), "  creates   user "),
+        "test:creates user"
+    );
+    assert_eq!(
+        format_exunit_test_name(Some("create/1"), "rejects empty"),
+        "test:create/1: rejects empty"
+    );
+}
+
+/// Verifies empty/comment-only files succeed with only the root `File` symbol,
+/// and syntax errors fail closed with `CodeGraphenError::Parse`.
+pub fn contract_empty_and_syntax_error_fail_closed<E: ElixirExtractor>(ext: &E) {
+    let empty = must_ok(ext.extract_elixir_file("lib/empty.ex", ""), "empty file");
+    assert_eq!(empty.language, ELIXIR_LANGUAGE_ID);
+    assert_eq!(empty.symbols.len(), 1);
+    assert_eq!(empty.symbols[0].kind, SymbolKind::File);
+    assert!(empty.relations.is_empty());
+
+    let comments = must_ok(
+        ext.extract_elixir_file("lib/comments.ex", "# just a comment\n# another\n"),
+        "comments only",
+    );
+    assert_eq!(comments.symbols.len(), 1);
+    assert_eq!(comments.symbols[0].kind, SymbolKind::File);
+
+    let err = ext.extract_elixir_file("lib/broken.ex", "defmodule Broken do\n  def f( {{{\n");
+    assert!(
+        matches!(err, Err(CodeGraphenError::Parse { .. })),
+        "expected Parse error for broken syntax, got {err:?}"
+    );
+}
+
+/// Verifies top-level modules, nested modules, and `defstruct`/`defexception` structs.
+pub fn contract_modules_nesting_and_structs<E: ElixirExtractor>(ext: &E) {
+    let src = r#"defmodule MyApp.Outer do
+  defmodule Inner do
+    def ping, do: :pong
+  end
+end
+
+defmodule MyApp.User do
+  defstruct [:id, :name]
+  def name(%__MODULE__{name: n}), do: n
+end
+
+defmodule MyApp.NotFoundError do
+  defexception [:message]
+end
+"#;
+    let file = must_ok(ext.extract_elixir_file("lib/models.ex", src), "extract models");
+
+    let outer = find_sym(&file, SymbolKind::Module, "MyApp::Outer");
+    assert_eq!(outer.name, "Outer");
+
+    let inner = find_sym(&file, SymbolKind::Module, "MyApp::Outer::Inner");
+    assert_eq!(inner.name, "Inner");
+    assert!(
+        contains_children(&file, &outer.id).contains(&inner.id.as_str()),
+        "Inner module must be contained by Outer"
+    );
+
+    let ping = find_sym(&file, SymbolKind::Function, "MyApp::Outer::Inner::ping/0");
+    assert_eq!(ping.name, "ping/0");
+    assert!(contains_children(&file, &inner.id).contains(&ping.id.as_str()));
+
+    let user = find_sym(&file, SymbolKind::Struct, "MyApp::User");
+    assert_eq!(user.name, "User");
+    let user_name = find_sym(&file, SymbolKind::Function, "MyApp::User::name/1");
+    assert_has_ref(&file, &user_name.id, "references", "MyApp::User");
+
+    let exc = find_sym(&file, SymbolKind::Struct, "MyApp::NotFoundError");
+    assert_eq!(exc.name, "NotFoundError");
+}
+
+/// Verifies arity separation (`sum/1` vs `sum/2`) and multi-clause merging.
+pub fn contract_arity_separation_and_multi_clause_merging<E: ElixirExtractor>(ext: &E) {
+    let src = r#"defmodule MyApp.Math do
+  def sum(list) do
+    sum(list, 0)
+  end
+
+  defp sum([], acc) do
+    Helper.finish(acc)
+  end
+
+  defp sum([h | t], acc) do
+    sum(t, h + acc)
+  end
+
+  def empty?([]), do: true
+  def empty?(_), do: false
+end
+"#;
+    let file = must_ok(ext.extract_elixir_file("lib/math.ex", src), "extract math");
+
+    assert_eq!(count_sym(&file, SymbolKind::Function, "MyApp::Math::sum/1"), 1);
+    assert_eq!(count_sym(&file, SymbolKind::Function, "MyApp::Math::sum/2"), 1);
+    assert_eq!(count_sym(&file, SymbolKind::Function, "MyApp::Math::empty?/1"), 1);
+
+    let sum1 = find_sym(&file, SymbolKind::Function, "MyApp::Math::sum/1");
+    let sum2 = find_sym(&file, SymbolKind::Function, "MyApp::Math::sum/2");
+    assert_eq!(sum1.name, "sum/1");
+    assert_eq!(sum2.name, "sum/2");
+    assert_eq!(sum2.start_line, 6);
+    assert_eq!(sum2.end_line, 12);
+    assert!(sum2.signature.contains("defp sum([], acc)"));
+    assert!(sum2.snippet.contains("Helper.finish(acc)"));
+    assert!(sum2.snippet.contains("sum(t, h + acc)"));
+
+    assert_has_ref(&file, &sum1.id, "calls", "MyApp::Math::sum/2");
+    assert_has_ref(&file, &sum2.id, "calls", "Helper::finish/1");
+    assert_has_ref(&file, &sum2.id, "calls", "MyApp::Math::sum/2");
+}
+
+/// Verifies default arguments, guards, and bodyless function heads.
+pub fn contract_default_args_guards_and_bodyless_head<E: ElixirExtractor>(ext: &E) {
+    let src = r#"defmodule MyApp.Client do
+  def fetch(url, opts \\ [])
+
+  def fetch(url, opts) when is_binary(url) do
+    do_get(url, opts)
+  end
+
+  def run(url) do
+    fetch(url)
+  end
+
+  defp do_get(url, opts), do: Http.get(url, opts)
+  defp bang!(), do: :ok
+end
+"#;
+    let file = must_ok(ext.extract_elixir_file("lib/client.ex", src), "extract client");
+
+    assert_eq!(count_sym(&file, SymbolKind::Function, "MyApp::Client::fetch/2"), 1);
+    assert_eq!(count_sym(&file, SymbolKind::Function, "MyApp::Client::fetch/1"), 0);
+
+    let fetch = find_sym(&file, SymbolKind::Function, "MyApp::Client::fetch/2");
+    assert_eq!(fetch.start_line, 2);
+    assert_eq!(fetch.end_line, 6);
+    assert_has_ref(&file, &fetch.id, "calls", "MyApp::Client::do_get/2");
+
+    let run = find_sym(&file, SymbolKind::Function, "MyApp::Client::run/1");
+    assert_has_ref(&file, &run.id, "calls", "MyApp::Client::fetch/2");
+
+    let bang = find_sym(&file, SymbolKind::Function, "MyApp::Client::bang!/0");
+    assert_eq!(bang.name, "bang!/0");
+}
+
+/// Verifies `defmacro`, `defmacrop`, `defguard`, `defguardp`, and `defdelegate`.
+pub fn contract_macros_guards_and_defdelegate<E: ElixirExtractor>(ext: &E) {
+    let src = r#"defmodule MyApp.Facade do
+  alias MyApp.Accounts.Users
+
+  defmacro trace(expr), do: expr
+  defmacrop secret(x), do: x
+  defguard is_pos(n) when is_integer(n) and n > 0
+  defguardp is_even(n) when rem(n, 2) == 0
+
+  defdelegate create_user(attrs), to: Users
+  defdelegate find_user(id), to: Users, as: :get_by_id
+end
+"#;
+    let file = must_ok(ext.extract_elixir_file("lib/facade.ex", src), "extract facade");
+
+    let _trace = find_sym(&file, SymbolKind::Function, "MyApp::Facade::trace/1");
+    let _secret = find_sym(&file, SymbolKind::Function, "MyApp::Facade::secret/1");
+    let _pos = find_sym(&file, SymbolKind::Function, "MyApp::Facade::is_pos/1");
+    let _even = find_sym(&file, SymbolKind::Function, "MyApp::Facade::is_even/1");
+
+    let create = find_sym(&file, SymbolKind::Function, "MyApp::Facade::create_user/1");
+    assert_has_ref(&file, &create.id, "calls", "MyApp::Accounts::Users::create_user/1");
+
+    let find = find_sym(&file, SymbolKind::Function, "MyApp::Facade::find_user/1");
+    assert_has_ref(&file, &find.id, "calls", "MyApp::Accounts::Users::get_by_id/1");
+}
+
+/// Verifies pipe (`|>`) +1 arity, function captures (`&Mod.f/n`), `__MODULE__`, and struct literals.
+pub fn contract_pipes_captures_and_module_self_calls<E: ElixirExtractor>(ext: &E) {
+    let src = r#"defmodule MyApp.Pipeline do
+  alias MyApp.Accounts
+
+  def run(input) do
+    input
+    |> normalize()
+    |> Accounts.User.transform(:strict)
+    |> finalize
+  end
+
+  def captures do
+    {&Accounts.User.validate/2, &normalize/1, &Accounts.User.tag(&1, :ok)}
+  end
+
+  def make_self(val) do
+    __MODULE__.wrap(val)
+    %Accounts.User{name: val}
+  end
+
+  defp normalize(x), do: x
+  defp finalize(x), do: x
+  def wrap(x), do: x
+end
+"#;
+    let file = must_ok(ext.extract_elixir_file("lib/pipeline.ex", src), "extract pipeline");
+
+    let run = find_sym(&file, SymbolKind::Function, "MyApp::Pipeline::run/1");
+    assert_has_ref(&file, &run.id, "calls", "MyApp::Pipeline::normalize/1");
+    assert_has_ref(&file, &run.id, "calls", "MyApp::Accounts::User::transform/2");
+    assert_has_ref(&file, &run.id, "calls", "MyApp::Pipeline::finalize/1");
+
+    let caps = find_sym(&file, SymbolKind::Function, "MyApp::Pipeline::captures/0");
+    assert_has_ref(&file, &caps.id, "references", "MyApp::Accounts::User::validate/2");
+    assert_has_ref(&file, &caps.id, "references", "MyApp::Pipeline::normalize/1");
+    assert_has_ref(&file, &caps.id, "calls", "MyApp::Accounts::User::tag/2");
+
+    let make = find_sym(&file, SymbolKind::Function, "MyApp::Pipeline::make_self/1");
+    assert_has_ref(&file, &make.id, "calls", "MyApp::Pipeline::wrap/1");
+    assert_has_ref(&file, &make.id, "references", "MyApp::Accounts::User");
+}
+
+/// Verifies lexical `alias` (plain, `as:`, multi-alias), `import` (`only:` and single unqualified),
+/// `require`, `use`, and strict isolation between sibling `defmodule` blocks.
+pub fn contract_lexical_aliases_imports_and_multi_module_isolation<E: ElixirExtractor>(ext: &E) {
+    let src = r#"defmodule MyApp.Alpha do
+  alias MyApp.Billing.{Invoice, Payment}
+  alias MyApp.Accounts.User, as: AccountUser
+  import MyApp.Helpers, only: [fmt: 1]
+  import MyApp.MathOps
+  require Logger
+  use MyApp.MacroKit, mode: :strict
+
+  def run(x) do
+    Invoice.send(x)
+    Payment.charge(x)
+    AccountUser.check(x)
+    fmt(x)
+    double(x)
+    if x, do: x, else: nil
+  end
+end
+
+defmodule MyApp.Beta do
+  def run(x) do
+    Invoice.send(x)
+    fmt(x)
+    double(x)
+  end
+end
+"#;
+    let file = must_ok(ext.extract_elixir_file("lib/iso.ex", src), "extract iso");
+
+    let alpha_mod = find_sym(&file, SymbolKind::Module, "MyApp::Alpha");
+    assert_has_ref(&file, &alpha_mod.id, "imports", "MyApp::Billing::Invoice");
+    assert_has_ref(&file, &alpha_mod.id, "imports", "MyApp::Billing::Payment");
+    assert_has_ref(&file, &alpha_mod.id, "imports", "MyApp::Accounts::User");
+    assert_has_ref(&file, &alpha_mod.id, "imports", "MyApp::Helpers");
+    assert_has_ref(&file, &alpha_mod.id, "imports", "MyApp::MathOps");
+    assert_has_ref(&file, &alpha_mod.id, "imports", "Logger");
+    assert_has_ref(&file, &alpha_mod.id, "imports", "MyApp::MacroKit");
+
+    let alpha_run = find_sym(&file, SymbolKind::Function, "MyApp::Alpha::run/1");
+    assert_has_ref(&file, &alpha_run.id, "calls", "MyApp::Billing::Invoice::send/1");
+    assert_has_ref(&file, &alpha_run.id, "calls", "MyApp::Billing::Payment::charge/1");
+    assert_has_ref(&file, &alpha_run.id, "calls", "MyApp::Accounts::User::check/1");
+    assert_has_ref(&file, &alpha_run.id, "calls", "MyApp::Helpers::fmt/1");
+    assert_has_ref(&file, &alpha_run.id, "calls", "MyApp::MathOps::double/1");
+    assert_no_ref(&file, &alpha_run.id, "calls", "if/2");
+    assert_no_ref(&file, &alpha_run.id, "calls", "MyApp::MathOps::if/2");
+
+    let beta_run = find_sym(&file, SymbolKind::Function, "MyApp::Beta::run/1");
+    assert_has_ref(&file, &beta_run.id, "calls", "Invoice::send/1");
+    assert_no_ref(&file, &beta_run.id, "calls", "MyApp::Billing::Invoice::send/1");
+    assert_has_ref(&file, &beta_run.id, "calls", "fmt/1");
+    assert_no_ref(&file, &beta_run.id, "calls", "MyApp::Helpers::fmt/1");
+    assert_has_ref(&file, &beta_run.id, "calls", "double/1");
+    assert_no_ref(&file, &beta_run.id, "calls", "MyApp::MathOps::double/1");
+}
+
+/// Verifies `defprotocol`, `defimpl` (single and list `for:`), `@behaviour`, `@callback`,
+/// `@type`/`@typep`/`@opaque`, and user vs reserved module attributes.
+pub fn contract_protocols_impls_behaviours_and_attributes<E: ElixirExtractor>(ext: &E) {
+    let src = r#"defprotocol MyApp.Serializable do
+  def serialize(data)
+end
+
+defimpl MyApp.Serializable, for: MyApp.Item do
+  def serialize(item), do: item.name
+end
+
+defimpl MyApp.Serializable, for: [Integer, Float] do
+  def serialize(num), do: to_string(num)
+end
+
+defmodule MyApp.Worker do
+  @moduledoc "worker docs"
+  @behaviour MyApp.Storage
+  @timeout 5000
+  @timeout 10000
+  @type id :: integer()
+  @typep internal :: map()
+  @opaque token :: binary()
+  @callback load(id) :: {:ok, term()} | :error
+  @macrocallback register(atom()) :: Macro.t()
+
+  @doc "loads an item"
+  def load(id), do: id
+end
+"#;
+    let file = must_ok(ext.extract_elixir_file("lib/proto.ex", src), "extract proto");
+
+    let proto = find_sym(&file, SymbolKind::Interface, "MyApp::Serializable");
+    let proto_fn = find_sym(
+        &file,
+        SymbolKind::Method,
+        "MyApp::Serializable::serialize/1",
+    );
+    assert_eq!(proto_fn.name, "serialize/1");
+    assert!(contains_children(&file, &proto.id).contains(&proto_fn.id.as_str()));
+
+    let impl_fn = find_sym(
+        &file,
+        SymbolKind::Method,
+        "MyApp::Item[MyApp.Serializable]::serialize/1",
+    );
+    assert_has_ref(
+        &file,
+        &impl_fn.id,
+        "implements_method",
+        "MyApp::Serializable::serialize/1",
+    );
+    let file_id = format!("file:{}", file.rel_path);
+    assert_has_ref(&file, &file_id, "implements", "MyApp::Serializable");
+    assert_has_ref(&file, &file_id, "references", "MyApp::Item");
+
+    let _multi_impl_fn = find_sym(
+        &file,
+        SymbolKind::Method,
+        "Integer,Float[MyApp.Serializable]::serialize/1",
+    );
+    assert_has_ref(&file, &file_id, "references", "Integer");
+    assert_has_ref(&file, &file_id, "references", "Float");
+
+    let worker = find_sym(&file, SymbolKind::Module, "MyApp::Worker");
+    assert_has_ref(&file, &worker.id, "implements", "MyApp::Storage");
+
+    assert_eq!(count_sym(&file, SymbolKind::Const, "MyApp::Worker::timeout"), 1);
+    assert_eq!(count_sym(&file, SymbolKind::Const, "MyApp::Worker::moduledoc"), 0);
+    assert_eq!(count_sym(&file, SymbolKind::Const, "MyApp::Worker::doc"), 0);
+
+    let _t1 = find_sym(&file, SymbolKind::TypeAlias, "MyApp::Worker::id");
+    let _t2 = find_sym(&file, SymbolKind::TypeAlias, "MyApp::Worker::internal");
+    let _t3 = find_sym(&file, SymbolKind::TypeAlias, "MyApp::Worker::token");
+
+    let _cb = find_sym(&file, SymbolKind::Method, "MyApp::Worker::load/1");
+    let _mcb = find_sym(&file, SymbolKind::Method, "MyApp::Worker::register/1");
+}
+
+/// Verifies ExUnit test modules (`use ExUnit.Case`), `describe` groups, `test` blocks,
+/// `setup` / `setup_all`, and suppression of assertion macros.
+pub fn contract_exunit_tests_and_describe_blocks<E: ElixirExtractor>(ext: &E) {
+    let src = r#"defmodule MyApp.ServiceTest do
+  use ExUnit.Case, async: true
+  alias MyApp.Service
+
+  setup do
+    Service.reset()
+    :ok
+  end
+
+  test "runs standalone" do
+    assert Service.ping() == :pong
+  end
+
+  describe "create/1" do
+    test "inserts record", %{user: user} do
+      res = Service.create(user)
+      assert res == :ok
+    end
+  end
+end
+"#;
+    let file = must_ok(
+        ext.extract_elixir_file("test/my_app/service_test.exs", src),
+        "extract exunit",
+    );
+
+    let test_mod = find_sym(&file, SymbolKind::Module, "MyApp::ServiceTest");
+    assert!(test_mod.is_test);
+    assert_has_ref(&file, &test_mod.id, "imports", "ExUnit::Case");
+    assert_has_ref(&file, &test_mod.id, "calls", "MyApp::Service::reset/0");
+
+    let standalone = find_sym(
+        &file,
+        SymbolKind::Function,
+        "MyApp::ServiceTest::test:runs standalone",
+    );
+    assert!(standalone.is_test);
+    assert_eq!(standalone.name, "test:runs standalone");
+    assert_has_ref(&file, &standalone.id, "calls", "MyApp::Service::ping/0");
+    assert_no_ref(&file, &standalone.id, "calls", "assert/1");
+
+    let described = find_sym(
+        &file,
+        SymbolKind::Function,
+        "MyApp::ServiceTest::test:create/1: inserts record",
+    );
+    assert!(described.is_test);
+    assert_eq!(described.name, "test:create/1: inserts record");
+    assert_has_ref(&file, &described.id, "calls", "MyApp::Service::create/1");
+    assert_no_ref(&file, &described.id, "calls", "assert/1");
+}
+
+/// Verifies repeated extractions are deterministic and adversarial inputs never panic.
+pub fn contract_determinism_and_no_panic<E: ElixirExtractor>(ext: &E) {
+    let src = r#"defmodule MyApp.Det do
+  alias MyApp.Dep
+  def run(x), do: x |> Dep.step(1)
+  def run(x, y), do: Dep.step(x, y)
+end
+"#;
+    let first = must_ok(ext.extract_elixir_file("lib/det.ex", src), "first run");
+    let second = must_ok(ext.extract_elixir_file("lib/det.ex", src), "second run");
+    assert_eq!(first, second);
+
+    for bad in [
+        "",
+        "\u{feff}defmodule A do\r\nend\r\n",
+        "defmodule",
+        "def (((",
+        "alias A.{",
+        "defimpl P, for: [",
+        "@callback",
+        "|> |> |>",
+        "&Foo.bar/",
+        "\"unterminated",
+    ] {
+        let _ = ext.extract_elixir_file("lib/adv.ex", bad);
+    }
+}
