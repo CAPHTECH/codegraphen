@@ -172,10 +172,12 @@ pub(crate) fn rebind_incremental_callers(
                 .as_deref()
                 .is_some_and(|src| {
                     let has_capture = !capture_bases.is_empty()
-                        && src.contains('&')
+                        && (src.contains('&') || src.contains("defimpl"))
                         && capture_bases.iter().any(|base| src.contains(base));
                     let has_type_ref = !added_elixir_type_names.is_empty()
-                        && (src.contains('%') || src.contains("defimpl"))
+                        && (src.contains('%')
+                            || src.contains("defimpl")
+                            || src.contains("@behaviour"))
                         && added_elixir_type_names.iter().any(|ty| src.contains(ty));
                     has_capture || has_type_ref
                 });

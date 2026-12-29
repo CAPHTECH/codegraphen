@@ -188,11 +188,32 @@ impl SymbolIndex {
                 ResolveOutcome::Unresolved
             }
             "implements" => {
+                if caller_lang_family == "elixir" {
+                    let exact: Vec<&SymbolEntry> = self
+                        .by_qualified
+                        .get(&target.name)
+                        .map(|idxs| {
+                            idxs.iter()
+                                .map(|&i| &self.entries[i])
+                                .filter(|e| {
+                                    e.language_family == "elixir"
+                                        && matches!(
+                                            e.cell_type.as_str(),
+                                            "code.trait"
+                                                | "code.interface"
+                                                | "code.module"
+                                                | "code.struct"
+                                        )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    return pick_best(&exact, caller_rel_path, caller_is_test)
+                        .map_or(ResolveOutcome::Unresolved, ResolveOutcome::Unique);
+                }
                 let cands = self.candidates_for_name(&target.name, |e| {
                     e.language_family == caller_lang_family
-                        && (matches!(e.cell_type.as_str(), "code.trait" | "code.interface")
-                            || (caller_lang_family == "elixir"
-                                && matches!(e.cell_type.as_str(), "code.module" | "code.struct")))
+                        && matches!(e.cell_type.as_str(), "code.trait" | "code.interface")
                 });
                 pick_best(&cands, caller_rel_path, caller_is_test)
                     .map_or(ResolveOutcome::Unresolved, ResolveOutcome::Unique)
@@ -1018,6 +1039,36 @@ mod tests {
         ) {
             ResolveOutcome::Unique(id) => assert_eq!(id, proto_method),
             _ => panic!("expected protocol dispatch MyApp::Proto::serialize/1"),
+        }
+
+        // Elixir `@behaviour` (`implements`) requires exact qualified module match.
+        let storage_mod = insert_ex(
+            &mut index,
+            "lib/my_app/storage.ex",
+            "module",
+            "MyApp::Storage",
+        );
+        assert!(matches!(
+            index.resolve(
+                "implements",
+                "lib/my_app/service.ex",
+                "elixir",
+                false,
+                &SymbolRefTarget::plain("Storage"),
+                &no_aliases,
+            ),
+            ResolveOutcome::Unresolved
+        ));
+        match index.resolve(
+            "implements",
+            "lib/my_app/service.ex",
+            "elixir",
+            false,
+            &SymbolRefTarget::plain("MyApp::Storage"),
+            &no_aliases,
+        ) {
+            ResolveOutcome::Unique(id) => assert_eq!(id, storage_mod),
+            _ => panic!("expected exact MyApp::Storage behaviour match"),
         }
     }
 }

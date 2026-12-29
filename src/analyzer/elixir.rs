@@ -747,6 +747,62 @@ fn extract_delegate_target(
     (target_mod, target_as)
 }
 
+struct DeclaredModuleName {
+    short_name: String,
+    qname: String,
+    implicit_alias: Option<(String, String)>,
+}
+
+fn resolve_declared_module_name(
+    raw_text: &str,
+    parent_enclosing: Option<&str>,
+) -> Option<DeclaredModuleName> {
+    let trimmed = raw_text.trim();
+    let is_absolute = trimmed.starts_with("Elixir.");
+    let raw_name = normalize_elixir_module_name(trimmed);
+    if raw_name.is_empty() {
+        return None;
+    }
+    let last_seg = |s: &str| s.rsplit("::").next().unwrap_or(s).to_owned();
+    if is_absolute {
+        return Some(DeclaredModuleName {
+            short_name: last_seg(&raw_name),
+            qname: raw_name,
+            implicit_alias: None,
+        });
+    }
+    if let Some(suffix) = raw_name.strip_prefix("__MODULE__::") {
+        let qname = qualify(parent_enclosing, suffix);
+        return Some(DeclaredModuleName {
+            short_name: last_seg(suffix),
+            qname,
+            implicit_alias: None,
+        });
+    }
+    if raw_name == "__MODULE__" {
+        let qname = parent_enclosing?.to_owned();
+        if qname.is_empty() {
+            return None;
+        }
+        return Some(DeclaredModuleName {
+            short_name: last_seg(&qname),
+            qname,
+            implicit_alias: None,
+        });
+    }
+    let qname = qualify(parent_enclosing, &raw_name);
+    let implicit_alias = parent_enclosing.and_then(|parent_mod| {
+        let first_seg = raw_name.split("::").next()?;
+        (!first_seg.is_empty())
+            .then(|| (first_seg.to_owned(), format!("{parent_mod}::{first_seg}")))
+    });
+    Some(DeclaredModuleName {
+        short_name: last_seg(&raw_name),
+        qname,
+        implicit_alias,
+    })
+}
+
 fn handle_defmodule(
     builder: &mut FileBuilder<'_>,
     call_node: Node<'_>,
@@ -757,32 +813,17 @@ fn handle_defmodule(
     let Some(name_node) = args.first() else {
         return;
     };
-    let raw_text = node_text(*name_node, builder.source).trim();
-    let is_absolute = raw_text.starts_with("Elixir.");
-    let raw_name = normalize_elixir_module_name(raw_text);
-    if raw_name.is_empty() {
+    let raw_text = node_text(*name_node, builder.source);
+    let Some(decl) =
+        resolve_declared_module_name(raw_text, parent_scope.enclosing_module.as_deref())
+    else {
         return;
-    }
-    let short_name = raw_name
-        .rsplit("::")
-        .next()
-        .unwrap_or(raw_name.as_str())
-        .to_owned();
-    let qname = if is_absolute {
-        raw_name.clone()
-    } else {
-        qualify(parent_scope.enclosing_module.as_deref(), &raw_name)
     };
-    if !is_absolute {
-        if let Some(parent_mod) = &parent_scope.enclosing_module {
-            if let Some(first_seg) = raw_name.split("::").next() {
-                if !first_seg.is_empty() {
-                    parent_scope
-                        .add_alias(first_seg.to_owned(), format!("{parent_mod}::{first_seg}"));
-                }
-            }
-        }
+    if let Some((alias_short, alias_full)) = decl.implicit_alias {
+        parent_scope.add_alias(alias_short, alias_full);
     }
+    let short_name = decl.short_name;
+    let qname = decl.qname;
     let body_stmts = collect_module_statements(call_node, builder.source);
 
     let sym_kind = if is_struct_or_exception_decl(&body_stmts, builder.source) {
@@ -822,22 +863,14 @@ fn handle_defprotocol(
     let Some(name_node) = args.first() else {
         return;
     };
-    let raw_text = node_text(*name_node, builder.source).trim();
-    let is_absolute = raw_text.starts_with("Elixir.");
-    let raw_name = normalize_elixir_module_name(raw_text);
-    if raw_name.is_empty() {
+    let raw_text = node_text(*name_node, builder.source);
+    let Some(decl) =
+        resolve_declared_module_name(raw_text, parent_scope.enclosing_module.as_deref())
+    else {
         return;
-    }
-    let short_name = raw_name
-        .rsplit("::")
-        .next()
-        .unwrap_or(raw_name.as_str())
-        .to_owned();
-    let qname = if is_absolute {
-        raw_name.clone()
-    } else {
-        qualify(parent_scope.enclosing_module.as_deref(), &raw_name)
     };
+    let short_name = decl.short_name;
+    let qname = decl.qname;
     let body_stmts = collect_module_statements(call_node, builder.source);
 
     let proto_id = builder.add_symbol(
@@ -1342,6 +1375,24 @@ fn is_ignored_local_call(name: &str) -> bool {
             | "inspect"
             | "to_string"
             | "to_charlist"
+            | "get_in"
+            | "put_in"
+            | "update_in"
+            | "pop_in"
+            | "get_and_update_in"
+            | "struct"
+            | "struct!"
+            | "binding"
+            | "var!"
+            | "destructure"
+            | "match?"
+            | "tap"
+            | "then"
+            | "dbg"
+            | "binary_part"
+            | "function_exported?"
+            | "macro_exported?"
+            | "is_non_struct_map"
             | "assert"
             | "refute"
             | "assert_raise"

@@ -1297,5 +1297,51 @@ end
         struct_ctx.outgoing
     );
 
+    // Adding a new method to an existing protocol rebinds an unchanged `defimpl` file's
+    // `implements_method` edge on incremental sync.
+    write(
+        &repo,
+        "lib/my_app/proto_ext.ex",
+        r#"defprotocol MyApp.TagProto do
+  def base(data)
+end
+"#,
+    );
+    write(
+        &repo,
+        "lib/my_app/proto_ext_impl.ex",
+        r#"defimpl MyApp.TagProto, for: MyApp.Accounts.User do
+  def base(u), do: u.id
+  def tag(u), do: u.name
+end
+"#,
+    );
+    sync_repository(&repo, &db, &registry).expect("sync before protocol method added");
+    write(
+        &repo,
+        "lib/my_app/proto_ext.ex",
+        r#"defprotocol MyApp.TagProto do
+  def base(data)
+  def tag(data)
+end
+"#,
+    );
+    sync_repository(&repo, &db, &registry).expect("sync after protocol method added");
+    let q_proto = CodeGraphQuery::open(&db).expect("open query after protocol method added");
+    let tag_impl_ctx = q_proto
+        .context(
+            "sym:lib/my_app/proto_ext_impl.ex:method:MyApp::Accounts::User[MyApp.TagProto]::tag/1",
+            false,
+            false,
+        )
+        .expect("proto impl tag context");
+    assert!(
+        tag_impl_ctx.outgoing.iter().any(|e| {
+            e.relation_type == "implements_method" && e.peer_label == "MyApp::TagProto::tag/1"
+        }),
+        "expected unchanged defimpl to rebind implements_method after protocol method added: {:?}",
+        tag_impl_ctx.outgoing
+    );
+
     let _ = fs::remove_dir_all(dir);
 }

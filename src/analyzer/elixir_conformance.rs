@@ -651,12 +651,17 @@ end
     def run, do: :ok
   end
 
+  defmodule __MODULE__.Child do
+    def ping, do: :ok
+  end
+
   defmodule Elixir.Shared do
     def run, do: :ok
   end
 
   def invoke do
     Inner.run()
+    __MODULE__.Child.ping()
     Shared.run()
   end
 end
@@ -665,6 +670,15 @@ end
         ext.extract_elixir_file("lib/implicit.ex", implicit_src),
         "extract implicit alias",
     );
+    let _child = find_sym(&implicit, SymbolKind::Module, "MyApp::Outer::Child");
+    assert_eq!(
+        count_sym(
+            &implicit,
+            SymbolKind::Module,
+            "MyApp::Outer::__MODULE__::Child"
+        ),
+        0
+    );
     let _shared = find_sym(&implicit, SymbolKind::Module, "Shared");
     assert_eq!(
         count_sym(&implicit, SymbolKind::Module, "MyApp::Outer::Shared"),
@@ -672,6 +686,12 @@ end
     );
     let invoke = find_sym(&implicit, SymbolKind::Function, "MyApp::Outer::invoke/0");
     assert_has_ref(&implicit, &invoke.id, "calls", "MyApp::Outer::Inner::run/0");
+    assert_has_ref(
+        &implicit,
+        &invoke.id,
+        "calls",
+        "MyApp::Outer::Child::ping/0",
+    );
     assert_has_ref(&implicit, &invoke.id, "calls", "Shared::run/0");
     assert_no_ref(
         &implicit,
@@ -703,6 +723,9 @@ end
   def use_except_import(x) do
     format(x)
     debug(x)
+    get_in(x, [:name])
+    put_in(x, [:a], 1)
+    update_in(x, [:a], &(&1 + 1))
   end
 end
 "#;
@@ -729,6 +752,9 @@ end
     assert_has_ref(&r3, &use_except.id, "calls", "MyApp::Helpers::format/1");
     assert_has_ref(&r3, &use_except.id, "calls", "debug/1");
     assert_no_ref(&r3, &use_except.id, "calls", "MyApp::Helpers::debug/1");
+    assert_no_ref(&r3, &use_except.id, "calls", "MyApp::Helpers::get_in/2");
+    assert_no_ref(&r3, &use_except.id, "calls", "MyApp::Helpers::put_in/3");
+    assert_no_ref(&r3, &use_except.id, "calls", "MyApp::Helpers::update_in/3");
 }
 
 /// Verifies `defprotocol`, `defimpl` (single and list `for:`), `@behaviour`, `@callback`,
