@@ -1747,6 +1747,83 @@ end
         "MyApp::Round15RequireExUnit::helper/0",
     );
     assert!(r15_req_helper.is_test);
+
+    // Round 16: arity-aware Kernel builtins (`send/1` vs `send/2`), `defdelegate` after a
+    // bodyless header, parenthesized keyword module bodies, and `Kernel.match?/2` pattern arg.
+    let r16_src = r#"defmodule MyApp.Round16Mailer do
+  import MyApp.Mailer
+
+  def dispatch(pid, msg) do
+    send(msg)
+    send(pid, msg)
+  end
+end
+
+defmodule MyApp.Round16Delegate do
+  def fetch(id, opts \\ [])
+  defdelegate fetch(id, opts), to: MyApp.Store
+end
+
+defmodule MyApp.Round16ParenMod, do: (alias MyApp.Dep; def foo(), do: Dep.bar())
+
+defmodule MyApp.Round16Match do
+  defp value, do: :v
+
+  def check(result) do
+    _ok = match?({:ok, value} when is_integer(value), result)
+    _st = match?(%MyApp.Inner{name: value}, result)
+    :ok
+  end
+
+  def check_no_leak(result) do
+    _ok = match?({:ok, value}, result)
+    value
+  end
+end
+"#;
+    let r16 = must_ok(
+        ext.extract_elixir_file("lib/round16.ex", r16_src),
+        "extract round16",
+    );
+
+    let r16_dispatch = find_sym(
+        &r16,
+        SymbolKind::Function,
+        "MyApp::Round16Mailer::dispatch/2",
+    );
+    assert_has_ref(&r16, &r16_dispatch.id, "calls", "MyApp::Mailer::send/1");
+    assert_no_ref(&r16, &r16_dispatch.id, "calls", "MyApp::Mailer::send/2");
+
+    let r16_fetch = find_sym(
+        &r16,
+        SymbolKind::Function,
+        "MyApp::Round16Delegate::fetch/2",
+    );
+    let (mk, mv) = encode_elixir_min_arity_entry(&r16_fetch.id, 1);
+    assert_eq!(
+        r16.import_aliases.get(&mk).map(String::as_str),
+        Some(mv.as_str())
+    );
+    assert_has_ref(&r16, &r16_fetch.id, "calls", "MyApp::Store::fetch/2");
+
+    let r16_paren_foo = find_sym(&r16, SymbolKind::Function, "MyApp::Round16ParenMod::foo/0");
+    assert_has_ref(&r16, &r16_paren_foo.id, "calls", "MyApp::Dep::bar/0");
+
+    let r16_check = find_sym(&r16, SymbolKind::Function, "MyApp::Round16Match::check/1");
+    assert_no_ref(&r16, &r16_check.id, "calls", "MyApp::Round16Match::value/0");
+    assert_has_ref(&r16, &r16_check.id, "references", "MyApp::Inner");
+
+    let r16_no_leak = find_sym(
+        &r16,
+        SymbolKind::Function,
+        "MyApp::Round16Match::check_no_leak/1",
+    );
+    assert_has_ref(
+        &r16,
+        &r16_no_leak.id,
+        "calls",
+        "MyApp::Round16Match::value/0",
+    );
 }
 
 /// Verifies `defprotocol`, `defimpl` (single and list `for:`), `@behaviour`, `@callback`,

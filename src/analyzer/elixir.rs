@@ -308,7 +308,7 @@ impl LexicalScope {
         if is_special_form_or_exunit(name) {
             return true;
         }
-        if is_kernel_builtin(name) {
+        if is_kernel_builtin(name, arity) {
             let key = (name.to_owned(), arity);
             if self.excluded_kernel.contains(&key) {
                 return false;
@@ -475,6 +475,16 @@ fn collect_body_statements<'tree>(container: Node<'tree>) -> Vec<Node<'tree>> {
     stmts
 }
 
+fn push_body_node<'tree>(node: Node<'tree>, out: &mut Vec<Node<'tree>>) {
+    if node.kind() == "block" {
+        for inner in collect_body_statements(node) {
+            push_body_node(inner, out);
+        }
+    } else {
+        out.push(node);
+    }
+}
+
 fn collect_call_body_nodes<'tree>(call_node: Node<'tree>, source: &str) -> Vec<Node<'tree>> {
     let mut nodes = Vec::new();
     if let Some(do_block) = find_do_block(call_node) {
@@ -482,7 +492,7 @@ fn collect_call_body_nodes<'tree>(call_node: Node<'tree>, source: &str) -> Vec<N
     }
     let args = call_positional_args(call_node);
     if let Some(do_val) = find_keyword_value(&args, source, "do") {
-        nodes.push(do_val);
+        push_body_node(do_val, &mut nodes);
     }
     nodes
 }
@@ -817,16 +827,11 @@ fn extract_statements(
                                 Some(&i) => i,
                                 None => {
                                     let i = clause_groups.len();
-                                    let (delegate_target, delegate_as) = if k == "defdelegate" {
-                                        extract_delegate_target(*stmt, builder.source, scope)
-                                    } else {
-                                        (None, None)
-                                    };
                                     clause_groups.push(MergedClauseGroup {
                                         ident: head.ident,
                                         min_arity: head.min_arity,
                                         max_arity: head.max_arity,
-                                        is_delegate: k == "defdelegate",
+                                        is_delegate: false,
                                         is_macro: matches!(
                                             k,
                                             "defmacro" | "defmacrop" | "defguard" | "defguardp"
@@ -834,8 +839,8 @@ fn extract_statements(
                                         clauses: Vec::new(),
                                         first_node: *stmt,
                                         last_node: *stmt,
-                                        delegate_target,
-                                        delegate_as,
+                                        delegate_target: None,
+                                        delegate_as: None,
                                     });
                                     group_indices.insert(key, i);
                                     i
@@ -843,6 +848,13 @@ fn extract_statements(
                             };
                             let group = &mut clause_groups[idx];
                             group.min_arity = group.min_arity.min(head.min_arity);
+                            if k == "defdelegate" {
+                                let (delegate_target, delegate_as) =
+                                    extract_delegate_target(*stmt, builder.source, scope);
+                                group.is_delegate = true;
+                                group.delegate_target = delegate_target;
+                                group.delegate_as = delegate_as;
+                            }
                             group.clauses.push(*stmt);
                             group.last_node = *stmt;
                             clause_scopes.push((idx, *stmt, scope.snapshot_directives()));
@@ -1666,107 +1678,114 @@ fn is_special_form_or_exunit(name: &str) -> bool {
     )
 }
 
-fn is_kernel_builtin(name: &str) -> bool {
+fn is_kernel_builtin(name: &str, arity: usize) -> bool {
     matches!(
-        name,
-        "if" | "unless"
-            | "raise"
-            | "reraise"
-            | "throw"
-            | "exit"
-            | "def"
-            | "defp"
-            | "defmacro"
-            | "defmacrop"
-            | "defguard"
-            | "defguardp"
-            | "defdelegate"
-            | "defmodule"
-            | "defprotocol"
-            | "defimpl"
-            | "defstruct"
-            | "defexception"
-            | "and"
-            | "or"
-            | "not"
-            | "in"
-            | "is_atom"
-            | "is_binary"
-            | "is_bitstring"
-            | "is_boolean"
-            | "is_exception"
-            | "is_float"
-            | "is_function"
-            | "is_integer"
-            | "is_list"
-            | "is_map"
-            | "is_map_key"
-            | "is_nil"
-            | "is_number"
-            | "is_pid"
-            | "is_port"
-            | "is_reference"
-            | "is_struct"
-            | "is_tuple"
-            | "length"
-            | "hd"
-            | "tl"
-            | "elem"
-            | "put_elem"
-            | "tuple_size"
-            | "map_size"
-            | "byte_size"
-            | "bit_size"
-            | "node"
-            | "self"
-            | "make_ref"
-            | "abs"
-            | "ceil"
-            | "floor"
-            | "round"
-            | "trunc"
-            | "div"
-            | "rem"
-            | "max"
-            | "min"
-            | "spawn"
-            | "spawn_link"
-            | "spawn_monitor"
-            | "send"
-            | "apply"
-            | "inspect"
-            | "to_string"
-            | "to_charlist"
-            | "get_in"
-            | "put_in"
-            | "update_in"
-            | "pop_in"
-            | "get_and_update_in"
-            | "struct"
-            | "struct!"
-            | "binding"
-            | "var!"
-            | "destructure"
-            | "match?"
-            | "tap"
-            | "then"
-            | "dbg"
-            | "binary_part"
-            | "function_exported?"
-            | "macro_exported?"
-            | "is_non_struct_map"
-            | "sigil_c"
-            | "sigil_C"
-            | "sigil_D"
-            | "sigil_N"
-            | "sigil_r"
-            | "sigil_R"
-            | "sigil_s"
-            | "sigil_S"
-            | "sigil_T"
-            | "sigil_U"
-            | "sigil_w"
-            | "sigil_W"
+        (name, arity),
+        (
+            "if" | "unless"
+                | "and"
+                | "or"
+                | "in"
+                | "elem"
+                | "div"
+                | "rem"
+                | "max"
+                | "min"
+                | "send"
+                | "get_in"
+                | "destructure"
+                | "match?"
+                | "tap"
+                | "then"
+                | "is_map_key"
+                | "sigil_c"
+                | "sigil_C"
+                | "sigil_D"
+                | "sigil_N"
+                | "sigil_r"
+                | "sigil_R"
+                | "sigil_s"
+                | "sigil_S"
+                | "sigil_T"
+                | "sigil_U"
+                | "sigil_w"
+                | "sigil_W",
+            2
+        ) | ("self" | "make_ref", 0)
+            | ("node" | "binding", 0 | 1)
+            | ("dbg", 0..=2)
+            | (
+                "throw"
+                    | "exit"
+                    | "defguard"
+                    | "defguardp"
+                    | "defstruct"
+                    | "defexception"
+                    | "not"
+                    | "is_atom"
+                    | "is_binary"
+                    | "is_bitstring"
+                    | "is_boolean"
+                    | "is_float"
+                    | "is_integer"
+                    | "is_list"
+                    | "is_map"
+                    | "is_nil"
+                    | "is_number"
+                    | "is_pid"
+                    | "is_port"
+                    | "is_reference"
+                    | "is_tuple"
+                    | "is_non_struct_map"
+                    | "length"
+                    | "hd"
+                    | "tl"
+                    | "tuple_size"
+                    | "map_size"
+                    | "byte_size"
+                    | "bit_size"
+                    | "abs"
+                    | "ceil"
+                    | "floor"
+                    | "round"
+                    | "trunc"
+                    | "to_string"
+                    | "to_charlist",
+                1
+            )
+            | (
+                "raise"
+                    | "def"
+                    | "defp"
+                    | "defmacro"
+                    | "defmacrop"
+                    | "defmodule"
+                    | "defprotocol"
+                    | "is_exception"
+                    | "is_function"
+                    | "is_struct"
+                    | "inspect"
+                    | "struct"
+                    | "struct!"
+                    | "var!"
+                    | "pop_in",
+                1 | 2
+            )
+            | ("spawn" | "spawn_link" | "spawn_monitor", 1 | 3)
+            | (
+                "reraise"
+                    | "defdelegate"
+                    | "defimpl"
+                    | "apply"
+                    | "put_in"
+                    | "update_in"
+                    | "get_and_update_in",
+                2 | 3
+            )
+            | (
+                "put_elem" | "binary_part" | "function_exported?" | "macro_exported?",
+                3
+            )
     )
 }
 
@@ -2083,6 +2102,22 @@ fn scan_expr(
                                 if let Some(do_block) = do_block {
                                     scan_quoted_ast(builder, do_block, from_id, scope, &stack);
                                 }
+                                return;
+                            }
+                            "match?"
+                                if piped_extra_arity == 0
+                                    && args.len() == 2
+                                    && !scope.is_local_or_explicit_import("match?", 2)
+                                    && scope.is_ignored_builtin("match?", 2) =>
+                            {
+                                let mut match_scope = scope.clone();
+                                collect_pattern_vars(
+                                    args[0],
+                                    builder.source,
+                                    &mut match_scope.bound_vars,
+                                );
+                                scan_pattern_refs(builder, args[0], from_id, &mut match_scope);
+                                scan_expr(builder, args[1], from_id, scope, 0);
                                 return;
                             }
                             _ => {}
