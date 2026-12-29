@@ -288,6 +288,16 @@ impl LexicalScope {
 
         format_elixir_arity_name(name, arity)
     }
+
+    fn single_eligible_unqualified_import(&self, name: &str, arity: usize) -> Option<&str> {
+        let key = (name.to_owned(), arity);
+        let mut eligible = self
+            .unqualified_imports
+            .iter()
+            .filter(|imp| !imp.excluded.contains(&key));
+        let first = eligible.next()?;
+        eligible.next().is_none().then_some(first.module.as_str())
+    }
 }
 
 struct MergedClauseGroup<'tree> {
@@ -680,14 +690,16 @@ fn extract_statements(
             scope.is_test,
         );
 
-        // Merge span and snippet across first..=last clause.
-        let end_line = group.last_node.end_position().row + 1;
-        let start_byte = group.first_node.start_byte();
-        let end_byte = group.last_node.end_byte();
-        if let Some(sym) = builder.symbols.iter_mut().find(|s| s.id == sym_id) {
-            sym.end_line = end_line;
-            if let Some(merged_slice) = builder.source.get(start_byte..end_byte) {
-                sym.snippet = truncate_snippet(merged_slice, 4000);
+        // Merge span and snippet across first..=last clause (O(1) on newly appended symbol).
+        if group.clauses.len() > 1 {
+            let end_line = group.last_node.end_position().row + 1;
+            let start_byte = group.first_node.start_byte();
+            let end_byte = group.last_node.end_byte();
+            if let Some(sym) = builder.symbols.last_mut().filter(|s| s.id == sym_id) {
+                sym.end_line = end_line;
+                if let Some(merged_slice) = builder.source.get(start_byte..end_byte) {
+                    sym.snippet = truncate_snippet(merged_slice, 4000);
+                }
             }
         }
 
@@ -1047,6 +1059,12 @@ fn handle_import(
         return;
     }
     builder.add_plain_ref(owner_id, "imports", resolved.clone());
+
+    // Replacing a previous `import` of the same module clears stale `only:` / `except:` bindings.
+    scope.imported_functions.retain(|_, m| m != &resolved);
+    scope
+        .unqualified_imports
+        .retain(|imp| imp.module != resolved);
 
     if let Some(only_node) = find_keyword_value(&args, builder.source, "only") {
         if only_node.kind() == "list" {
@@ -1585,6 +1603,42 @@ fn scan_expr(
                                 handle_use(builder, node, from_id, scope);
                                 return;
                             }
+                            "quote" => {
+                                for arg in args {
+                                    if arg.kind() == "keywords" {
+                                        let mut kc = arg.walk();
+                                        for pair in arg.named_children(&mut kc) {
+                                            if pair.kind() == "pair" {
+                                                let key = pair
+                                                    .child_by_field_name("key")
+                                                    .map(|k| {
+                                                        node_text(k, builder.source)
+                                                            .trim()
+                                                            .trim_end_matches(':')
+                                                            .trim()
+                                                    })
+                                                    .unwrap_or("");
+                                                if let Some(val) = pair.child_by_field_name("value")
+                                                {
+                                                    if key == "do" {
+                                                        scan_quoted_ast(
+                                                            builder, val, from_id, scope, 1,
+                                                        );
+                                                    } else {
+                                                        scan_expr(builder, val, from_id, scope, 0);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        scan_expr(builder, arg, from_id, scope, 0);
+                                    }
+                                }
+                                if let Some(do_block) = do_block {
+                                    scan_quoted_ast(builder, do_block, from_id, scope, 1);
+                                }
+                                return;
+                            }
                             _ => {}
                         }
                         let is_local_or_explicit_import = scope.has_local_def(fn_name, arity)
@@ -1713,14 +1767,26 @@ fn scan_expr(
                     builder.add_plain_ref(from_id, "calls", resolved);
                 }
             } else if !fn_name.is_empty()
+                && !fn_name.starts_with('_')
+                && !matches!(fn_name, "__MODULE__" | "__ENV__" | "__CALLER__" | "__DIR__")
                 && !scope.bound_vars.contains(fn_name)
-                && (scope.has_local_def(fn_name, 0)
+            {
+                if scope.has_local_def(fn_name, 0)
                     || scope
                         .imported_functions
-                        .contains_key(&(fn_name.to_owned(), 0)))
-            {
-                let resolved = scope.resolve_local_call(fn_name, 0);
-                builder.add_plain_ref(from_id, "calls", resolved);
+                        .contains_key(&(fn_name.to_owned(), 0))
+                {
+                    let resolved = scope.resolve_local_call(fn_name, 0);
+                    builder.add_plain_ref(from_id, "calls", resolved);
+                } else if !is_ignored_local_call(fn_name) {
+                    if let Some(imp_mod) = scope.single_eligible_unqualified_import(fn_name, 0) {
+                        builder.add_plain_ref(
+                            from_id,
+                            "calls",
+                            format!("{imp_mod}::{}", format_elixir_arity_name(fn_name, 0)),
+                        );
+                    }
+                }
             }
         }
         _ => {
@@ -1729,6 +1795,68 @@ fn scan_expr(
                 scan_expr(builder, child, from_id, scope, 0);
             }
         }
+    }
+}
+
+fn scan_quoted_ast(
+    builder: &mut FileBuilder<'_>,
+    node: Node<'_>,
+    from_id: &str,
+    scope: &mut LexicalScope,
+    quote_depth: usize,
+) {
+    if node.kind() == "call" {
+        match call_target_name(node, builder.source) {
+            Some("quote") => {
+                for arg in call_positional_args(node) {
+                    if arg.kind() == "keywords" {
+                        let mut kc = arg.walk();
+                        for pair in arg.named_children(&mut kc) {
+                            if pair.kind() == "pair" {
+                                let key = pair
+                                    .child_by_field_name("key")
+                                    .map(|k| {
+                                        node_text(k, builder.source)
+                                            .trim()
+                                            .trim_end_matches(':')
+                                            .trim()
+                                    })
+                                    .unwrap_or("");
+                                if let Some(val) = pair.child_by_field_name("value") {
+                                    let next_depth = if key == "do" {
+                                        quote_depth + 1
+                                    } else {
+                                        quote_depth
+                                    };
+                                    scan_quoted_ast(builder, val, from_id, scope, next_depth);
+                                }
+                            }
+                        }
+                    } else {
+                        scan_quoted_ast(builder, arg, from_id, scope, quote_depth);
+                    }
+                }
+                if let Some(do_block) = find_do_block(node) {
+                    scan_quoted_ast(builder, do_block, from_id, scope, quote_depth + 1);
+                }
+                return;
+            }
+            Some("unquote" | "unquote_splicing") => {
+                for arg in call_positional_args(node) {
+                    if quote_depth <= 1 {
+                        scan_expr(builder, arg, from_id, scope, 0);
+                    } else {
+                        scan_quoted_ast(builder, arg, from_id, scope, quote_depth - 1);
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        scan_quoted_ast(builder, child, from_id, scope, quote_depth);
     }
 }
 
@@ -1759,11 +1887,11 @@ fn collect_pattern_vars(node: Node<'_>, source: &str, out: &mut BTreeSet<String>
                 .child_by_field_name("operator")
                 .map(|op| node_text(op, source).trim())
                 .unwrap_or("");
-            if matches!(op_text, r"\\" | "when") {
+            if matches!(op_text, r"\\" | "when" | "in") {
                 if let Some(left) = node.child_by_field_name("left") {
                     collect_pattern_vars(left, source, out);
                 }
-            } else if matches!(op_text, "=" | "|") {
+            } else if matches!(op_text, "=" | "|" | "<>") {
                 if let Some(left) = node.child_by_field_name("left") {
                     collect_pattern_vars(left, source, out);
                 }
@@ -1783,7 +1911,7 @@ fn collect_pattern_vars(node: Node<'_>, source: &str, out: &mut BTreeSet<String>
                 collect_pattern_vars(child, source, out);
             }
         }
-        "map" | "tuple" | "list" | "bitstring" | "arguments" | "keywords" => {
+        "map" | "map_content" | "tuple" | "list" | "bitstring" | "arguments" | "keywords" => {
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 collect_pattern_vars(child, source, out);
@@ -1823,7 +1951,11 @@ fn scan_pattern_refs(
                 if let Some(right) = node.child_by_field_name("right") {
                     scan_expr(builder, right, from_id, scope, 0);
                 }
-            } else if matches!(op_text, "=" | "|") {
+            } else if op_text == "in" {
+                if let Some(left) = node.child_by_field_name("left") {
+                    scan_pattern_refs(builder, left, from_id, scope);
+                }
+            } else if matches!(op_text, "=" | "|" | "<>") {
                 if let Some(left) = node.child_by_field_name("left") {
                     scan_pattern_refs(builder, left, from_id, scope);
                 }
@@ -1856,7 +1988,7 @@ fn scan_pattern_refs(
                 scan_pattern_refs(builder, val, from_id, scope);
             }
         }
-        "map" | "tuple" | "list" | "bitstring" | "arguments" | "keywords" => {
+        "map" | "map_content" | "tuple" | "list" | "bitstring" | "arguments" | "keywords" => {
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 scan_pattern_refs(builder, child, from_id, scope);

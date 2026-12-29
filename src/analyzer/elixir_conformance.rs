@@ -860,6 +860,83 @@ end
     );
     assert_has_ref(&r8, &kw_fn.id, "calls", "Accounts::fetch/0");
     assert_no_ref(&r8, &kw_fn.id, "calls", "MyApp::Accounts::fetch/0");
+
+    // Round-9 regressions: map_content patterns, import replacement, quoted AST vs unquote,
+    // and bare zero-arity calls from a single unqualified import.
+    let r9_src = r#"defmodule MyApp.Round9 do
+  import MyApp.Helpers
+  import MyApp.Helpers, only: [foo: 1, current_user: 0]
+
+  defp helper, do: 1
+
+  def map_bind(%{value: helper}), do: helper
+  def map_struct(%{inner: %MyApp.Inner{id: x}}), do: x
+
+  def reimport_check(x) do
+    foo(x)
+    bar(x)
+  end
+
+  def build_quote do
+    quote do
+      MyApp.Client.fetch(unquote(compute()))
+    end
+  end
+
+  def build_bind_quoted do
+    quote bind_quoted: [v: compute()] do
+      MyApp.Client.fetch(v)
+    end
+  end
+end
+
+defmodule MyApp.Round9Unqual do
+  import MyApp.Helpers
+  def run, do: current_user
+  def shadowed(%{u: current_user}), do: current_user
+end
+"#;
+    let r9 = must_ok(
+        ext.extract_elixir_file("lib/round9.ex", r9_src),
+        "extract round9",
+    );
+    let map_bind = find_sym(&r9, SymbolKind::Function, "MyApp::Round9::map_bind/1");
+    assert_no_ref(&r9, &map_bind.id, "calls", "MyApp::Round9::helper/0");
+
+    let map_struct = find_sym(&r9, SymbolKind::Function, "MyApp::Round9::map_struct/1");
+    assert_has_ref(&r9, &map_struct.id, "references", "MyApp::Inner");
+
+    let reimport = find_sym(&r9, SymbolKind::Function, "MyApp::Round9::reimport_check/1");
+    assert_has_ref(&r9, &reimport.id, "calls", "MyApp::Helpers::foo/1");
+    assert_has_ref(&r9, &reimport.id, "calls", "bar/1");
+    assert_no_ref(&r9, &reimport.id, "calls", "MyApp::Helpers::bar/1");
+
+    let build_quote = find_sym(&r9, SymbolKind::Function, "MyApp::Round9::build_quote/0");
+    assert_has_ref(&r9, &build_quote.id, "calls", "compute/0");
+    assert_no_ref(&r9, &build_quote.id, "calls", "MyApp::Client::fetch/1");
+
+    let build_bq = find_sym(
+        &r9,
+        SymbolKind::Function,
+        "MyApp::Round9::build_bind_quoted/0",
+    );
+    assert_has_ref(&r9, &build_bq.id, "calls", "compute/0");
+    assert_no_ref(&r9, &build_bq.id, "calls", "MyApp::Client::fetch/1");
+
+    let unqual_run = find_sym(&r9, SymbolKind::Function, "MyApp::Round9Unqual::run/0");
+    assert_has_ref(
+        &r9,
+        &unqual_run.id,
+        "calls",
+        "MyApp::Helpers::current_user/0",
+    );
+    let unqual_shadow = find_sym(&r9, SymbolKind::Function, "MyApp::Round9Unqual::shadowed/1");
+    assert_no_ref(
+        &r9,
+        &unqual_shadow.id,
+        "calls",
+        "MyApp::Helpers::current_user/0",
+    );
 }
 
 /// Verifies `defprotocol`, `defimpl` (single and list `for:`), `@behaviour`, `@callback`,
