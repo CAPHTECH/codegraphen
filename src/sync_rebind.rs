@@ -50,6 +50,7 @@ pub(crate) fn rebind_incremental_callers(
 ) -> Result<BTreeSet<String>> {
     let mut added_short_names = BTreeSet::new();
     let mut added_elixir_callable_bases = BTreeSet::new();
+    let mut added_elixir_type_names = BTreeSet::new();
     for extracted in ctx.parsed_files {
         let is_elixir = extracted.language == "elixir";
         for sym in &extracted.symbols {
@@ -58,16 +59,24 @@ pub(crate) fn rebind_incremental_callers(
                 if let Some((_, tail)) = sym.qualified_name.rsplit_once("::") {
                     added_short_names.insert(tail);
                 }
-                if is_elixir
-                    && matches!(
-                        sym.kind,
-                        crate::model::SymbolKind::Function | crate::model::SymbolKind::Method
-                    )
-                {
-                    if let Some((base, _)) =
-                        crate::analyzer::elixir_spec::split_elixir_arity_name(&sym.name)
-                    {
-                        added_elixir_callable_bases.insert(base);
+                if is_elixir {
+                    match sym.kind {
+                        crate::model::SymbolKind::Function | crate::model::SymbolKind::Method => {
+                            if let Some((base, _)) =
+                                crate::analyzer::elixir_spec::split_elixir_arity_name(&sym.name)
+                            {
+                                added_elixir_callable_bases.insert(base);
+                            }
+                        }
+                        crate::model::SymbolKind::Struct
+                        | crate::model::SymbolKind::Module
+                        | crate::model::SymbolKind::Interface
+                        | crate::model::SymbolKind::TypeAlias
+                            if !sym.name.is_empty() =>
+                        {
+                            added_elixir_type_names.insert(sym.name.as_str());
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -143,28 +152,34 @@ pub(crate) fn rebind_incremental_callers(
         }
     }
 
-    // Unresolved Elixir function captures (`&Mod.fun/1`) emit no placeholder stub,
-    // so when a function is added or a default argument widens newly callable arities,
-    // re-parse surviving Elixir files containing `&` and any matching base function name.
+    // Unresolved Elixir captures (`&Mod.fun/1`), struct literals (`%Mod.User{}`), and
+    // protocol impl targets (`defimpl P, for: Mod.User`) emit no placeholder stub, so
+    // re-parse surviving Elixir files whose source could reference a newly added target.
     let mut capture_bases = added_elixir_callable_bases;
     for name in ctx.widened_elixir_arity_names {
         if let Some((base, _)) = crate::analyzer::elixir_spec::split_elixir_arity_name(name) {
             capture_bases.insert(base);
         }
     }
-    if !capture_bases.is_empty() {
+    if !capture_bases.is_empty() || !added_elixir_type_names.is_empty() {
         for (uri, rec) in ctx.existing_files {
             if rec.language != "elixir" || !real_caller(uri) || affected_callers.contains(uri) {
                 continue;
             }
-            let has_capture = src_cache
+            let maybe_affected = src_cache
                 .entry(uri.clone())
                 .or_insert_with(|| std::fs::read_to_string(ctx.repo_root.join(uri)).ok())
                 .as_deref()
                 .is_some_and(|src| {
-                    src.contains('&') && capture_bases.iter().any(|base| src.contains(base))
+                    let has_capture = !capture_bases.is_empty()
+                        && src.contains('&')
+                        && capture_bases.iter().any(|base| src.contains(base));
+                    let has_type_ref = !added_elixir_type_names.is_empty()
+                        && (src.contains('%') || src.contains("defimpl"))
+                        && added_elixir_type_names.iter().any(|ty| src.contains(ty));
+                    has_capture || has_type_ref
                 });
-            if has_capture {
+            if maybe_affected {
                 affected_callers.insert(uri.clone());
             }
         }

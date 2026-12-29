@@ -944,5 +944,80 @@ mod tests {
             "elixir"
         ));
         assert!(!is_external_stdlib_path_for_family("Kernel::new", "rust"));
+
+        // Behaviour module declaring both `@callback run/1` (code.method) and `def run/1`
+        // (code.function) resolves calls to the executable function instead of becoming ambiguous;
+        // callback-only declarations on a `code.module` stay unresolved while `defprotocol`
+        // (`code.interface`) dispatch methods remain reachable.
+        let _beh_mod = insert_ex(&mut index, "lib/my_app/beh.ex", "module", "MyApp::Beh");
+        let beh_fn = insert_ex(
+            &mut index,
+            "lib/my_app/beh.ex",
+            "function",
+            "MyApp::Beh::run/1",
+        );
+        let _beh_cb = insert_ex(
+            &mut index,
+            "lib/my_app/beh.ex",
+            "method",
+            "MyApp::Beh::run/1",
+        );
+        let _cb_only_mod = insert_ex(
+            &mut index,
+            "lib/my_app/callback_only.ex",
+            "module",
+            "MyApp::CallbackOnly",
+        );
+        let _cb_only = insert_ex(
+            &mut index,
+            "lib/my_app/callback_only.ex",
+            "method",
+            "MyApp::CallbackOnly::missing/1",
+        );
+        let _proto_iface = insert_ex(
+            &mut index,
+            "lib/my_app/proto.ex",
+            "interface",
+            "MyApp::Proto",
+        );
+        let proto_method = insert_ex(
+            &mut index,
+            "lib/my_app/proto.ex",
+            "method",
+            "MyApp::Proto::serialize/1",
+        );
+        match index.resolve(
+            "calls",
+            "lib/my_app/service.ex",
+            "elixir",
+            false,
+            &SymbolRefTarget::plain("MyApp::Beh::run/1"),
+            &no_aliases,
+        ) {
+            ResolveOutcome::Unique(id) => assert_eq!(id, beh_fn),
+            _ => panic!("expected executable MyApp::Beh::run/1 over @callback"),
+        }
+        assert!(matches!(
+            index.resolve(
+                "calls",
+                "lib/my_app/service.ex",
+                "elixir",
+                false,
+                &SymbolRefTarget::plain("MyApp::CallbackOnly::missing/1"),
+                &no_aliases,
+            ),
+            ResolveOutcome::Unresolved
+        ));
+        match index.resolve(
+            "calls",
+            "lib/my_app/service.ex",
+            "elixir",
+            false,
+            &SymbolRefTarget::plain("MyApp::Proto::serialize/1"),
+            &no_aliases,
+        ) {
+            ResolveOutcome::Unique(id) => assert_eq!(id, proto_method),
+            _ => panic!("expected protocol dispatch MyApp::Proto::serialize/1"),
+        }
     }
 }

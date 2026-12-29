@@ -36,7 +36,10 @@ impl SymbolIndex {
                     .map(|idxs| {
                         idxs.iter()
                             .map(|&i| &self.entries[i])
-                            .filter(|e| e.language_family == "elixir" && is_callable(&e.cell_type))
+                            .filter(|e| {
+                                e.language_family == "elixir"
+                                    && self.is_elixir_executable_callable(e)
+                            })
                             .collect()
                     })
                     .unwrap_or_default();
@@ -510,6 +513,27 @@ impl SymbolIndex {
                     && e.matches_type_method(ty, method)
             })
             .collect()
+    }
+
+    pub(crate) fn is_elixir_executable_callable(&self, entry: &SymbolEntry) -> bool {
+        match entry.cell_type.as_str() {
+            "code.function" => true,
+            "code.method" => {
+                let Some((owner_part, _)) = entry.qualified_name.rsplit_once("::") else {
+                    return false;
+                };
+                if owner_part.ends_with(']') {
+                    return true;
+                }
+                self.by_qualified.get(owner_part).is_some_and(|idxs| {
+                    idxs.iter().any(|&i| {
+                        let owner = &self.entries[i];
+                        owner.language_family == "elixir" && owner.cell_type == "code.interface"
+                    })
+                })
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn elixir_default_arg_type_candidates<'a>(

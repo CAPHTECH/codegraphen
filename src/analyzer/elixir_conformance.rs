@@ -644,14 +644,20 @@ end
         "MyApp::Internal::Secret::open/1",
     );
 
-    // Nested defmodule implicitly aliases itself in its enclosing module.
+    // Nested defmodule implicitly aliases itself in its enclosing module, while
+    // `defmodule Elixir.Shared` defines the absolute top-level module without aliasing.
     let implicit_src = r#"defmodule MyApp.Outer do
   defmodule Inner do
     def run, do: :ok
   end
 
+  defmodule Elixir.Shared do
+    def run, do: :ok
+  end
+
   def invoke do
     Inner.run()
+    Shared.run()
   end
 end
 "#;
@@ -659,8 +665,20 @@ end
         ext.extract_elixir_file("lib/implicit.ex", implicit_src),
         "extract implicit alias",
     );
+    let _shared = find_sym(&implicit, SymbolKind::Module, "Shared");
+    assert_eq!(
+        count_sym(&implicit, SymbolKind::Module, "MyApp::Outer::Shared"),
+        0
+    );
     let invoke = find_sym(&implicit, SymbolKind::Function, "MyApp::Outer::invoke/0");
     assert_has_ref(&implicit, &invoke.id, "calls", "MyApp::Outer::Inner::run/0");
+    assert_has_ref(&implicit, &invoke.id, "calls", "Shared::run/0");
+    assert_no_ref(
+        &implicit,
+        &invoke.id,
+        "calls",
+        "MyApp::Outer::Shared::run/0",
+    );
 
     // Absolute `Elixir.` prefix bypasses aliases, function-level rescue/after stay isolated,
     // and `import ..., except:` retains non-excluded unqualified calls.

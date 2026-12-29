@@ -1260,5 +1260,42 @@ end
         late_ctx.outgoing
     );
 
+    // Adding a brand-new struct file rebinds an unchanged `%MyApp.LateStruct{}` literal.
+    write(
+        &repo,
+        "lib/my_app/struct_holder.ex",
+        r#"defmodule MyApp.StructHolder do
+  alias MyApp.LateStruct
+  def build, do: %LateStruct{id: 1}
+end
+"#,
+    );
+    sync_repository(&repo, &db, &registry).expect("sync before LateStruct exists");
+    write(
+        &repo,
+        "lib/my_app/late_struct.ex",
+        r#"defmodule MyApp.LateStruct do
+  defstruct [:id]
+end
+"#,
+    );
+    sync_repository(&repo, &db, &registry).expect("sync after LateStruct added");
+    let q_struct = CodeGraphQuery::open(&db).expect("open query after LateStruct added");
+    let struct_ctx = q_struct
+        .context(
+            "sym:lib/my_app/struct_holder.ex:function:MyApp::StructHolder::build/0",
+            false,
+            false,
+        )
+        .expect("struct_holder context");
+    assert!(
+        struct_ctx
+            .outgoing
+            .iter()
+            .any(|e| e.relation_type == "references" && e.peer_label == "MyApp::LateStruct"),
+        "expected unchanged struct literal to rebind after LateStruct added: {:?}",
+        struct_ctx.outgoing
+    );
+
     let _ = fs::remove_dir_all(dir);
 }

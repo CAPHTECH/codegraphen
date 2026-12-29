@@ -757,7 +757,9 @@ fn handle_defmodule(
     let Some(name_node) = args.first() else {
         return;
     };
-    let raw_name = normalize_elixir_module_name(node_text(*name_node, builder.source));
+    let raw_text = node_text(*name_node, builder.source).trim();
+    let is_absolute = raw_text.starts_with("Elixir.");
+    let raw_name = normalize_elixir_module_name(raw_text);
     if raw_name.is_empty() {
         return;
     }
@@ -766,11 +768,18 @@ fn handle_defmodule(
         .next()
         .unwrap_or(raw_name.as_str())
         .to_owned();
-    let qname = qualify(parent_scope.enclosing_module.as_deref(), &raw_name);
-    if let Some(parent_mod) = &parent_scope.enclosing_module {
-        if let Some(first_seg) = raw_name.split("::").next() {
-            if !first_seg.is_empty() {
-                parent_scope.add_alias(first_seg.to_owned(), format!("{parent_mod}::{first_seg}"));
+    let qname = if is_absolute {
+        raw_name.clone()
+    } else {
+        qualify(parent_scope.enclosing_module.as_deref(), &raw_name)
+    };
+    if !is_absolute {
+        if let Some(parent_mod) = &parent_scope.enclosing_module {
+            if let Some(first_seg) = raw_name.split("::").next() {
+                if !first_seg.is_empty() {
+                    parent_scope
+                        .add_alias(first_seg.to_owned(), format!("{parent_mod}::{first_seg}"));
+                }
             }
         }
     }
@@ -813,7 +822,9 @@ fn handle_defprotocol(
     let Some(name_node) = args.first() else {
         return;
     };
-    let raw_name = normalize_elixir_module_name(node_text(*name_node, builder.source));
+    let raw_text = node_text(*name_node, builder.source).trim();
+    let is_absolute = raw_text.starts_with("Elixir.");
+    let raw_name = normalize_elixir_module_name(raw_text);
     if raw_name.is_empty() {
         return;
     }
@@ -822,7 +833,11 @@ fn handle_defprotocol(
         .next()
         .unwrap_or(raw_name.as_str())
         .to_owned();
-    let qname = qualify(parent_scope.enclosing_module.as_deref(), &raw_name);
+    let qname = if is_absolute {
+        raw_name.clone()
+    } else {
+        qualify(parent_scope.enclosing_module.as_deref(), &raw_name)
+    };
     let body_stmts = collect_module_statements(call_node, builder.source);
 
     let proto_id = builder.add_symbol(
