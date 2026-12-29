@@ -1,6 +1,7 @@
-# Inductive model of Elixir incremental caller rebinding for ID-preserving
-# resolution-metadata transitions (`min_arity`, `is_macro`, `is_test`, and
-# protocol <-> behaviour callback `exec_callable`).
+# Inductive model of Elixir incremental caller rebinding across ID-preserving
+# resolution-metadata transitions (`min_arity`, `is_macro`, `is_test`,
+# protocol <-> behaviour callback `exec_callable`, `is_private` visibility,
+# and competing definitions added/removed in another file).
 # Mirrors:
 # - src/sync.rs#sync_repository
 # - src/sync_rebind.rs#rebind_incremental_callers
@@ -15,41 +16,49 @@ var fs_arity_matches
 var fs_kind_matches
 var fs_prod_visible
 var fs_exec_callable
+var fs_vis_public
+var fs_has_competitor
 
 var db_arity_matches
 var db_kind_matches
 var db_prod_visible
 var db_exec_callable
+var db_vis_public
+var db_has_competitor
 
 var db_synced
-var inc_edge_bound
+enum inc_edge_state = bound | ambiguous | unresolved
 
 init db_synced
-init fs_arity_matches and fs_kind_matches and fs_prod_visible and fs_exec_callable
-init db_arity_matches and db_kind_matches and db_prod_visible and db_exec_callable
-init inc_edge_bound
+init fs_arity_matches and fs_kind_matches and fs_prod_visible and fs_exec_callable and fs_vis_public and not fs_has_competitor
+init db_arity_matches and db_kind_matches and db_prod_visible and db_exec_callable and db_vis_public and not db_has_competitor
+init inc_edge_state == bound
 
 # File A edits change resolution-affecting metadata WITHOUT changing symbol IDs.
-action edit_toggle_min_arity: true => (next.fs_arity_matches <-> not fs_arity_matches) and (next.fs_kind_matches <-> fs_kind_matches) and (next.fs_prod_visible <-> fs_prod_visible) and (next.fs_exec_callable <-> fs_exec_callable) and not next.db_synced and (next.db_arity_matches <-> db_arity_matches) and (next.db_kind_matches <-> db_kind_matches) and (next.db_prod_visible <-> db_prod_visible) and (next.db_exec_callable <-> db_exec_callable) and (next.inc_edge_bound <-> inc_edge_bound)
+action edit_toggle_min_arity: true => (next.fs_arity_matches <-> not fs_arity_matches) and (next.fs_kind_matches <-> fs_kind_matches) and (next.fs_prod_visible <-> fs_prod_visible) and (next.fs_exec_callable <-> fs_exec_callable) and (next.fs_vis_public <-> fs_vis_public) and (next.fs_has_competitor <-> fs_has_competitor) and not next.db_synced and (next.db_arity_matches <-> db_arity_matches) and (next.db_kind_matches <-> db_kind_matches) and (next.db_prod_visible <-> db_prod_visible) and (next.db_exec_callable <-> db_exec_callable) and (next.db_vis_public <-> db_vis_public) and (next.db_has_competitor <-> db_has_competitor) and next.inc_edge_state == inc_edge_state
 
-action edit_toggle_macro: true => (next.fs_kind_matches <-> not fs_kind_matches) and (next.fs_arity_matches <-> fs_arity_matches) and (next.fs_prod_visible <-> fs_prod_visible) and (next.fs_exec_callable <-> fs_exec_callable) and not next.db_synced and (next.db_arity_matches <-> db_arity_matches) and (next.db_kind_matches <-> db_kind_matches) and (next.db_prod_visible <-> db_prod_visible) and (next.db_exec_callable <-> db_exec_callable) and (next.inc_edge_bound <-> inc_edge_bound)
+action edit_toggle_macro: true => (next.fs_kind_matches <-> not fs_kind_matches) and (next.fs_arity_matches <-> fs_arity_matches) and (next.fs_prod_visible <-> fs_prod_visible) and (next.fs_exec_callable <-> fs_exec_callable) and (next.fs_vis_public <-> fs_vis_public) and (next.fs_has_competitor <-> fs_has_competitor) and not next.db_synced and (next.db_arity_matches <-> db_arity_matches) and (next.db_kind_matches <-> db_kind_matches) and (next.db_prod_visible <-> db_prod_visible) and (next.db_exec_callable <-> db_exec_callable) and (next.db_vis_public <-> db_vis_public) and (next.db_has_competitor <-> db_has_competitor) and next.inc_edge_state == inc_edge_state
 
-action edit_toggle_is_test: true => (next.fs_prod_visible <-> not fs_prod_visible) and (next.fs_arity_matches <-> fs_arity_matches) and (next.fs_kind_matches <-> fs_kind_matches) and (next.fs_exec_callable <-> fs_exec_callable) and not next.db_synced and (next.db_arity_matches <-> db_arity_matches) and (next.db_kind_matches <-> db_kind_matches) and (next.db_prod_visible <-> db_prod_visible) and (next.db_exec_callable <-> db_exec_callable) and (next.inc_edge_bound <-> inc_edge_bound)
+action edit_toggle_is_test: true => (next.fs_prod_visible <-> not fs_prod_visible) and (next.fs_arity_matches <-> fs_arity_matches) and (next.fs_kind_matches <-> fs_kind_matches) and (next.fs_exec_callable <-> fs_exec_callable) and (next.fs_vis_public <-> fs_vis_public) and (next.fs_has_competitor <-> fs_has_competitor) and not next.db_synced and (next.db_arity_matches <-> db_arity_matches) and (next.db_kind_matches <-> db_kind_matches) and (next.db_prod_visible <-> db_prod_visible) and (next.db_exec_callable <-> db_exec_callable) and (next.db_vis_public <-> db_vis_public) and (next.db_has_competitor <-> db_has_competitor) and next.inc_edge_state == inc_edge_state
 
-action edit_toggle_protocol_callback: true => (next.fs_exec_callable <-> not fs_exec_callable) and (next.fs_arity_matches <-> fs_arity_matches) and (next.fs_kind_matches <-> fs_kind_matches) and (next.fs_prod_visible <-> fs_prod_visible) and not next.db_synced and (next.db_arity_matches <-> db_arity_matches) and (next.db_kind_matches <-> db_kind_matches) and (next.db_prod_visible <-> db_prod_visible) and (next.db_exec_callable <-> db_exec_callable) and (next.inc_edge_bound <-> inc_edge_bound)
+action edit_toggle_protocol_callback: true => (next.fs_exec_callable <-> not fs_exec_callable) and (next.fs_arity_matches <-> fs_arity_matches) and (next.fs_kind_matches <-> fs_kind_matches) and (next.fs_prod_visible <-> fs_prod_visible) and (next.fs_vis_public <-> fs_vis_public) and (next.fs_has_competitor <-> fs_has_competitor) and not next.db_synced and (next.db_arity_matches <-> db_arity_matches) and (next.db_kind_matches <-> db_kind_matches) and (next.db_prod_visible <-> db_prod_visible) and (next.db_exec_callable <-> db_exec_callable) and (next.db_vis_public <-> db_vis_public) and (next.db_has_competitor <-> db_has_competitor) and next.inc_edge_state == inc_edge_state
 
-# Incremental sync commits file_a metadata and adds any changed symbol to `changed_meta_cell_ids`,
-# triggering rebinding of unchanged caller file_b to match fresh resolution.
-action sync_incremental: not db_synced => (next.fs_arity_matches <-> fs_arity_matches) and (next.fs_kind_matches <-> fs_kind_matches) and (next.fs_prod_visible <-> fs_prod_visible) and (next.fs_exec_callable <-> fs_exec_callable) and (next.db_arity_matches <-> fs_arity_matches) and (next.db_kind_matches <-> fs_kind_matches) and (next.db_prod_visible <-> fs_prod_visible) and (next.db_exec_callable <-> fs_exec_callable) and next.db_synced and (((db_arity_matches <-> fs_arity_matches) and (db_kind_matches <-> fs_kind_matches) and (db_prod_visible <-> fs_prod_visible) and (db_exec_callable <-> fs_exec_callable)) -> (next.inc_edge_bound <-> inc_edge_bound)) and (not ((db_arity_matches <-> fs_arity_matches) and (db_kind_matches <-> fs_kind_matches) and (db_prod_visible <-> fs_prod_visible) and (db_exec_callable <-> fs_exec_callable)) -> (next.inc_edge_bound <-> (fs_arity_matches and fs_kind_matches and fs_prod_visible and fs_exec_callable)))
+action edit_toggle_private: true => (next.fs_vis_public <-> not fs_vis_public) and (next.fs_arity_matches <-> fs_arity_matches) and (next.fs_kind_matches <-> fs_kind_matches) and (next.fs_prod_visible <-> fs_prod_visible) and (next.fs_exec_callable <-> fs_exec_callable) and (next.fs_has_competitor <-> fs_has_competitor) and not next.db_synced and (next.db_arity_matches <-> db_arity_matches) and (next.db_kind_matches <-> db_kind_matches) and (next.db_prod_visible <-> db_prod_visible) and (next.db_exec_callable <-> db_exec_callable) and (next.db_vis_public <-> db_vis_public) and (next.db_has_competitor <-> db_has_competitor) and next.inc_edge_state == inc_edge_state
+
+action edit_toggle_competitor: true => (next.fs_has_competitor <-> not fs_has_competitor) and (next.fs_arity_matches <-> fs_arity_matches) and (next.fs_kind_matches <-> fs_kind_matches) and (next.fs_prod_visible <-> fs_prod_visible) and (next.fs_exec_callable <-> fs_exec_callable) and (next.fs_vis_public <-> fs_vis_public) and not next.db_synced and (next.db_arity_matches <-> db_arity_matches) and (next.db_kind_matches <-> db_kind_matches) and (next.db_prod_visible <-> db_prod_visible) and (next.db_exec_callable <-> db_exec_callable) and (next.db_vis_public <-> db_vis_public) and (next.db_has_competitor <-> db_has_competitor) and next.inc_edge_state == inc_edge_state
+
+# Incremental sync commits file_a metadata and adds any changed or competing symbol
+# to the rebind set, re-resolving unchanged caller file_b to match fresh resolution.
+action sync_incremental: not db_synced => (next.fs_arity_matches <-> fs_arity_matches) and (next.fs_kind_matches <-> fs_kind_matches) and (next.fs_prod_visible <-> fs_prod_visible) and (next.fs_exec_callable <-> fs_exec_callable) and (next.fs_vis_public <-> fs_vis_public) and (next.fs_has_competitor <-> fs_has_competitor) and (next.db_arity_matches <-> fs_arity_matches) and (next.db_kind_matches <-> fs_kind_matches) and (next.db_prod_visible <-> fs_prod_visible) and (next.db_exec_callable <-> fs_exec_callable) and (next.db_vis_public <-> fs_vis_public) and (next.db_has_competitor <-> fs_has_competitor) and next.db_synced and (((db_arity_matches <-> fs_arity_matches) and (db_kind_matches <-> fs_kind_matches) and (db_prod_visible <-> fs_prod_visible) and (db_exec_callable <-> fs_exec_callable) and (db_vis_public <-> fs_vis_public) and (db_has_competitor <-> fs_has_competitor)) -> next.inc_edge_state == inc_edge_state) and (not ((db_arity_matches <-> fs_arity_matches) and (db_kind_matches <-> fs_kind_matches) and (db_prod_visible <-> fs_prod_visible) and (db_exec_callable <-> fs_exec_callable) and (db_vis_public <-> fs_vis_public) and (db_has_competitor <-> fs_has_competitor)) -> (((fs_arity_matches and fs_kind_matches and fs_prod_visible and fs_exec_callable and fs_vis_public and not fs_has_competitor) -> next.inc_edge_state == bound) and ((fs_arity_matches and fs_kind_matches and fs_prod_visible and fs_exec_callable and fs_vis_public and fs_has_competitor) -> next.inc_edge_state == ambiguous) and (not (fs_arity_matches and fs_kind_matches and fs_prod_visible and fs_exec_callable and fs_vis_public) -> next.inc_edge_state == unresolved)))
 
 # No-op sync when already clean.
-action sync_noop: db_synced => (next.fs_arity_matches <-> fs_arity_matches) and (next.fs_kind_matches <-> fs_kind_matches) and (next.fs_prod_visible <-> fs_prod_visible) and (next.fs_exec_callable <-> fs_exec_callable) and (next.db_arity_matches <-> db_arity_matches) and (next.db_kind_matches <-> db_kind_matches) and (next.db_prod_visible <-> db_prod_visible) and (next.db_exec_callable <-> db_exec_callable) and (next.db_synced <-> db_synced) and (next.inc_edge_bound <-> inc_edge_bound)
+action sync_noop: db_synced => (next.fs_arity_matches <-> fs_arity_matches) and (next.fs_kind_matches <-> fs_kind_matches) and (next.fs_prod_visible <-> fs_prod_visible) and (next.fs_exec_callable <-> fs_exec_callable) and (next.fs_vis_public <-> fs_vis_public) and (next.fs_has_competitor <-> fs_has_competitor) and (next.db_arity_matches <-> db_arity_matches) and (next.db_kind_matches <-> db_kind_matches) and (next.db_prod_visible <-> db_prod_visible) and (next.db_exec_callable <-> db_exec_callable) and (next.db_vis_public <-> db_vis_public) and (next.db_has_competitor <-> db_has_competitor) and (next.db_synced <-> db_synced) and next.inc_edge_state == inc_edge_state
 
 # Invariant 1: Incremental edge always matches persisted DB metadata (even while edits are pending).
-invariant inc_edge_bound <-> (db_arity_matches and db_kind_matches and db_prod_visible and db_exec_callable)
+invariant ((db_arity_matches and db_kind_matches and db_prod_visible and db_exec_callable and db_vis_public and not db_has_competitor) -> inc_edge_state == bound) and ((db_arity_matches and db_kind_matches and db_prod_visible and db_exec_callable and db_vis_public and db_has_competitor) -> inc_edge_state == ambiguous) and (not (db_arity_matches and db_kind_matches and db_prod_visible and db_exec_callable and db_vis_public) -> inc_edge_state == unresolved)
 
 # Invariant 2: When synced, incremental edge matches fresh build from filesystem metadata.
-invariant db_synced -> (inc_edge_bound <-> (fs_arity_matches and fs_kind_matches and fs_prod_visible and fs_exec_callable))
+invariant db_synced -> (((fs_arity_matches and fs_kind_matches and fs_prod_visible and fs_exec_callable and fs_vis_public and not fs_has_competitor) -> inc_edge_state == bound) and ((fs_arity_matches and fs_kind_matches and fs_prod_visible and fs_exec_callable and fs_vis_public and fs_has_competitor) -> inc_edge_state == ambiguous) and (not (fs_arity_matches and fs_kind_matches and fs_prod_visible and fs_exec_callable and fs_vis_public) -> inc_edge_state == unresolved))
 
 # Invariant 3: When synced, persisted DB metadata matches filesystem metadata.
-invariant db_synced -> ((db_arity_matches <-> fs_arity_matches) and (db_kind_matches <-> fs_kind_matches) and (db_prod_visible <-> fs_prod_visible) and (db_exec_callable <-> fs_exec_callable))
+invariant db_synced -> ((db_arity_matches <-> fs_arity_matches) and (db_kind_matches <-> fs_kind_matches) and (db_prod_visible <-> fs_prod_visible) and (db_exec_callable <-> fs_exec_callable) and (db_vis_public <-> fs_vis_public) and (db_has_competitor <-> fs_has_competitor))

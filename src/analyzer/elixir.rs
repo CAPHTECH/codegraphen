@@ -7,9 +7,10 @@ use crate::analyzer::common::{
     FileBuilder,
 };
 use crate::analyzer::elixir_spec::{
-    encode_elixir_macro_entry, encode_elixir_min_arity_entry, format_elixir_arity_name,
-    format_exunit_test_name, is_elixir_test_path, normalize_elixir_module_name, ElixirExtractor,
-    ELIXIR_EXTENSIONS, ELIXIR_LANGUAGE_ID, ELIXIR_ONLY_FUNCTIONS_HINT, ELIXIR_ONLY_MACROS_HINT,
+    encode_elixir_macro_entry, encode_elixir_min_arity_entry, encode_elixir_private_entry,
+    format_elixir_arity_name, format_exunit_test_name, is_elixir_test_path,
+    normalize_elixir_module_name, ElixirExtractor, ELIXIR_EXTENSIONS, ELIXIR_LANGUAGE_ID,
+    ELIXIR_LOCAL_CALL_HINT, ELIXIR_ONLY_FUNCTIONS_HINT, ELIXIR_ONLY_MACROS_HINT,
     RESERVED_ELIXIR_ATTRIBUTES,
 };
 use crate::analyzer::LanguageAnalyzer;
@@ -329,19 +330,31 @@ impl LexicalScope {
     ) -> SymbolRefTarget {
         if let (Some(enclosing), Some(defs)) = (&self.enclosing_module, self.local_defs.get(name)) {
             if let Some(exact) = defs.iter().find(|d| d.max_arity == arity) {
-                return SymbolRefTarget::plain(format!(
-                    "{enclosing}::{}",
-                    format_elixir_arity_name(name, exact.max_arity)
-                ));
+                return SymbolRefTarget {
+                    name: format!(
+                        "{enclosing}::{}",
+                        format_elixir_arity_name(name, exact.max_arity)
+                    ),
+                    is_self_call: false,
+                    is_method_call: false,
+                    receiver_type_hint: None,
+                    owner_type: Some(ELIXIR_LOCAL_CALL_HINT.to_owned()),
+                };
             }
             if let Some(range_match) = defs
                 .iter()
                 .find(|d| d.min_arity <= arity && arity <= d.max_arity)
             {
-                return SymbolRefTarget::plain(format!(
-                    "{enclosing}::{}",
-                    format_elixir_arity_name(name, range_match.max_arity)
-                ));
+                return SymbolRefTarget {
+                    name: format!(
+                        "{enclosing}::{}",
+                        format_elixir_arity_name(name, range_match.max_arity)
+                    ),
+                    is_self_call: false,
+                    is_method_call: false,
+                    receiver_type_hint: None,
+                    owner_type: Some(ELIXIR_LOCAL_CALL_HINT.to_owned()),
+                };
             }
         }
 
@@ -393,6 +406,7 @@ struct MergedClauseGroup<'tree> {
     max_arity: usize,
     is_delegate: bool,
     is_macro: bool,
+    is_private: bool,
     clauses: Vec<Node<'tree>>,
     first_node: Node<'tree>,
     last_node: Node<'tree>,
@@ -836,6 +850,7 @@ fn extract_statements(
                                             k,
                                             "defmacro" | "defmacrop" | "defguard" | "defguardp"
                                         ),
+                                        is_private: matches!(k, "defp" | "defmacrop" | "defguardp"),
                                         clauses: Vec::new(),
                                         first_node: *stmt,
                                         last_node: *stmt,
@@ -848,6 +863,8 @@ fn extract_statements(
                             };
                             let group = &mut clause_groups[idx];
                             group.min_arity = group.min_arity.min(head.min_arity);
+                            group.is_private =
+                                group.is_private && matches!(k, "defp" | "defmacrop" | "defguardp");
                             if k == "defdelegate" {
                                 let (delegate_target, delegate_as) =
                                     extract_delegate_target(*stmt, builder.source, scope);
@@ -924,6 +941,11 @@ fn extract_statements(
 
         if group.is_macro {
             let (k, v) = encode_elixir_macro_entry(&sym_id);
+            builder.add_import_alias(k, v);
+        }
+
+        if group.is_private {
+            let (k, v) = encode_elixir_private_entry(&sym_id);
             builder.add_import_alias(k, v);
         }
 
@@ -1692,7 +1714,6 @@ fn is_kernel_builtin(name: &str, arity: usize) -> bool {
                 | "max"
                 | "min"
                 | "send"
-                | "get_in"
                 | "destructure"
                 | "match?"
                 | "tap"
@@ -1768,6 +1789,7 @@ fn is_kernel_builtin(name: &str, arity: usize) -> bool {
                     | "struct"
                     | "struct!"
                     | "var!"
+                    | "get_in"
                     | "pop_in",
                 1 | 2
             )

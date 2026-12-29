@@ -51,6 +51,7 @@ pub(crate) fn rebind_incremental_callers(
     let mut added_short_names = BTreeSet::new();
     let mut added_elixir_callable_bases = BTreeSet::new();
     let mut added_elixir_type_names = BTreeSet::new();
+    let mut competing_target_ids: BTreeSet<Id> = BTreeSet::new();
     for extracted in ctx.parsed_files {
         let is_elixir = extracted.language == "elixir";
         for sym in &extracted.symbols {
@@ -62,12 +63,46 @@ pub(crate) fn rebind_incremental_callers(
                     added_short_names.insert(tail);
                 }
                 if is_elixir {
+                    if let Some(idxs) = ctx.index.by_qualified.get(&sym.qualified_name) {
+                        for &i in idxs {
+                            let peer = &ctx.index.entries[i];
+                            if peer.language_family == "elixir"
+                                && peer.id.as_str() != sym.id.as_str()
+                                && !ctx.replaced_uris.contains(peer.rel_path.as_str())
+                                && !ctx.deleted_set.contains(peer.rel_path.as_str())
+                            {
+                                competing_target_ids.insert(peer.id.clone());
+                            }
+                        }
+                    }
                     match sym.kind {
                         crate::model::SymbolKind::Function | crate::model::SymbolKind::Method => {
                             if let Some((base, _)) =
                                 crate::analyzer::elixir_spec::split_elixir_arity_name(&sym.name)
                             {
                                 added_elixir_callable_bases.insert(base);
+                                if let Some((mod_prefix, _)) = sym.qualified_name.rsplit_once("::")
+                                {
+                                    if let Some(idxs) = ctx.index.elixir_by_base_name.get(base) {
+                                        for &i in idxs {
+                                            let peer = &ctx.index.entries[i];
+                                            if peer.language_family == "elixir"
+                                                && peer.id.as_str() != sym.id.as_str()
+                                                && !ctx
+                                                    .replaced_uris
+                                                    .contains(peer.rel_path.as_str())
+                                                && !ctx.deleted_set.contains(peer.rel_path.as_str())
+                                                && peer
+                                                    .qualified_name
+                                                    .rsplit_once("::")
+                                                    .map(|(m, _)| m)
+                                                    == Some(mod_prefix)
+                                            {
+                                                competing_target_ids.insert(peer.id.clone());
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                         crate::model::SymbolKind::Struct
@@ -102,6 +137,7 @@ pub(crate) fn rebind_incremental_callers(
         .doomed_cell_ids
         .iter()
         .chain(ctx.changed_meta_cell_ids.iter())
+        .chain(competing_target_ids.iter())
     {
         for inc in ctx.db.space_store().incident_edges(
             ctx.space_id,

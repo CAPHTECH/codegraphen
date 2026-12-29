@@ -22,6 +22,15 @@ pub const ELIXIR_MIN_ARITY_PREFIX: &str = "__elixir_min_arity__:";
 /// `mod_path_aliases`).
 pub const ELIXIR_MACRO_PREFIX: &str = "__elixir_macro__:";
 
+/// Prefix used to mark Elixir private definitions (`defp`, `defmacrop`, `defguardp`)
+/// inside [`crate::model::ExtractedFile::import_aliases`] (and persisted in
+/// `mod_path_aliases`).
+pub const ELIXIR_PRIVATE_PREFIX: &str = "__elixir_private__:";
+
+/// Hint attached to [`crate::model::SymbolRefTarget::owner_type`] for same-module local calls
+/// (allowing binding to private `defp` / `defmacrop` / `defguardp` definitions in the same file).
+pub const ELIXIR_LOCAL_CALL_HINT: &str = "__elixir_local__";
+
 /// Callable-kind hint attached to [`crate::model::SymbolRefTarget::owner_type`] when a call
 /// resolves through `import Mod, only: :functions`.
 pub const ELIXIR_ONLY_FUNCTIONS_HINT: &str = "__elixir_only__:functions";
@@ -174,6 +183,29 @@ pub fn decode_elixir_macro_entry<'a>(key: &'a str, val: &str) -> Option<&'a str>
         return None;
     }
     let sym_id = key.strip_prefix(ELIXIR_MACRO_PREFIX)?;
+    (!sym_id.is_empty()).then_some(sym_id)
+}
+
+/// Encodes a symbol ID as an Elixir private definition (`defp`, `defmacrop`, `defguardp`)
+/// for storage in `ExtractedFile::import_aliases`.
+#[must_use]
+pub fn encode_elixir_private_entry(sym_id: &str) -> (String, String) {
+    (
+        format!("{ELIXIR_PRIVATE_PREFIX}{sym_id}"),
+        ELIXIR_PRIVATE_PREFIX.to_owned(),
+    )
+}
+
+/// Decodes a `(key, value)` pair previously produced by [`encode_elixir_private_entry`].
+///
+/// Returns `Some(sym_id)` only when `value == ELIXIR_PRIVATE_PREFIX`, `key` starts with
+/// [`ELIXIR_PRIVATE_PREFIX`], and the stripped `sym_id` is non-empty.
+#[must_use]
+pub fn decode_elixir_private_entry<'a>(key: &'a str, val: &str) -> Option<&'a str> {
+    if val != ELIXIR_PRIVATE_PREFIX {
+        return None;
+    }
+    let sym_id = key.strip_prefix(ELIXIR_PRIVATE_PREFIX)?;
     (!sym_id.is_empty()).then_some(sym_id)
 }
 

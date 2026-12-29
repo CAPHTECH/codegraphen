@@ -6,10 +6,12 @@
 //! placeholders, and zero `.unwrap()` / `.expect()` calls.
 
 use crate::analyzer::elixir_spec::{
-    decode_elixir_macro_entry, decode_elixir_min_arity_entry, encode_elixir_macro_entry,
-    encode_elixir_min_arity_entry, format_elixir_arity_name, format_exunit_test_name,
-    is_elixir_test_path, normalize_elixir_module_name, split_elixir_arity_name, ElixirExtractor,
-    ELIXIR_EXTENSIONS, ELIXIR_LANGUAGE_ID, ELIXIR_ONLY_FUNCTIONS_HINT, ELIXIR_ONLY_MACROS_HINT,
+    decode_elixir_macro_entry, decode_elixir_min_arity_entry, decode_elixir_private_entry,
+    encode_elixir_macro_entry, encode_elixir_min_arity_entry, encode_elixir_private_entry,
+    format_elixir_arity_name, format_exunit_test_name, is_elixir_test_path,
+    normalize_elixir_module_name, split_elixir_arity_name, ElixirExtractor, ELIXIR_EXTENSIONS,
+    ELIXIR_LANGUAGE_ID, ELIXIR_LOCAL_CALL_HINT, ELIXIR_ONLY_FUNCTIONS_HINT,
+    ELIXIR_ONLY_MACROS_HINT,
 };
 use crate::error::CodeGraphenError;
 use crate::model::{ExtractedFile, ExtractedSymbol, RelationTarget, SymbolKind};
@@ -163,6 +165,18 @@ pub fn contract_spec_helpers() {
     assert_eq!(decode_elixir_macro_entry("other", &mv), None);
     assert_eq!(decode_elixir_macro_entry(&mk, "wrong"), None);
     assert_eq!(decode_elixir_macro_entry("__elixir_macro__:", &mv), None);
+
+    let (pk, pv) = encode_elixir_private_entry("sym:lib/a.ex:function:M::priv/1");
+    assert_eq!(
+        decode_elixir_private_entry(&pk, &pv),
+        Some("sym:lib/a.ex:function:M::priv/1")
+    );
+    assert_eq!(decode_elixir_private_entry("other", &pv), None);
+    assert_eq!(decode_elixir_private_entry(&pk, "wrong"), None);
+    assert_eq!(
+        decode_elixir_private_entry("__elixir_private__:", &pv),
+        None
+    );
 }
 
 /// Verifies empty/comment-only files succeed with only the root `File` symbol,
@@ -1823,6 +1837,110 @@ end
         &r16_no_leak.id,
         "calls",
         "MyApp::Round16Match::value/0",
+    );
+
+    // Round 17: private visibility markers (`defp`/`defmacrop`/`defguardp`), same-module
+    // local call hint, and `Kernel.get_in/1` (Elixir 1.17+).
+    let r17_src = r#"defmodule MyApp.Round17Vis do
+  defp priv_fn(x), do: x
+  defmacrop priv_mac(x), do: x
+  defguardp priv_guard(x) when is_integer(x)
+  def pub_fn(x), do: priv_fn(x)
+  defmacro pub_mac(x), do: x
+  def remote_self(x), do: MyApp.Round17Vis.priv_fn(x)
+end
+
+defmodule MyApp.Round17GetIn do
+  import MyApp.Helpers
+
+  def read_one(user), do: get_in(user.profile.name)
+end
+
+defmodule MyApp.Round17LocalGetIn do
+  defp get_in(x), do: x
+  def read_one(user), do: get_in(user)
+end
+"#;
+    let r17 = must_ok(
+        ext.extract_elixir_file("lib/round17.ex", r17_src),
+        "extract round17",
+    );
+
+    for qname in [
+        "MyApp::Round17Vis::priv_fn/1",
+        "MyApp::Round17Vis::priv_mac/1",
+        "MyApp::Round17Vis::priv_guard/1",
+    ] {
+        let sym = find_sym(&r17, SymbolKind::Function, qname);
+        let (pk, pv) = encode_elixir_private_entry(&sym.id);
+        assert_eq!(
+            r17.import_aliases.get(&pk).map(String::as_str),
+            Some(pv.as_str()),
+            "expected private marker for {qname}"
+        );
+    }
+    for qname in [
+        "MyApp::Round17Vis::pub_fn/1",
+        "MyApp::Round17Vis::pub_mac/1",
+    ] {
+        let sym = find_sym(&r17, SymbolKind::Function, qname);
+        let (pk, _) = encode_elixir_private_entry(&sym.id);
+        assert!(
+            !r17.import_aliases.contains_key(&pk),
+            "did not expect private marker for public {qname}"
+        );
+    }
+
+    let r17_pub = find_sym(&r17, SymbolKind::Function, "MyApp::Round17Vis::pub_fn/1");
+    assert!(
+        r17.relations.iter().any(|r| {
+            r.from_id == r17_pub.id
+                && r.relation_type == "calls"
+                && matches!(
+                    &r.target,
+                    RelationTarget::SymbolRef(t)
+                        if t.name == "MyApp::Round17Vis::priv_fn/1"
+                            && t.owner_type.as_deref() == Some(ELIXIR_LOCAL_CALL_HINT)
+                )
+        }),
+        "expected same-module local call hint on priv_fn/1"
+    );
+    let r17_remote_self = find_sym(
+        &r17,
+        SymbolKind::Function,
+        "MyApp::Round17Vis::remote_self/1",
+    );
+    assert!(
+        r17.relations.iter().any(|r| {
+            r.from_id == r17_remote_self.id
+                && r.relation_type == "calls"
+                && matches!(
+                    &r.target,
+                    RelationTarget::SymbolRef(t)
+                        if t.name == "MyApp::Round17Vis::priv_fn/1" && t.owner_type.is_none()
+                )
+        }),
+        "expected remote self-call NOT to carry ELIXIR_LOCAL_CALL_HINT"
+    );
+
+    let r17_get_in = find_sym(
+        &r17,
+        SymbolKind::Function,
+        "MyApp::Round17GetIn::read_one/1",
+    );
+    assert_no_ref(&r17, &r17_get_in.id, "calls", "MyApp::Helpers::get_in/1");
+    assert_no_ref(&r17, &r17_get_in.id, "calls", "get_in/1");
+
+    let r17_local_get_in = find_sym(
+        &r17,
+        SymbolKind::Function,
+        "MyApp::Round17LocalGetIn::read_one/1",
+    );
+    assert_has_ref(
+        &r17,
+        &r17_local_get_in.id,
+        "calls",
+        "MyApp::Round17LocalGetIn::get_in/1",
     );
 }
 

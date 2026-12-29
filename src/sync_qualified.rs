@@ -35,8 +35,11 @@ impl SymbolIndex {
                             .filter(|e| {
                                 e.language_family == "elixir"
                                     && self.is_elixir_executable_callable(e)
-                                    && self
-                                        .matches_elixir_callable_filter(e, elixir_callable_filter)
+                                    && self.matches_elixir_callable_filter(
+                                        e,
+                                        elixir_callable_filter,
+                                        caller_rel_path,
+                                    )
                             })
                             .collect()
                     })
@@ -47,7 +50,13 @@ impl SymbolIndex {
                 let fallback: Vec<&SymbolEntry> = self
                     .elixir_default_arg_type_candidates(mod_prefix, short)
                     .into_iter()
-                    .filter(|e| self.matches_elixir_callable_filter(e, elixir_callable_filter))
+                    .filter(|e| {
+                        self.matches_elixir_callable_filter(
+                            e,
+                            elixir_callable_filter,
+                            caller_rel_path,
+                        )
+                    })
                     .collect();
                 return pick_outcome(&fallback, caller_rel_path, caller_is_test);
             }
@@ -547,7 +556,14 @@ impl SymbolIndex {
         &self,
         entry: &SymbolEntry,
         filter: Option<&str>,
+        caller_rel_path: &str,
     ) -> bool {
+        if self.elixir_privates.contains(entry.id.as_str())
+            && !(filter == Some(crate::analyzer::elixir_spec::ELIXIR_LOCAL_CALL_HINT)
+                && entry.rel_path == caller_rel_path)
+        {
+            return false;
+        }
         match filter {
             Some(crate::analyzer::elixir_spec::ELIXIR_ONLY_FUNCTIONS_HINT) => {
                 !self.elixir_macros.contains(entry.id.as_str())

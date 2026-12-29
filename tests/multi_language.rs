@@ -1772,5 +1772,175 @@ end
     );
     assert_eq!(proto_back, fresh_flip("proto_back"));
 
+    // Private visibility (`defp` <-> `def`): remote calls and imports MUST NOT bind `defp`,
+    // while same-file local calls DO bind `defp`; flipping `defp` <-> `def` must match fresh sync.
+    let secret_priv = r#"defmodule MyApp.VisMod do
+  defp secret(x), do: x
+  def entry(x), do: secret(x)
+end
+"#;
+    let secret_pub = r#"defmodule MyApp.VisMod do
+  def secret(x), do: x
+  def entry(x), do: secret(x)
+end
+"#;
+    write(&repo, "lib/my_app/vis_mod.ex", secret_priv);
+    write(
+        &repo,
+        "lib/my_app/vis_caller.ex",
+        r#"defmodule MyApp.VisCaller do
+  alias MyApp.VisMod
+  import MyApp.VisMod
+
+  def via_remote(x), do: VisMod.secret(x)
+  def via_import(x), do: secret(x)
+end
+"#,
+    );
+    let vis_sig = |db_path: &std::path::Path| -> Vec<(String, String, String, bool)> {
+        let q = CodeGraphQuery::open(db_path).expect("open query for vis_sig");
+        let mut out = Vec::new();
+        for caller in [
+            "sym:lib/my_app/vis_mod.ex:function:MyApp::VisMod::entry/1",
+            "sym:lib/my_app/vis_caller.ex:function:MyApp::VisCaller::via_remote/1",
+            "sym:lib/my_app/vis_caller.ex:function:MyApp::VisCaller::via_import/1",
+        ] {
+            let ctx = q.context(caller, false, false).expect("vis caller context");
+            for e in ctx.outgoing {
+                if e.relation_type == "calls" || e.relation_type == "possible_calls" {
+                    out.push((
+                        caller.to_owned(),
+                        e.relation_type,
+                        e.peer_label,
+                        e.peer_id.starts_with("sym:"),
+                    ));
+                }
+            }
+        }
+        out.sort();
+        out
+    };
+    let fresh_vis = |tag: &str| -> Vec<(String, String, String, bool)> {
+        let p = dir.join(format!("fresh_vis_{tag}.db"));
+        sync_repository(&repo, &p, &registry).expect("fresh vis sync");
+        let sig = vis_sig(&p);
+        let _ = fs::remove_file(&p);
+        sig
+    };
+
+    sync_repository(&repo, &db, &registry).expect("sync vis private");
+    let v_priv = vis_sig(&db);
+    assert!(v_priv.contains(&(
+        "sym:lib/my_app/vis_mod.ex:function:MyApp::VisMod::entry/1".to_owned(),
+        "calls".to_owned(),
+        "MyApp::VisMod::secret/1".to_owned(),
+        true
+    )));
+    assert!(!v_priv.contains(&(
+        "sym:lib/my_app/vis_caller.ex:function:MyApp::VisCaller::via_remote/1".to_owned(),
+        "calls".to_owned(),
+        "MyApp::VisMod::secret/1".to_owned(),
+        true
+    )));
+    assert!(!v_priv.contains(&(
+        "sym:lib/my_app/vis_caller.ex:function:MyApp::VisCaller::via_import/1".to_owned(),
+        "calls".to_owned(),
+        "MyApp::VisMod::secret/1".to_owned(),
+        true
+    )));
+    assert_eq!(v_priv, fresh_vis("priv"));
+
+    write(&repo, "lib/my_app/vis_mod.ex", secret_pub);
+    sync_repository(&repo, &db, &registry).expect("sync vis public");
+    let v_pub = vis_sig(&db);
+    assert!(v_pub.contains(&(
+        "sym:lib/my_app/vis_caller.ex:function:MyApp::VisCaller::via_remote/1".to_owned(),
+        "calls".to_owned(),
+        "MyApp::VisMod::secret/1".to_owned(),
+        true
+    )));
+    assert!(v_pub.contains(&(
+        "sym:lib/my_app/vis_caller.ex:function:MyApp::VisCaller::via_import/1".to_owned(),
+        "calls".to_owned(),
+        "MyApp::VisMod::secret/1".to_owned(),
+        true
+    )));
+    assert_eq!(v_pub, fresh_vis("pub"));
+
+    write(&repo, "lib/my_app/vis_mod.ex", secret_priv);
+    sync_repository(&repo, &db, &registry).expect("sync vis private again");
+    assert_eq!(vis_sig(&db), v_priv);
+    assert_eq!(vis_sig(&db), fresh_vis("priv_back"));
+
+    // Competing definition added/removed in another file must rebind an unchanged caller's
+    // resolved `calls` edge to/from `possible_calls` (Ambiguous), matching a fresh sync.
+    write(
+        &repo,
+        "lib/my_app/dup_one.ex",
+        r#"defmodule MyApp.DupMod do
+  def work(x), do: x
+end
+"#,
+    );
+    write(
+        &repo,
+        "lib/my_app/dup_caller.ex",
+        r#"defmodule MyApp.DupCaller do
+  alias MyApp.DupMod
+  def run(x), do: DupMod.work(x)
+end
+"#,
+    );
+    let dup_sig = |db_path: &std::path::Path| -> Vec<(String, String)> {
+        let q = CodeGraphQuery::open(db_path).expect("open query for dup_sig");
+        let ctx = q
+            .context(
+                "sym:lib/my_app/dup_caller.ex:function:MyApp::DupCaller::run/1",
+                false,
+                false,
+            )
+            .expect("dup_caller context");
+        let mut sigs: Vec<(String, String)> = ctx
+            .outgoing
+            .into_iter()
+            .filter(|e| e.relation_type == "calls" || e.relation_type == "possible_calls")
+            .map(|e| (e.relation_type, e.peer_id))
+            .collect();
+        sigs.sort();
+        sigs
+    };
+    let fresh_dup = |tag: &str| -> Vec<(String, String)> {
+        let p = dir.join(format!("fresh_dup_{tag}.db"));
+        sync_repository(&repo, &p, &registry).expect("fresh dup sync");
+        let sig = dup_sig(&p);
+        let _ = fs::remove_file(&p);
+        sig
+    };
+
+    sync_repository(&repo, &db, &registry).expect("sync dup unique");
+    let dup_unique = dup_sig(&db);
+    assert_eq!(dup_unique.len(), 1);
+    assert_eq!(dup_unique[0].0, "calls");
+    assert_eq!(dup_unique, fresh_dup("unique"));
+
+    write(
+        &repo,
+        "lib/my_app/dup_two.ex",
+        r#"defmodule MyApp.DupMod do
+  def work(x), do: x
+end
+"#,
+    );
+    sync_repository(&repo, &db, &registry).expect("sync dup competing");
+    let dup_amb = dup_sig(&db);
+    assert_eq!(dup_amb.len(), 2, "expected 2 possible_calls: {dup_amb:?}");
+    assert!(dup_amb.iter().all(|(rel, _)| rel == "possible_calls"));
+    assert_eq!(dup_amb, fresh_dup("amb"));
+
+    fs::remove_file(repo.join("lib/my_app/dup_two.ex")).expect("remove dup_two.ex");
+    sync_repository(&repo, &db, &registry).expect("sync dup resolved again");
+    assert_eq!(dup_sig(&db), dup_unique);
+    assert_eq!(dup_sig(&db), fresh_dup("restored"));
+
     let _ = fs::remove_dir_all(dir);
 }

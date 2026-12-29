@@ -1,10 +1,11 @@
 # Static decision-table model of Elixir local call resolution, Kernel builtin
-# arity/filter handling, and qualified target binding in codegraphen.
+# arity/filter handling, private visibility, and qualified target binding in codegraphen.
 # Mirrors:
 # - src/analyzer/elixir.rs#emit_local_call
 # - src/analyzer/elixir.rs#LexicalScope::resolve_local_call
 # - src/analyzer/elixir.rs#LexicalScope::is_ignored_builtin
 # - src/sync_qualified.rs#SymbolIndex::resolve_qualified_path
+# - src/sync_qualified.rs#SymbolIndex::matches_elixir_callable_filter
 
 mode bmc
 steps 0
@@ -13,6 +14,7 @@ steps 0
 #: src: src/analyzer/elixir.rs#LexicalScope::resolve_local_call
 #: src: src/analyzer/elixir.rs#LexicalScope::is_ignored_builtin
 #: src: src/sync_qualified.rs#SymbolIndex::resolve_qualified_path
+#: src: src/sync_qualified.rs#SymbolIndex::matches_elixir_callable_filter
 
 var has_local_def
 var has_explicit_import
@@ -29,6 +31,8 @@ var target_exists
 var target_arity_matches
 var target_is_macro
 var target_is_callback_only
+var target_is_private
+var is_local_same_file_call
 var caller_is_prod
 var target_is_test_other_file
 var rust_crate_name_collides
@@ -47,8 +51,8 @@ init (not has_local_def and not has_explicit_import and not (is_special_form or 
 init (not has_local_def and not has_explicit_import and not (is_special_form or (is_kernel_name_arity and not kernel_excluded and (not kernel_only_active or kernel_only_lists_pair))) and not has_single_unqual_import) -> local_choice == bare
 
 # Deterministic Elixir target resolution (mirrors SymbolIndex::resolve_qualified_path Elixir branch).
-init (target_exists and target_arity_matches and not target_is_callback_only and not (import_only_functions and target_is_macro) and not (import_only_macros and not target_is_macro) and not (caller_is_prod and target_is_test_other_file)) -> resolved_target == bound
-init not (target_exists and target_arity_matches and not target_is_callback_only and not (import_only_functions and target_is_macro) and not (import_only_macros and not target_is_macro) and not (caller_is_prod and target_is_test_other_file)) -> resolved_target == unresolved
+init (target_exists and target_arity_matches and not target_is_callback_only and not (target_is_private and not is_local_same_file_call) and not (import_only_functions and target_is_macro) and not (import_only_macros and not target_is_macro) and not (caller_is_prod and target_is_test_other_file)) -> resolved_target == bound
+init not (target_exists and target_arity_matches and not target_is_callback_only and not (target_is_private and not is_local_same_file_call) and not (import_only_functions and target_is_macro) and not (import_only_macros and not target_is_macro) and not (caller_is_prod and target_is_test_other_file)) -> resolved_target == unresolved
 
 # Property 1: local defs and explicit imports always beat Kernel builtins and special forms.
 invariant has_local_def -> local_choice == local_sym
@@ -66,9 +70,10 @@ invariant (not has_local_def and not has_explicit_import and is_special_form) ->
 invariant (import_only_functions and target_is_macro) -> resolved_target == unresolved
 invariant (import_only_macros and not target_is_macro) -> resolved_target == unresolved
 
-# Property 5: `@callback`-only methods and cross-file test targets for production callers never bind.
+# Property 5: `@callback`-only methods, cross-file test targets for production callers, and private targets on non-local calls never bind.
 invariant target_is_callback_only -> resolved_target == unresolved
 invariant (caller_is_prod and target_is_test_other_file) -> resolved_target == unresolved
+invariant (target_is_private and not is_local_same_file_call) -> resolved_target == unresolved
 
 # Property 6: Cargo workspace crate name collisions never prevent Elixir resolution.
-invariant (rust_crate_name_collides and target_exists and target_arity_matches and not target_is_callback_only and not (import_only_functions and target_is_macro) and not (import_only_macros and not target_is_macro) and not (caller_is_prod and target_is_test_other_file)) -> resolved_target == bound
+invariant (rust_crate_name_collides and target_exists and target_arity_matches and not target_is_callback_only and not (target_is_private and not is_local_same_file_call) and not (import_only_functions and target_is_macro) and not (import_only_macros and not target_is_macro) and not (caller_is_prod and target_is_test_other_file)) -> resolved_target == bound

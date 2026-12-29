@@ -72,6 +72,7 @@ pub(crate) struct SymbolIndex {
     pub(crate) elixir_by_base_name: HashMap<String, Vec<usize>>,
     pub(crate) elixir_min_arities: HashMap<String, usize>,
     pub(crate) elixir_macros: HashSet<String>,
+    pub(crate) elixir_privates: HashSet<String>,
     pub(crate) workspace_crates: BTreeMap<String, Vec<String>>,
     pub(crate) non_empty_crate_roots: Vec<String>,
     pub(crate) manifest_dirs: BTreeSet<String>,
@@ -655,6 +656,7 @@ pub(crate) fn build_symbol_index(
         elixir_by_base_name: HashMap::new(),
         elixir_min_arities: HashMap::new(),
         elixir_macros: HashSet::new(),
+        elixir_privates: HashSet::new(),
         workspace_crates: BTreeMap::new(),
         non_empty_crate_roots: Vec::new(),
         manifest_dirs: BTreeSet::new(),
@@ -757,6 +759,7 @@ pub(crate) fn build_symbol_index(
     };
     let mut elixir_min_arities: HashMap<String, usize> = HashMap::new();
     let mut elixir_macros: HashSet<String> = HashSet::new();
+    let mut elixir_privates: HashSet<String> = HashSet::new();
     for (decl, mod_name, target) in existing_mod_aliases {
         if !deleted_uris.contains(decl.as_str()) && !replaced_uris.contains(decl.as_str()) {
             if let Some((sym_id, min_arity)) =
@@ -767,6 +770,10 @@ pub(crate) fn build_symbol_index(
                 crate::analyzer::elixir_spec::decode_elixir_macro_entry(mod_name, target)
             {
                 elixir_macros.insert(sym_id.to_owned());
+            } else if let Some(sym_id) =
+                crate::analyzer::elixir_spec::decode_elixir_private_entry(mod_name, target)
+            {
+                elixir_privates.insert(sym_id.to_owned());
             } else {
                 register_alias(decl, mod_name, target);
             }
@@ -784,11 +791,16 @@ pub(crate) fn build_symbol_index(
                 crate::analyzer::elixir_spec::decode_elixir_macro_entry(mod_name, val)
             {
                 elixir_macros.insert(sym_id.to_owned());
+            } else if let Some(sym_id) =
+                crate::analyzer::elixir_spec::decode_elixir_private_entry(mod_name, val)
+            {
+                elixir_privates.insert(sym_id.to_owned());
             }
         }
     }
     index.elixir_min_arities = elixir_min_arities;
     index.elixir_macros = elixir_macros;
+    index.elixir_privates = elixir_privates;
     index
 }
 
@@ -842,6 +854,7 @@ mod tests {
             elixir_by_base_name: HashMap::new(),
             elixir_min_arities: HashMap::new(),
             elixir_macros: HashSet::new(),
+            elixir_privates: HashSet::new(),
             workspace_crates: BTreeMap::new(),
             non_empty_crate_roots: Vec::new(),
             manifest_dirs: BTreeSet::new(),
@@ -1334,6 +1347,54 @@ mod tests {
         ) {
             ResolveOutcome::Unique(id) => assert_eq!(id, client_fetch_2),
             _ => panic!("expected MyApp::Client::fetch/1 default fallback despite Rust crate"),
+        }
+
+        // Private definitions (`defp`/`defmacrop`/`defguardp`) bind ONLY to same-file local calls.
+        let priv_fn = insert_ex(
+            &mut index,
+            "lib/my_app/secret.ex",
+            "function",
+            "MyApp::Secret::hidden/1",
+        );
+        index.elixir_privates.insert(priv_fn.as_str().to_owned());
+        let local_hint = |name: &str| SymbolRefTarget {
+            name: name.to_owned(),
+            is_self_call: false,
+            is_method_call: false,
+            receiver_type_hint: None,
+            owner_type: Some(crate::analyzer::elixir_spec::ELIXIR_LOCAL_CALL_HINT.to_owned()),
+        };
+        assert!(matches!(
+            index.resolve(
+                "calls",
+                "lib/my_app/secret.ex",
+                "elixir",
+                false,
+                &local_hint("MyApp::Secret::hidden/1"),
+                &no_aliases,
+            ),
+            ResolveOutcome::Unique(id) if id == priv_fn
+        ));
+        for target in [
+            SymbolRefTarget::plain("MyApp::Secret::hidden/1"),
+            fn_only("MyApp::Secret::hidden/1"),
+            mac_only("MyApp::Secret::hidden/1"),
+            local_hint("MyApp::Secret::hidden/1"),
+        ] {
+            let caller = if target.owner_type.as_deref()
+                == Some(crate::analyzer::elixir_spec::ELIXIR_LOCAL_CALL_HINT)
+            {
+                "lib/my_app/other.ex"
+            } else {
+                "lib/my_app/secret.ex"
+            };
+            assert!(
+                matches!(
+                    index.resolve("calls", caller, "elixir", false, &target, &no_aliases),
+                    ResolveOutcome::Unresolved
+                ),
+                "private Elixir def must not resolve for caller={caller} target={target:?}"
+            );
         }
     }
 }

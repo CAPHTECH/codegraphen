@@ -311,6 +311,7 @@ pub fn sync_repository_with_options(
     let mut new_rust_path_aliases: Vec<(String, String, String)> = Vec::new();
     let mut new_elixir_min_arities: BTreeMap<String, usize> = BTreeMap::new();
     let mut new_elixir_macros: BTreeSet<String> = BTreeSet::new();
+    let mut new_elixir_privates: BTreeSet<String> = BTreeSet::new();
     for extracted in &parsed_files {
         for (mod_name, val) in &extracted.import_aliases {
             if let Some(target_rel) = val.strip_prefix("__path__:") {
@@ -339,6 +340,15 @@ pub fn sync_repository_with_options(
                     mod_name.clone(),
                     val.clone(),
                 ));
+            } else if let Some(sym_id) =
+                crate::analyzer::elixir_spec::decode_elixir_private_entry(mod_name, val)
+            {
+                new_elixir_privates.insert(sym_id.to_owned());
+                new_mod_path_aliases.push((
+                    extracted.rel_path.clone(),
+                    mod_name.clone(),
+                    val.clone(),
+                ));
             }
         }
     }
@@ -350,6 +360,7 @@ pub fn sync_repository_with_options(
     let mut changed_meta_cell_ids: BTreeSet<Id> = BTreeSet::new();
     let mut old_elixir_min_arities: BTreeMap<String, usize> = BTreeMap::new();
     let mut old_elixir_macros: BTreeSet<String> = BTreeSet::new();
+    let mut old_elixir_privates: BTreeSet<String> = BTreeSet::new();
     for (decl, key, val) in &existing_mod_aliases {
         if !replaced_uris.contains(decl.as_str()) {
             continue;
@@ -371,6 +382,10 @@ pub fn sync_repository_with_options(
             crate::analyzer::elixir_spec::decode_elixir_macro_entry(key, val)
         {
             old_elixir_macros.insert(sym_id.to_owned());
+        } else if let Some(sym_id) =
+            crate::analyzer::elixir_spec::decode_elixir_private_entry(key, val)
+        {
+            old_elixir_privates.insert(sym_id.to_owned());
         }
     }
     let mut widened_elixir_arity_names: BTreeSet<String> = BTreeSet::new();
@@ -378,7 +393,10 @@ pub fn sync_repository_with_options(
         .iter()
         .flat_map(|f| f.symbols.iter().map(|s| (s.id.as_str(), s.name.as_str())))
         .collect();
-    for sym_id in old_elixir_macros.symmetric_difference(&new_elixir_macros) {
+    for sym_id in old_elixir_macros
+        .symmetric_difference(&new_elixir_macros)
+        .chain(old_elixir_privates.symmetric_difference(&new_elixir_privates))
+    {
         if let Ok(id) = Id::new(sym_id) {
             changed_meta_cell_ids.insert(id);
         }
