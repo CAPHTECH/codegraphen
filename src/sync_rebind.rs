@@ -100,8 +100,8 @@ pub(crate) fn rebind_incremental_callers(
 
     // Comment-only and body-only edits add zero new symbol IDs and zero new `#[path]`
     // aliases, so they skip the unresolved-stub scan completely.
+    let mut src_cache: BTreeMap<String, Option<String>> = BTreeMap::new();
     if !added_short_names.is_empty() || ctx.has_new_mod_path_alias {
-        let mut src_cache: BTreeMap<String, Option<String>> = BTreeMap::new();
         for inc in ctx
             .db
             .load_unresolved_incoming_incidences(ctx.space_id, UNRESOLVED_SOURCE_URI)?
@@ -125,6 +125,36 @@ pub(crate) fn rebind_incremental_callers(
                     .is_some_and(|src| file_aliases_short(src, short, &added_short_names));
             if matched {
                 affected_callers.insert(uri.to_owned());
+            }
+        }
+    }
+
+    // Unresolved Elixir function captures (`&Mod.fun/1`) emit no placeholder stub,
+    // so when a default argument widens newly callable arities, re-parse surviving
+    // Elixir files containing `&` and any widened base function name.
+    if !ctx.widened_elixir_arity_names.is_empty() {
+        let widened_bases: BTreeSet<&str> = ctx
+            .widened_elixir_arity_names
+            .iter()
+            .filter_map(|name| {
+                crate::analyzer::elixir_spec::split_elixir_arity_name(name).map(|(base, _)| base)
+            })
+            .collect();
+        if !widened_bases.is_empty() {
+            for (uri, rec) in ctx.existing_files {
+                if rec.language != "elixir" || !real_caller(uri) || affected_callers.contains(uri) {
+                    continue;
+                }
+                let has_capture = src_cache
+                    .entry(uri.clone())
+                    .or_insert_with(|| std::fs::read_to_string(ctx.repo_root.join(uri)).ok())
+                    .as_deref()
+                    .is_some_and(|src| {
+                        src.contains('&') && widened_bases.iter().any(|base| src.contains(base))
+                    });
+                if has_capture {
+                    affected_callers.insert(uri.clone());
+                }
             }
         }
     }

@@ -412,12 +412,13 @@ end
     );
     assert_has_ref(&file, &run.id, "calls", "MyApp::Pipeline::finalize/1");
 
-    // `do`-blocks count as the final keyword argument without double-counting inline keywords.
+    // `do`-blocks are separate keyword arguments in Elixir's AST, even after keyword args.
     let do_src = r#"defmodule MyApp.Tx do
   def run(id) do
     MyApp.Repo.transaction do
       id
     end
+    MyApp.Repo.transaction(do: id)
     MyApp.Repo.transaction(timeout: 5000) do
       id
     end
@@ -439,8 +440,8 @@ end
     );
     let tx_run = find_sym(&do_file, SymbolKind::Function, "MyApp::Tx::run/1");
     assert_has_ref(&do_file, &tx_run.id, "calls", "MyApp::Repo::transaction/1");
+    assert_has_ref(&do_file, &tx_run.id, "calls", "MyApp::Repo::transaction/2");
     assert_no_ref(&do_file, &tx_run.id, "calls", "MyApp::Repo::transaction/0");
-    assert_no_ref(&do_file, &tx_run.id, "calls", "MyApp::Repo::transaction/2");
     assert_has_ref(&do_file, &tx_run.id, "calls", "MyApp::Repo::with_lock/2");
 
     let send_caller = find_sym(
@@ -656,6 +657,56 @@ end
     );
     let invoke = find_sym(&implicit, SymbolKind::Function, "MyApp::Outer::invoke/0");
     assert_has_ref(&implicit, &invoke.id, "calls", "MyApp::Outer::Inner::run/0");
+
+    // Absolute `Elixir.` prefix bypasses aliases, function-level rescue/after stay isolated,
+    // and `import ..., except:` retains non-excluded unqualified calls.
+    let r3_src = r#"defmodule MyApp.Round3 do
+  alias MyApp.String, as: String
+  import MyApp.Helpers, except: [debug: 1]
+
+  def root_vs_alias(v) do
+    String.trim(v)
+    Elixir.String.trim(v)
+  end
+
+  def branches do
+    alias Foo.Bar
+    Bar.ok()
+  rescue
+    _ -> Bar.err()
+  after
+    Bar.done()
+  end
+
+  def use_except_import(x) do
+    format(x)
+    debug(x)
+  end
+end
+"#;
+    let r3 = must_ok(
+        ext.extract_elixir_file("lib/round3.ex", r3_src),
+        "extract round3",
+    );
+    let root_vs_alias = find_sym(&r3, SymbolKind::Function, "MyApp::Round3::root_vs_alias/1");
+    assert_has_ref(&r3, &root_vs_alias.id, "calls", "MyApp::String::trim/1");
+    assert_has_ref(&r3, &root_vs_alias.id, "calls", "String::trim/1");
+
+    let branches = find_sym(&r3, SymbolKind::Function, "MyApp::Round3::branches/0");
+    assert_has_ref(&r3, &branches.id, "calls", "Foo::Bar::ok/0");
+    assert_has_ref(&r3, &branches.id, "calls", "Bar::err/0");
+    assert_no_ref(&r3, &branches.id, "calls", "Foo::Bar::err/0");
+    assert_has_ref(&r3, &branches.id, "calls", "Bar::done/0");
+    assert_no_ref(&r3, &branches.id, "calls", "Foo::Bar::done/0");
+
+    let use_except = find_sym(
+        &r3,
+        SymbolKind::Function,
+        "MyApp::Round3::use_except_import/1",
+    );
+    assert_has_ref(&r3, &use_except.id, "calls", "MyApp::Helpers::format/1");
+    assert_has_ref(&r3, &use_except.id, "calls", "debug/1");
+    assert_no_ref(&r3, &use_except.id, "calls", "MyApp::Helpers::debug/1");
 }
 
 /// Verifies `defprotocol`, `defimpl` (single and list `for:`), `@behaviour`, `@callback`,

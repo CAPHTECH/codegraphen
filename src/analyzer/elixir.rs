@@ -86,12 +86,18 @@ struct LocalDefInfo {
     max_arity: usize,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct UnqualifiedImport {
+    module: String,
+    excluded: BTreeSet<(String, usize)>,
+}
+
 #[derive(Clone, Debug)]
 struct DirectiveSnapshot {
     is_test: bool,
     aliases: BTreeMap<String, String>,
     imported_functions: BTreeMap<(String, usize), String>,
-    unqualified_imports: Vec<String>,
+    unqualified_imports: Vec<UnqualifiedImport>,
 }
 
 #[derive(Clone, Debug)]
@@ -100,7 +106,7 @@ struct LexicalScope {
     is_test: bool,
     aliases: BTreeMap<String, String>,
     imported_functions: BTreeMap<(String, usize), String>,
-    unqualified_imports: Vec<String>,
+    unqualified_imports: Vec<UnqualifiedImport>,
     local_defs: Rc<BTreeMap<String, Vec<LocalDefInfo>>>,
     emitted_consts: BTreeSet<String>,
 }
@@ -165,9 +171,19 @@ impl LexicalScope {
         }
     }
 
-    fn add_unqualified_import(&mut self, module: String) {
-        if !module.is_empty() && !self.unqualified_imports.contains(&module) {
-            self.unqualified_imports.push(module);
+    fn add_unqualified_import(&mut self, module: String, excluded: BTreeSet<(String, usize)>) {
+        if module.is_empty() {
+            return;
+        }
+        if let Some(existing) = self
+            .unqualified_imports
+            .iter_mut()
+            .find(|imp| imp.module == module)
+        {
+            existing.excluded = excluded;
+        } else {
+            self.unqualified_imports
+                .push(UnqualifiedImport { module, excluded });
         }
     }
 
@@ -189,9 +205,10 @@ impl LexicalScope {
         if trimmed == "__MODULE__" {
             return self.enclosing_module.clone().unwrap_or_default();
         }
+        let is_absolute = trimmed.starts_with("Elixir.");
         let normalized = normalize_elixir_module_name(trimmed);
-        if normalized.is_empty() {
-            return String::new();
+        if normalized.is_empty() || is_absolute {
+            return normalized;
         }
         let mut parts = normalized.split("::");
         let first = match parts.next() {
@@ -241,10 +258,16 @@ impl LexicalScope {
             return format!("{target_mod}::{}", format_elixir_arity_name(name, arity));
         }
 
-        if self.unqualified_imports.len() == 1 {
+        let key = (name.to_owned(), arity);
+        let eligible: Vec<&UnqualifiedImport> = self
+            .unqualified_imports
+            .iter()
+            .filter(|imp| !imp.excluded.contains(&key))
+            .collect();
+        if eligible.len() == 1 {
             return format!(
                 "{}::{}",
-                self.unqualified_imports[0],
+                eligible[0].module,
                 format_elixir_arity_name(name, arity)
             );
         }
@@ -560,11 +583,8 @@ fn extract_statements(
                         handle_exunit_test(builder, *stmt, owner_id, scope, describe);
                     }
                     "setup" | "setup_all" => {
-                        let body = collect_call_body_nodes(*stmt, builder.source);
-                        let mut setup_scope = scope.clone();
-                        for b in body {
-                            scan_expr(builder, b, owner_id, &mut setup_scope, 0);
-                        }
+                        let setup_scope = scope.clone();
+                        scan_call_body(builder, *stmt, owner_id, &setup_scope);
                     }
                     k if is_def_keyword(k) => {
                         if let Some(head) = parse_def_head(*stmt, builder.source) {
@@ -692,10 +712,7 @@ fn extract_statements(
                 scan_expr(builder, guard, sym_id, &mut clause_scope, 0);
             }
         }
-        let body_nodes = collect_call_body_nodes(clause_node, builder.source);
-        for body in body_nodes {
-            scan_expr(builder, body, sym_id, &mut clause_scope, 0);
-        }
+        scan_call_body(builder, clause_node, sym_id, &clause_scope);
     }
 }
 
@@ -957,53 +974,65 @@ fn handle_import(
 
     if let Some(only_node) = find_keyword_value(&args, builder.source, "only") {
         if only_node.kind() == "list" {
-            let mut cursor = only_node.walk();
-            for item in only_node.named_children(&mut cursor) {
-                if item.kind() == "keywords" {
-                    let mut kc = item.walk();
-                    for pair in item.named_children(&mut kc) {
-                        if pair.kind() == "pair" {
-                            record_import_only_pair(pair, builder.source, &resolved, scope);
-                        }
-                    }
-                } else if item.kind() == "pair" {
-                    record_import_only_pair(item, builder.source, &resolved, scope);
-                }
+            for (fn_name, arity) in parse_import_fn_arity_list(only_node, builder.source) {
+                scope
+                    .imported_functions
+                    .insert((fn_name, arity), resolved.clone());
             }
             return;
         }
     }
 
-    if find_keyword_value(&args, builder.source, "except").is_none()
-        && find_keyword_value(&args, builder.source, "only").is_none()
-    {
-        scope.add_unqualified_import(resolved);
+    if let Some(except_node) = find_keyword_value(&args, builder.source, "except") {
+        if except_node.kind() == "list" {
+            let excluded: BTreeSet<(String, usize)> =
+                parse_import_fn_arity_list(except_node, builder.source)
+                    .into_iter()
+                    .collect();
+            scope.add_unqualified_import(resolved, excluded);
+            return;
+        }
+    }
+
+    if find_keyword_value(&args, builder.source, "only").is_none() {
+        scope.add_unqualified_import(resolved, BTreeSet::new());
     }
 }
 
-fn record_import_only_pair(
-    pair: Node<'_>,
-    source: &str,
-    resolved_mod: &str,
-    scope: &mut LexicalScope,
-) {
-    if let (Some(k), Some(v)) = (
-        pair.child_by_field_name("key"),
-        pair.child_by_field_name("value"),
-    ) {
-        let fn_name = node_text(k, source)
-            .trim()
-            .trim_end_matches(':')
-            .trim()
-            .to_owned();
-        if let Ok(arity) = node_text(v, source).trim().parse::<usize>() {
-            if !fn_name.is_empty() {
-                scope
-                    .imported_functions
-                    .insert((fn_name, arity), resolved_mod.to_owned());
+fn parse_import_fn_arity_list(list_node: Node<'_>, source: &str) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    let mut cursor = list_node.walk();
+    for item in list_node.named_children(&mut cursor) {
+        if item.kind() == "keywords" {
+            let mut kc = item.walk();
+            for pair in item.named_children(&mut kc) {
+                if pair.kind() == "pair" {
+                    if let Some(entry) = parse_import_pair(pair, source) {
+                        out.push(entry);
+                    }
+                }
+            }
+        } else if item.kind() == "pair" {
+            if let Some(entry) = parse_import_pair(item, source) {
+                out.push(entry);
             }
         }
     }
+    out
+}
+
+fn parse_import_pair(pair: Node<'_>, source: &str) -> Option<(String, usize)> {
+    let (k, v) = (
+        pair.child_by_field_name("key")?,
+        pair.child_by_field_name("value")?,
+    );
+    let fn_name = node_text(k, source)
+        .trim()
+        .trim_end_matches(':')
+        .trim()
+        .to_owned();
+    let arity = node_text(v, source).trim().parse::<usize>().ok()?;
+    (!fn_name.is_empty()).then_some((fn_name, arity))
 }
 
 fn handle_require(
@@ -1185,12 +1214,9 @@ fn handle_exunit_test(
     let qname = qualify(scope.enclosing_module.as_deref(), &name);
     let test_id = builder.add_symbol(call_node, owner_id, SymbolKind::Function, name, qname, true);
 
-    let body_nodes = collect_call_body_nodes(call_node, builder.source);
     let mut test_scope = scope.clone();
     test_scope.is_test = true;
-    for b in body_nodes {
-        scan_expr(builder, b, &test_id, &mut test_scope, 0);
-    }
+    scan_call_body(builder, call_node, &test_id, &test_scope);
 }
 
 fn is_ignored_local_call(name: &str) -> bool {
@@ -1383,8 +1409,7 @@ fn scan_expr(
             if let Some(target) = node.child_by_field_name("target") {
                 let args = call_positional_args(node);
                 let do_block = find_do_block(node);
-                let has_trailing_keywords = args.last().is_some_and(|n| n.kind() == "keywords");
-                let do_extra_arity = usize::from(do_block.is_some() && !has_trailing_keywords);
+                let do_extra_arity = usize::from(do_block.is_some());
                 let arity = args.len() + piped_extra_arity + do_extra_arity;
 
                 match target.kind() {
@@ -1511,6 +1536,25 @@ fn scan_expr(
             for child in node.named_children(&mut cursor) {
                 scan_expr(builder, child, from_id, scope, 0);
             }
+        }
+    }
+}
+
+fn scan_call_body(
+    builder: &mut FileBuilder<'_>,
+    call_node: Node<'_>,
+    from_id: &str,
+    outer_scope: &LexicalScope,
+) {
+    if let Some(do_block) = find_do_block(call_node) {
+        scan_do_block(builder, do_block, from_id, outer_scope);
+        return;
+    }
+    let args = call_positional_args(call_node);
+    for kw in ["do", "rescue", "catch", "else", "after"] {
+        if let Some(val) = find_keyword_value(&args, builder.source, kw) {
+            let mut kw_scope = outer_scope.clone();
+            scan_expr(builder, val, from_id, &mut kw_scope, 0);
         }
     }
 }

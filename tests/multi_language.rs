@@ -852,6 +852,10 @@ end
   def capture_ref do
     &User.create/1
   end
+
+  def capture_strict do
+    &User.strict/1
+  end
 end
 
 defimpl MyApp.Serializable, for: MyApp.Accounts.User do
@@ -1045,6 +1049,20 @@ end
             .any(|n| n.label == "MyApp::Accounts::User::strict/2"),
         "strict/2 without defaults must not bind from strict/1: {strict_callees:?}"
     );
+    let cap_strict_ctx = q
+        .context(
+            "sym:lib/my_app/service.ex:function:MyApp::Service::capture_strict/0",
+            false,
+            false,
+        )
+        .expect("capture_strict context");
+    assert!(
+        !cap_strict_ctx.outgoing.iter().any(|e| {
+            e.relation_type == "references" && e.peer_label == "MyApp::Accounts::User::strict/2"
+        }),
+        "capture_strict/0 must not reference strict/2 before default arg exists: {:?}",
+        cap_strict_ctx.outgoing
+    );
 
     // Incremental sync touching only service.ex preserves User.fetch/1 -> User::fetch/2
     // via persisted min_arity metadata in SQLite mod_path_aliases.
@@ -1073,6 +1091,10 @@ end
 
   def capture_ref do
     &User.create/1
+  end
+
+  def capture_strict do
+    &User.strict/1
   end
 end
 
@@ -1158,6 +1180,20 @@ end
             .iter()
             .any(|n| n.label == "MyApp::Accounts::User::strict/2"),
         "expected unchanged caller to rebind after default arg added: {widened_callees:?}"
+    );
+    let widened_cap_ctx = q_widened
+        .context(
+            "sym:lib/my_app/service.ex:function:MyApp::Service::capture_strict/0",
+            false,
+            false,
+        )
+        .expect("widened capture_strict context");
+    assert!(
+        widened_cap_ctx.outgoing.iter().any(|e| {
+            e.relation_type == "references" && e.peer_label == "MyApp::Accounts::User::strict/2"
+        }),
+        "expected unchanged capture_strict/0 to rebind after default arg added: {:?}",
+        widened_cap_ctx.outgoing
     );
 
     let _ = fs::remove_dir_all(dir);
