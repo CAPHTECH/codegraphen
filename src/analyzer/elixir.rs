@@ -614,7 +614,17 @@ fn extract_statements(
                         handle_exunit_test(builder, *stmt, owner_id, scope, describe);
                     }
                     "setup" | "setup_all" => {
-                        let setup_scope = scope.clone();
+                        let mut setup_scope = scope.clone();
+                        for pat in call_positional_args(*stmt) {
+                            if pat.kind() != "keywords" {
+                                scan_pattern_refs(builder, pat, owner_id, &mut setup_scope);
+                                collect_pattern_vars(
+                                    pat,
+                                    builder.source,
+                                    &mut setup_scope.bound_vars,
+                                );
+                            }
+                        }
                         scan_call_body(builder, *stmt, owner_id, &setup_scope);
                     }
                     k if is_def_keyword(k) => {
@@ -874,7 +884,7 @@ fn handle_defprotocol(
     builder: &mut FileBuilder<'_>,
     call_node: Node<'_>,
     owner_id: &str,
-    parent_scope: &LexicalScope,
+    parent_scope: &mut LexicalScope,
 ) {
     let args = call_positional_args(call_node);
     let Some(name_node) = args.first() else {
@@ -886,6 +896,9 @@ fn handle_defprotocol(
     else {
         return;
     };
+    if let Some((alias_short, alias_full)) = decl.implicit_alias {
+        parent_scope.add_alias(alias_short, alias_full);
+    }
     let short_name = decl.short_name;
     let qname = decl.qname;
     let body_stmts = collect_module_statements(call_node, builder.source);
@@ -1060,21 +1073,20 @@ fn handle_import(
     }
     builder.add_plain_ref(owner_id, "imports", resolved.clone());
 
-    // Replacing a previous `import` of the same module clears stale `only:` / `except:` bindings.
-    scope.imported_functions.retain(|_, m| m != &resolved);
-    scope
-        .unqualified_imports
-        .retain(|imp| imp.module != resolved);
-
     if let Some(only_node) = find_keyword_value(&args, builder.source, "only") {
+        // Replacing a previous `import` of the same module clears stale `only:` / `except:` bindings.
+        scope.imported_functions.retain(|_, m| m != &resolved);
+        scope
+            .unqualified_imports
+            .retain(|imp| imp.module != resolved);
         if only_node.kind() == "list" {
             for (fn_name, arity) in parse_import_fn_arity_list(only_node, builder.source) {
                 scope
                     .imported_functions
                     .insert((fn_name, arity), resolved.clone());
             }
-            return;
         }
+        return;
     }
 
     if let Some(except_node) = find_keyword_value(&args, builder.source, "except") {
@@ -1083,14 +1095,29 @@ fn handle_import(
                 parse_import_fn_arity_list(except_node, builder.source)
                     .into_iter()
                     .collect();
-            scope.add_unqualified_import(resolved, excluded);
+            if scope.imported_functions.values().any(|m| m == &resolved) {
+                scope
+                    .imported_functions
+                    .retain(|k, m| m != &resolved || !excluded.contains(k));
+            } else if let Some(existing) = scope
+                .unqualified_imports
+                .iter_mut()
+                .find(|imp| imp.module == resolved)
+            {
+                existing.excluded.extend(excluded);
+            } else {
+                scope.add_unqualified_import(resolved, excluded);
+            }
             return;
         }
     }
 
-    if find_keyword_value(&args, builder.source, "only").is_none() {
-        scope.add_unqualified_import(resolved, BTreeSet::new());
-    }
+    // Unrestricted `import Mod` replaces any previous `only:` / `except:` bindings for `Mod`.
+    scope.imported_functions.retain(|_, m| m != &resolved);
+    scope
+        .unqualified_imports
+        .retain(|imp| imp.module != resolved);
+    scope.add_unqualified_import(resolved, BTreeSet::new());
 }
 
 fn parse_import_fn_arity_list(list_node: Node<'_>, source: &str) -> Vec<(String, usize)> {
@@ -1552,6 +1579,7 @@ fn scan_expr(
                 let arity = args.len() + piped_extra_arity + do_extra_arity;
 
                 let mut is_cond = false;
+                let mut is_receive = false;
                 let mut is_scoped_gen = false;
                 match target.kind() {
                     "dot" => {
@@ -1585,6 +1613,7 @@ fn scan_expr(
                     "identifier" => {
                         let fn_name = node_text(target, builder.source).trim();
                         is_cond = fn_name == "cond";
+                        is_receive = fn_name == "receive";
                         is_scoped_gen = matches!(fn_name, "with" | "for");
                         match fn_name {
                             "alias" => {
@@ -1678,7 +1707,9 @@ fn scan_expr(
                                             Some(gs) if key == "do" => gs.clone(),
                                             _ => scope.clone(),
                                         };
-                                        if is_cond && key == "do" {
+                                        if (is_cond && key == "do")
+                                            || (is_receive && key == "after")
+                                        {
                                             scan_cond_expr(
                                                 builder,
                                                 val,
@@ -1706,7 +1737,7 @@ fn scan_expr(
                 if let Some(do_block) = do_block {
                     let main_base = gen_scope.as_ref().unwrap_or(scope);
                     scan_do_block_with_scopes(
-                        builder, do_block, from_id, main_base, scope, is_cond,
+                        builder, do_block, from_id, main_base, scope, is_cond, is_receive,
                     );
                 }
             }
@@ -2049,7 +2080,15 @@ fn scan_do_block(
     from_id: &str,
     outer_scope: &LexicalScope,
 ) {
-    scan_do_block_with_scopes(builder, do_block, from_id, outer_scope, outer_scope, false);
+    scan_do_block_with_scopes(
+        builder,
+        do_block,
+        from_id,
+        outer_scope,
+        outer_scope,
+        false,
+        false,
+    );
 }
 
 fn scan_do_block_with_scopes(
@@ -2059,11 +2098,18 @@ fn scan_do_block_with_scopes(
     main_outer: &LexicalScope,
     alt_outer: &LexicalScope,
     is_cond: bool,
+    is_receive: bool,
 ) {
     let mut main_scope = main_outer.clone();
     let mut cursor = do_block.walk();
     for child in do_block.named_children(&mut cursor) {
-        if matches!(
+        if is_receive && child.kind() == "after_block" {
+            let mut alt_scope = alt_outer.clone();
+            let mut ac = child.walk();
+            for after_child in child.named_children(&mut ac) {
+                scan_cond_expr(builder, after_child, from_id, &mut alt_scope);
+            }
+        } else if matches!(
             child.kind(),
             "else_block" | "rescue_block" | "catch_block" | "after_block"
         ) {

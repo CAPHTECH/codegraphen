@@ -937,6 +937,76 @@ end
         "calls",
         "MyApp::Helpers::current_user/0",
     );
+
+    // Round 10: nested defprotocol implicit alias, `import only:` narrowed by `except:`,
+    // and `receive ... after timeout_expr -> body`.
+    let r10_src = r#"defmodule MyApp.NestProto do
+  defprotocol Renderer do
+    def render(item)
+  end
+
+  defimpl Renderer, for: MyApp.Item do
+    def render(item), do: item
+  end
+end
+
+defmodule MyApp.Round10Import do
+  import MyApp.Helpers, only: [foo: 1, bar: 1]
+  import MyApp.Helpers, except: [foo: 1]
+
+  def call_all(x) do
+    foo(x)
+    bar(x)
+    baz(x)
+  end
+end
+
+defmodule MyApp.Round10Receive do
+  def wait do
+    receive do
+      _ -> :ok
+    after
+      MyApp.Timeouts.wait_ms() -> :timeout
+    end
+  end
+end
+"#;
+    let r10 = must_ok(
+        ext.extract_elixir_file("lib/round10.ex", r10_src),
+        "extract round10",
+    );
+    let nest_proto = find_sym(&r10, SymbolKind::Module, "MyApp::NestProto");
+    assert_has_ref(
+        &r10,
+        &nest_proto.id,
+        "implements",
+        "MyApp::NestProto::Renderer",
+    );
+    let r10_impl_fn = find_sym(
+        &r10,
+        SymbolKind::Method,
+        "MyApp::Item[MyApp.NestProto.Renderer]::render/1",
+    );
+    assert_has_ref(
+        &r10,
+        &r10_impl_fn.id,
+        "implements_method",
+        "MyApp::NestProto::Renderer::render/1",
+    );
+
+    let r10_call_all = find_sym(
+        &r10,
+        SymbolKind::Function,
+        "MyApp::Round10Import::call_all/1",
+    );
+    assert_has_ref(&r10, &r10_call_all.id, "calls", "MyApp::Helpers::bar/1");
+    assert_has_ref(&r10, &r10_call_all.id, "calls", "foo/1");
+    assert_no_ref(&r10, &r10_call_all.id, "calls", "MyApp::Helpers::foo/1");
+    assert_has_ref(&r10, &r10_call_all.id, "calls", "baz/1");
+    assert_no_ref(&r10, &r10_call_all.id, "calls", "MyApp::Helpers::baz/1");
+
+    let r10_wait = find_sym(&r10, SymbolKind::Function, "MyApp::Round10Receive::wait/0");
+    assert_has_ref(&r10, &r10_wait.id, "calls", "MyApp::Timeouts::wait_ms/0");
 }
 
 /// Verifies `defprotocol`, `defimpl` (single and list `for:`), `@behaviour`, `@callback`,
@@ -1043,12 +1113,14 @@ pub fn contract_exunit_tests_and_describe_blocks<E: ElixirExtractor>(ext: &E) {
   use ExUnit.Case, async: true
   alias MyApp.Service
 
-  setup do
+  setup %{user: user} do
     alias MyApp.SetupOnly, as: S
     S.init()
     Service.reset()
-    :ok
+    user
   end
+
+  defp user, do: :u
 
   test "runs standalone" do
     S.init()
@@ -1082,6 +1154,7 @@ end
     assert_has_ref(&file, &test_mod.id, "imports", "ExUnit::Case");
     assert_has_ref(&file, &test_mod.id, "calls", "MyApp::SetupOnly::init/0");
     assert_has_ref(&file, &test_mod.id, "calls", "MyApp::Service::reset/0");
+    assert_no_ref(&file, &test_mod.id, "calls", "MyApp::ServiceTest::user/0");
 
     let standalone = find_sym(
         &file,
