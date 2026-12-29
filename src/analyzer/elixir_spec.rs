@@ -17,6 +17,19 @@ pub const ELIXIR_EXTENSIONS: &[&str] = &["ex", "exs"];
 /// [`crate::model::ExtractedFile::import_aliases`] (and persisted in `mod_path_aliases`).
 pub const ELIXIR_MIN_ARITY_PREFIX: &str = "__elixir_min_arity__:";
 
+/// Prefix used to mark Elixir macro/guard definitions (`defmacro`, `defmacrop`, `defguard`,
+/// `defguardp`) inside [`crate::model::ExtractedFile::import_aliases`] (and persisted in
+/// `mod_path_aliases`).
+pub const ELIXIR_MACRO_PREFIX: &str = "__elixir_macro__:";
+
+/// Callable-kind hint attached to [`crate::model::SymbolRefTarget::owner_type`] when a call
+/// resolves through `import Mod, only: :functions`.
+pub const ELIXIR_ONLY_FUNCTIONS_HINT: &str = "__elixir_only__:functions";
+
+/// Callable-kind hint attached to [`crate::model::SymbolRefTarget::owner_type`] when a call
+/// resolves through `import Mod, only: :macros`.
+pub const ELIXIR_ONLY_MACROS_HINT: &str = "__elixir_only__:macros";
+
 /// Reserved Elixir module attributes that are NOT emitted as [`crate::model::SymbolKind::Const`].
 pub const RESERVED_ELIXIR_ATTRIBUTES: &[&str] = &[
     "doc",
@@ -139,6 +152,29 @@ pub fn decode_elixir_min_arity_entry<'a>(key: &'a str, val: &str) -> Option<(&'a
     }
     let min_arity = arity_str.parse::<usize>().ok()?;
     Some((sym_id, min_arity))
+}
+
+/// Encodes a symbol ID as an Elixir macro/guard definition (`defmacro`, `defmacrop`,
+/// `defguard`, `defguardp`) for storage in `ExtractedFile::import_aliases`.
+#[must_use]
+pub fn encode_elixir_macro_entry(sym_id: &str) -> (String, String) {
+    (
+        format!("{ELIXIR_MACRO_PREFIX}{sym_id}"),
+        ELIXIR_MACRO_PREFIX.to_owned(),
+    )
+}
+
+/// Decodes a `(key, value)` pair previously produced by [`encode_elixir_macro_entry`].
+///
+/// Returns `Some(sym_id)` only when `value == ELIXIR_MACRO_PREFIX`, `key` starts with
+/// [`ELIXIR_MACRO_PREFIX`], and the stripped `sym_id` is non-empty.
+#[must_use]
+pub fn decode_elixir_macro_entry<'a>(key: &'a str, val: &str) -> Option<&'a str> {
+    if val != ELIXIR_MACRO_PREFIX {
+        return None;
+    }
+    let sym_id = key.strip_prefix(ELIXIR_MACRO_PREFIX)?;
+    (!sym_id.is_empty()).then_some(sym_id)
 }
 
 fn collapse_inline(raw: &str) -> String {

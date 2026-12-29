@@ -1343,5 +1343,157 @@ end
         tag_impl_ctx.outgoing
     );
 
+    // Cross-file `import ..., only: :functions` vs `only: :macros`, plus incremental rebinding
+    // when a target switches between `defmacro` and `def`.
+    write(
+        &repo,
+        "lib/my_app/kind_lib.ex",
+        r#"defmodule MyApp.KindLib do
+  def fun_op(x), do: x
+  defmacro mac_op(x), do: x
+end
+"#,
+    );
+    write(
+        &repo,
+        "lib/my_app/kind_fn_caller.ex",
+        r#"defmodule MyApp.KindFnCaller do
+  import MyApp.KindLib, only: :functions
+
+  def run(x) do
+    fun_op(x)
+    mac_op(x)
+  end
+end
+"#,
+    );
+    write(
+        &repo,
+        "lib/my_app/kind_mac_caller.ex",
+        r#"defmodule MyApp.KindMacCaller do
+  import MyApp.KindLib, only: :macros
+
+  def run(x) do
+    fun_op(x)
+    mac_op(x)
+  end
+end
+"#,
+    );
+    sync_repository(&repo, &db, &registry).expect("sync kind_lib initial");
+    let q_kind1 = CodeGraphQuery::open(&db).expect("open query kind_lib initial");
+    let fn_ctx1 = q_kind1
+        .context(
+            "sym:lib/my_app/kind_fn_caller.ex:function:MyApp::KindFnCaller::run/1",
+            false,
+            false,
+        )
+        .expect("kind_fn_caller context");
+    assert!(
+        fn_ctx1
+            .outgoing
+            .iter()
+            .any(|e| e.relation_type == "calls" && e.peer_label == "MyApp::KindLib::fun_op/1"),
+        "expected only: :functions caller to resolve fun_op/1: {:?}",
+        fn_ctx1.outgoing
+    );
+    assert!(
+        !fn_ctx1.outgoing.iter().any(|e| {
+            e.relation_type == "calls"
+                && e.peer_id.starts_with("sym:")
+                && e.peer_label == "MyApp::KindLib::mac_op/1"
+        }),
+        "expected only: :functions caller NOT to bind macro mac_op/1: {:?}",
+        fn_ctx1.outgoing
+    );
+    let mac_ctx1 = q_kind1
+        .context(
+            "sym:lib/my_app/kind_mac_caller.ex:function:MyApp::KindMacCaller::run/1",
+            false,
+            false,
+        )
+        .expect("kind_mac_caller context");
+    assert!(
+        mac_ctx1
+            .outgoing
+            .iter()
+            .any(|e| e.relation_type == "calls" && e.peer_label == "MyApp::KindLib::mac_op/1"),
+        "expected only: :macros caller to resolve mac_op/1: {:?}",
+        mac_ctx1.outgoing
+    );
+    assert!(
+        !mac_ctx1.outgoing.iter().any(|e| {
+            e.relation_type == "calls"
+                && e.peer_id.starts_with("sym:")
+                && e.peer_label == "MyApp::KindLib::fun_op/1"
+        }),
+        "expected only: :macros caller NOT to bind function fun_op/1: {:?}",
+        mac_ctx1.outgoing
+    );
+
+    // Flip `defmacro mac_op` -> `def mac_op` and `def fun_op` -> `defmacro fun_op`;
+    // unchanged callers must rebind automatically.
+    write(
+        &repo,
+        "lib/my_app/kind_lib.ex",
+        r#"defmodule MyApp.KindLib do
+  defmacro fun_op(x), do: x
+  def mac_op(x), do: x
+end
+"#,
+    );
+    sync_repository(&repo, &db, &registry).expect("sync kind_lib flipped");
+    let q_kind2 = CodeGraphQuery::open(&db).expect("open query kind_lib flipped");
+    let fn_ctx2 = q_kind2
+        .context(
+            "sym:lib/my_app/kind_fn_caller.ex:function:MyApp::KindFnCaller::run/1",
+            false,
+            false,
+        )
+        .expect("kind_fn_caller context after flip");
+    assert!(
+        fn_ctx2.outgoing.iter().any(|e| {
+            e.relation_type == "calls"
+                && e.peer_id.starts_with("sym:")
+                && e.peer_label == "MyApp::KindLib::mac_op/1"
+        }),
+        "expected only: :functions caller to rebind to mac_op/1 after defmacro->def: {:?}",
+        fn_ctx2.outgoing
+    );
+    assert!(
+        !fn_ctx2.outgoing.iter().any(|e| {
+            e.relation_type == "calls"
+                && e.peer_id.starts_with("sym:")
+                && e.peer_label == "MyApp::KindLib::fun_op/1"
+        }),
+        "expected only: :functions caller to unbind fun_op/1 after def->defmacro: {:?}",
+        fn_ctx2.outgoing
+    );
+    let mac_ctx2 = q_kind2
+        .context(
+            "sym:lib/my_app/kind_mac_caller.ex:function:MyApp::KindMacCaller::run/1",
+            false,
+            false,
+        )
+        .expect("kind_mac_caller context after flip");
+    assert!(
+        mac_ctx2.outgoing.iter().any(|e| {
+            e.relation_type == "calls"
+                && e.peer_id.starts_with("sym:")
+                && e.peer_label == "MyApp::KindLib::fun_op/1"
+        }),
+        "expected only: :macros caller to rebind to fun_op/1 after def->defmacro: {:?}",
+        mac_ctx2.outgoing
+    );
+    assert!(
+        !mac_ctx2.outgoing.iter().any(|e| {
+            e.relation_type == "calls"
+                && e.peer_id.starts_with("sym:")
+                && e.peer_label == "MyApp::KindLib::mac_op/1"
+        }),
+        "expected only: :macros caller to unbind mac_op/1 after defmacro->def: {:?}",
+        mac_ctx2.outgoing
+    );
+
     let _ = fs::remove_dir_all(dir);
 }

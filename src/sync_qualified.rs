@@ -16,6 +16,7 @@ impl SymbolIndex {
         caller_rel_path: &str,
         caller_lang_family: &str,
         caller_is_test: bool,
+        elixir_callable_filter: Option<&str>,
     ) -> ResolveOutcome {
         if is_external_stdlib_path_for_family(raw_path, caller_lang_family) {
             return ResolveOutcome::Unresolved;
@@ -39,6 +40,8 @@ impl SymbolIndex {
                             .filter(|e| {
                                 e.language_family == "elixir"
                                     && self.is_elixir_executable_callable(e)
+                                    && self
+                                        .matches_elixir_callable_filter(e, elixir_callable_filter)
                             })
                             .collect()
                     })
@@ -46,7 +49,11 @@ impl SymbolIndex {
                 if !exact.is_empty() {
                     return pick_outcome(&exact, caller_rel_path, caller_is_test);
                 }
-                let fallback = self.elixir_default_arg_type_candidates(mod_prefix, short);
+                let fallback: Vec<&SymbolEntry> = self
+                    .elixir_default_arg_type_candidates(mod_prefix, short)
+                    .into_iter()
+                    .filter(|e| self.matches_elixir_callable_filter(e, elixir_callable_filter))
+                    .collect();
                 return pick_outcome(&fallback, caller_rel_path, caller_is_test);
             }
             if is_case_e
@@ -536,6 +543,22 @@ impl SymbolIndex {
         }
     }
 
+    pub(crate) fn matches_elixir_callable_filter(
+        &self,
+        entry: &SymbolEntry,
+        filter: Option<&str>,
+    ) -> bool {
+        match filter {
+            Some(crate::analyzer::elixir_spec::ELIXIR_ONLY_FUNCTIONS_HINT) => {
+                !self.elixir_macros.contains(entry.id.as_str())
+            }
+            Some(crate::analyzer::elixir_spec::ELIXIR_ONLY_MACROS_HINT) => {
+                self.elixir_macros.contains(entry.id.as_str())
+            }
+            _ => true,
+        }
+    }
+
     pub(crate) fn elixir_default_arg_type_candidates<'a>(
         &'a self,
         mod_prefix: &str,
@@ -551,7 +574,7 @@ impl SymbolIndex {
         idxs.iter()
             .map(|&i| &self.entries[i])
             .filter(|e| {
-                if e.language_family != "elixir" || !is_callable(&e.cell_type) {
+                if e.language_family != "elixir" || !self.is_elixir_executable_callable(e) {
                     return false;
                 }
                 let def_short = e

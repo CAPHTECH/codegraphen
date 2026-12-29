@@ -6,9 +6,10 @@
 //! placeholders, and zero `.unwrap()` / `.expect()` calls.
 
 use crate::analyzer::elixir_spec::{
-    decode_elixir_min_arity_entry, encode_elixir_min_arity_entry, format_elixir_arity_name,
-    format_exunit_test_name, is_elixir_test_path, normalize_elixir_module_name,
-    split_elixir_arity_name, ElixirExtractor, ELIXIR_EXTENSIONS, ELIXIR_LANGUAGE_ID,
+    decode_elixir_macro_entry, decode_elixir_min_arity_entry, encode_elixir_macro_entry,
+    encode_elixir_min_arity_entry, format_elixir_arity_name, format_exunit_test_name,
+    is_elixir_test_path, normalize_elixir_module_name, split_elixir_arity_name, ElixirExtractor,
+    ELIXIR_EXTENSIONS, ELIXIR_LANGUAGE_ID, ELIXIR_ONLY_FUNCTIONS_HINT, ELIXIR_ONLY_MACROS_HINT,
 };
 use crate::error::CodeGraphenError;
 use crate::model::{ExtractedFile, ExtractedSymbol, RelationTarget, SymbolKind};
@@ -153,6 +154,15 @@ pub fn contract_spec_helpers() {
         decode_elixir_min_arity_entry("__elixir_min_arity__:", &v),
         None
     );
+
+    let (mk, mv) = encode_elixir_macro_entry("sym:lib/a.ex:function:M::mac/1");
+    assert_eq!(
+        decode_elixir_macro_entry(&mk, &mv),
+        Some("sym:lib/a.ex:function:M::mac/1")
+    );
+    assert_eq!(decode_elixir_macro_entry("other", &mv), None);
+    assert_eq!(decode_elixir_macro_entry(&mk, "wrong"), None);
+    assert_eq!(decode_elixir_macro_entry("__elixir_macro__:", &mv), None);
 }
 
 /// Verifies empty/comment-only files succeed with only the root `File` symbol,
@@ -1007,6 +1017,246 @@ end
 
     let r10_wait = find_sym(&r10, SymbolKind::Function, "MyApp::Round10Receive::wait/0");
     assert_has_ref(&r10, &r10_wait.id, "calls", "MyApp::Timeouts::wait_ms/0");
+
+    // Round 11: guarded clause binding order, typed bitstring patterns (`::`),
+    // `import only: :functions` / `:macros` / `:sigils`, macro marker metadata,
+    // and lexical alias resolution when detecting `use ExUnit.Case`.
+    let r11_src = r#"defmodule MyApp.Round11Guards do
+  defp value, do: 0
+  defp a, do: 0
+  defp payload, do: ""
+  defp rest, do: ""
+  defp binary, do: :bin
+
+  def case_guard(x) do
+    case x do
+      value when is_integer(value) -> value
+      _ -> :other
+    end
+  end
+
+  def anon_guard do
+    fn a, b when is_integer(a) -> b end
+  end
+
+  def bin_param(<<payload::binary, rest::bitstring>>) do
+    {payload, rest, binary()}
+  end
+
+  def bin_match(data) do
+    <<payload::binary>> = data
+    payload
+  end
+end
+
+defmodule MyApp.Round11ImportFns do
+  import MyApp.Helpers, only: :functions
+  import MyApp.Helpers, except: [debug: 1]
+
+  def run(x) do
+    foo(x)
+    debug(x)
+  end
+end
+
+defmodule MyApp.Round11ImportMacros do
+  import MyApp.Helpers, only: :macros
+
+  def run(x), do: mac(x)
+  def cap, do: &helper/1
+end
+
+defmodule MyApp.Round11ImportSigils do
+  import MyApp.Sigils, only: :sigils
+
+  def run(x) do
+    sigil_p(x, [])
+    other(x)
+  end
+end
+
+defmodule MyApp.Round11MacroDefs do
+  defmacro my_mac(x), do: x
+  def my_fn(x), do: x
+end
+
+defmodule MyApp.Round11AliasExUnit do
+  alias ExUnit.Case, as: Case
+  use Case
+
+  def helper, do: :ok
+  test "works", do: assert(helper() == :ok)
+end
+
+defmodule MyApp.Round11MultiAliasExUnit do
+  alias ExUnit.{Case, DocTest}
+  use Case
+
+  def helper, do: :ok
+end
+
+defmodule MyApp.Round11ShadowedExUnit do
+  alias MyApp.ExUnit, as: ExUnit
+  use ExUnit.Case
+
+  def helper, do: :ok
+end
+"#;
+    let r11 = must_ok(
+        ext.extract_elixir_file("lib/round11.ex", r11_src),
+        "extract round11",
+    );
+
+    let case_guard = find_sym(
+        &r11,
+        SymbolKind::Function,
+        "MyApp::Round11Guards::case_guard/1",
+    );
+    assert_no_ref(
+        &r11,
+        &case_guard.id,
+        "calls",
+        "MyApp::Round11Guards::value/0",
+    );
+    let anon_guard = find_sym(
+        &r11,
+        SymbolKind::Function,
+        "MyApp::Round11Guards::anon_guard/0",
+    );
+    assert_no_ref(&r11, &anon_guard.id, "calls", "MyApp::Round11Guards::a/0");
+
+    let bin_param = find_sym(
+        &r11,
+        SymbolKind::Function,
+        "MyApp::Round11Guards::bin_param/1",
+    );
+    assert_no_ref(
+        &r11,
+        &bin_param.id,
+        "calls",
+        "MyApp::Round11Guards::payload/0",
+    );
+    assert_no_ref(&r11, &bin_param.id, "calls", "MyApp::Round11Guards::rest/0");
+    assert_has_ref(
+        &r11,
+        &bin_param.id,
+        "calls",
+        "MyApp::Round11Guards::binary/0",
+    );
+    let bin_match = find_sym(
+        &r11,
+        SymbolKind::Function,
+        "MyApp::Round11Guards::bin_match/1",
+    );
+    assert_no_ref(
+        &r11,
+        &bin_match.id,
+        "calls",
+        "MyApp::Round11Guards::payload/0",
+    );
+
+    let imp_fns = find_sym(&r11, SymbolKind::Function, "MyApp::Round11ImportFns::run/1");
+    assert!(
+        r11.relations.iter().any(|r| {
+            r.from_id == imp_fns.id
+                && r.relation_type == "calls"
+                && matches!(
+                    &r.target,
+                    RelationTarget::SymbolRef(t)
+                        if t.name == "MyApp::Helpers::foo/1"
+                            && t.owner_type.as_deref() == Some(ELIXIR_ONLY_FUNCTIONS_HINT)
+                )
+        }),
+        "expected only: :functions call with owner_type hint"
+    );
+    assert_has_ref(&r11, &imp_fns.id, "calls", "debug/1");
+    assert_no_ref(&r11, &imp_fns.id, "calls", "MyApp::Helpers::debug/1");
+
+    let imp_mac = find_sym(
+        &r11,
+        SymbolKind::Function,
+        "MyApp::Round11ImportMacros::run/1",
+    );
+    assert!(
+        r11.relations.iter().any(|r| {
+            r.from_id == imp_mac.id
+                && r.relation_type == "calls"
+                && matches!(
+                    &r.target,
+                    RelationTarget::SymbolRef(t)
+                        if t.name == "MyApp::Helpers::mac/1"
+                            && t.owner_type.as_deref() == Some(ELIXIR_ONLY_MACROS_HINT)
+                )
+        }),
+        "expected only: :macros call with owner_type hint"
+    );
+    let imp_cap = find_sym(
+        &r11,
+        SymbolKind::Function,
+        "MyApp::Round11ImportMacros::cap/0",
+    );
+    assert_has_ref(&r11, &imp_cap.id, "references", "helper/1");
+    assert_no_ref(&r11, &imp_cap.id, "references", "MyApp::Helpers::helper/1");
+
+    let imp_sig = find_sym(
+        &r11,
+        SymbolKind::Function,
+        "MyApp::Round11ImportSigils::run/1",
+    );
+    assert_has_ref(&r11, &imp_sig.id, "calls", "MyApp::Sigils::sigil_p/2");
+    assert_has_ref(&r11, &imp_sig.id, "calls", "other/1");
+    assert_no_ref(&r11, &imp_sig.id, "calls", "MyApp::Sigils::other/1");
+
+    let mac_def = find_sym(
+        &r11,
+        SymbolKind::Function,
+        "MyApp::Round11MacroDefs::my_mac/1",
+    );
+    let fn_def = find_sym(
+        &r11,
+        SymbolKind::Function,
+        "MyApp::Round11MacroDefs::my_fn/1",
+    );
+    let (mac_k, mac_v) = encode_elixir_macro_entry(&mac_def.id);
+    assert_eq!(
+        r11.import_aliases.get(&mac_k).map(String::as_str),
+        Some(mac_v.as_str())
+    );
+    let (fn_k, _) = encode_elixir_macro_entry(&fn_def.id);
+    assert!(!r11.import_aliases.contains_key(&fn_k));
+
+    let alias_eu = find_sym(&r11, SymbolKind::Module, "MyApp::Round11AliasExUnit");
+    assert!(alias_eu.is_test);
+    let alias_eu_helper = find_sym(
+        &r11,
+        SymbolKind::Function,
+        "MyApp::Round11AliasExUnit::helper/0",
+    );
+    assert!(alias_eu_helper.is_test);
+    let alias_eu_test = find_sym(
+        &r11,
+        SymbolKind::Function,
+        "MyApp::Round11AliasExUnit::test:works",
+    );
+    assert!(alias_eu_test.is_test);
+
+    let multi_eu = find_sym(&r11, SymbolKind::Module, "MyApp::Round11MultiAliasExUnit");
+    assert!(multi_eu.is_test);
+    let multi_eu_helper = find_sym(
+        &r11,
+        SymbolKind::Function,
+        "MyApp::Round11MultiAliasExUnit::helper/0",
+    );
+    assert!(multi_eu_helper.is_test);
+
+    let shadowed_eu = find_sym(&r11, SymbolKind::Module, "MyApp::Round11ShadowedExUnit");
+    assert!(!shadowed_eu.is_test);
+    let shadowed_eu_helper = find_sym(
+        &r11,
+        SymbolKind::Function,
+        "MyApp::Round11ShadowedExUnit::helper/0",
+    );
+    assert!(!shadowed_eu_helper.is_test);
 }
 
 /// Verifies `defprotocol`, `defimpl` (single and list `for:`), `@behaviour`, `@callback`,

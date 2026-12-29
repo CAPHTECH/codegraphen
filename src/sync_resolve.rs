@@ -11,7 +11,7 @@ use crate::sync_workspace::{
     compute_reachable_crates, infer_crate_root_from_path, is_mod_root_file, WorkspaceCrateGraph,
 };
 use higher_graphen_core::Id;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub(crate) enum ResolveOutcome {
     Unique(Id),
@@ -71,6 +71,7 @@ pub(crate) struct SymbolIndex {
     pub(crate) by_type_method: HashMap<String, HashMap<String, Vec<usize>>>,
     pub(crate) elixir_by_base_name: HashMap<String, Vec<usize>>,
     pub(crate) elixir_min_arities: HashMap<String, usize>,
+    pub(crate) elixir_macros: HashSet<String>,
     pub(crate) workspace_crates: BTreeMap<String, Vec<String>>,
     pub(crate) non_empty_crate_roots: Vec<String>,
     pub(crate) manifest_dirs: BTreeSet<String>,
@@ -257,6 +258,7 @@ impl SymbolIndex {
                         caller_rel_path,
                         caller_lang_family,
                         caller_is_test,
+                        None,
                     );
                     if !matches!(outcome, ResolveOutcome::Unresolved) {
                         return outcome;
@@ -345,6 +347,7 @@ impl SymbolIndex {
                     caller_rel_path,
                     caller_lang_family,
                     caller_is_test,
+                    target.owner_type.as_deref(),
                 );
                 match outcome {
                     ResolveOutcome::Unresolved => {
@@ -408,6 +411,7 @@ impl SymbolIndex {
                 caller_rel_path,
                 caller_lang_family,
                 caller_is_test,
+                target.owner_type.as_deref(),
             );
         }
 
@@ -650,6 +654,7 @@ pub(crate) fn build_symbol_index(
         by_type_method: HashMap::new(),
         elixir_by_base_name: HashMap::new(),
         elixir_min_arities: HashMap::new(),
+        elixir_macros: HashSet::new(),
         workspace_crates: BTreeMap::new(),
         non_empty_crate_roots: Vec::new(),
         manifest_dirs: BTreeSet::new(),
@@ -751,12 +756,17 @@ pub(crate) fn build_symbol_index(
         }
     };
     let mut elixir_min_arities: HashMap<String, usize> = HashMap::new();
+    let mut elixir_macros: HashSet<String> = HashSet::new();
     for (decl, mod_name, target) in existing_mod_aliases {
         if !deleted_uris.contains(decl.as_str()) && !replaced_uris.contains(decl.as_str()) {
             if let Some((sym_id, min_arity)) =
                 crate::analyzer::elixir_spec::decode_elixir_min_arity_entry(mod_name, target)
             {
                 elixir_min_arities.insert(sym_id.to_owned(), min_arity);
+            } else if let Some(sym_id) =
+                crate::analyzer::elixir_spec::decode_elixir_macro_entry(mod_name, target)
+            {
+                elixir_macros.insert(sym_id.to_owned());
             } else {
                 register_alias(decl, mod_name, target);
             }
@@ -770,10 +780,15 @@ pub(crate) fn build_symbol_index(
                 crate::analyzer::elixir_spec::decode_elixir_min_arity_entry(mod_name, val)
             {
                 elixir_min_arities.insert(sym_id.to_owned(), min_arity);
+            } else if let Some(sym_id) =
+                crate::analyzer::elixir_spec::decode_elixir_macro_entry(mod_name, val)
+            {
+                elixir_macros.insert(sym_id.to_owned());
             }
         }
     }
     index.elixir_min_arities = elixir_min_arities;
+    index.elixir_macros = elixir_macros;
     index
 }
 
@@ -826,6 +841,7 @@ mod tests {
             by_type_method: HashMap::new(),
             elixir_by_base_name: HashMap::new(),
             elixir_min_arities: HashMap::new(),
+            elixir_macros: HashSet::new(),
             workspace_crates: BTreeMap::new(),
             non_empty_crate_roots: Vec::new(),
             manifest_dirs: BTreeSet::new(),
@@ -1168,5 +1184,129 @@ mod tests {
             ResolveOutcome::Unique(id) => assert_eq!(id, proto_method),
             _ => panic!("expected exact MyApp::Proto::serialize/1 implements_method match"),
         }
+
+        // Callable-kind hints (`only: :functions` / `only: :macros`) filter both exact
+        // and default-argument Elixir matches.
+        let mac_exact = insert_ex(
+            &mut index,
+            "lib/my_app/macros.ex",
+            "function",
+            "MyApp::Macros::dbg_mac/1",
+        );
+        index.elixir_macros.insert(mac_exact.as_str().to_owned());
+        let mac_def = insert_ex(
+            &mut index,
+            "lib/my_app/macros.ex",
+            "function",
+            "MyApp::Macros::opt_mac/2",
+        );
+        index.elixir_macros.insert(mac_def.as_str().to_owned());
+        index
+            .elixir_min_arities
+            .insert(mac_def.as_str().to_owned(), 1);
+
+        let fn_only = |name: &str| SymbolRefTarget {
+            name: name.to_owned(),
+            is_self_call: false,
+            is_method_call: false,
+            receiver_type_hint: None,
+            owner_type: Some(crate::analyzer::elixir_spec::ELIXIR_ONLY_FUNCTIONS_HINT.to_owned()),
+        };
+        let mac_only = |name: &str| SymbolRefTarget {
+            name: name.to_owned(),
+            is_self_call: false,
+            is_method_call: false,
+            receiver_type_hint: None,
+            owner_type: Some(crate::analyzer::elixir_spec::ELIXIR_ONLY_MACROS_HINT.to_owned()),
+        };
+
+        assert!(matches!(
+            index.resolve(
+                "calls",
+                "lib/my_app/caller.ex",
+                "elixir",
+                false,
+                &fn_only("MyApp::Accounts::User::create/1"),
+                &no_aliases,
+            ),
+            ResolveOutcome::Unique(id) if id == acc_create
+        ));
+        assert!(matches!(
+            index.resolve(
+                "calls",
+                "lib/my_app/caller.ex",
+                "elixir",
+                false,
+                &fn_only("MyApp::Client::fetch/1"),
+                &no_aliases,
+            ),
+            ResolveOutcome::Unique(id) if id == client_fetch_2
+        ));
+        assert!(matches!(
+            index.resolve(
+                "calls",
+                "lib/my_app/caller.ex",
+                "elixir",
+                false,
+                &fn_only("MyApp::Macros::dbg_mac/1"),
+                &no_aliases,
+            ),
+            ResolveOutcome::Unresolved
+        ));
+        assert!(matches!(
+            index.resolve(
+                "calls",
+                "lib/my_app/caller.ex",
+                "elixir",
+                false,
+                &fn_only("MyApp::Macros::opt_mac/1"),
+                &no_aliases,
+            ),
+            ResolveOutcome::Unresolved
+        ));
+        assert!(matches!(
+            index.resolve(
+                "calls",
+                "lib/my_app/caller.ex",
+                "elixir",
+                false,
+                &mac_only("MyApp::Macros::dbg_mac/1"),
+                &no_aliases,
+            ),
+            ResolveOutcome::Unique(id) if id == mac_exact
+        ));
+        assert!(matches!(
+            index.resolve(
+                "calls",
+                "lib/my_app/caller.ex",
+                "elixir",
+                false,
+                &mac_only("MyApp::Macros::opt_mac/1"),
+                &no_aliases,
+            ),
+            ResolveOutcome::Unique(id) if id == mac_def
+        ));
+        assert!(matches!(
+            index.resolve(
+                "calls",
+                "lib/my_app/caller.ex",
+                "elixir",
+                false,
+                &mac_only("MyApp::Accounts::User::create/1"),
+                &no_aliases,
+            ),
+            ResolveOutcome::Unresolved
+        ));
+        assert!(matches!(
+            index.resolve(
+                "calls",
+                "lib/my_app/caller.ex",
+                "elixir",
+                false,
+                &mac_only("MyApp::Client::fetch/1"),
+                &no_aliases,
+            ),
+            ResolveOutcome::Unresolved
+        ));
     }
 }

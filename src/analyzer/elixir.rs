@@ -7,13 +7,14 @@ use crate::analyzer::common::{
     FileBuilder,
 };
 use crate::analyzer::elixir_spec::{
-    encode_elixir_min_arity_entry, format_elixir_arity_name, format_exunit_test_name,
-    is_elixir_test_path, normalize_elixir_module_name, ElixirExtractor, ELIXIR_EXTENSIONS,
-    ELIXIR_LANGUAGE_ID, RESERVED_ELIXIR_ATTRIBUTES,
+    encode_elixir_macro_entry, encode_elixir_min_arity_entry, format_elixir_arity_name,
+    format_exunit_test_name, is_elixir_test_path, normalize_elixir_module_name, ElixirExtractor,
+    ELIXIR_EXTENSIONS, ELIXIR_LANGUAGE_ID, ELIXIR_ONLY_FUNCTIONS_HINT, ELIXIR_ONLY_MACROS_HINT,
+    RESERVED_ELIXIR_ATTRIBUTES,
 };
 use crate::analyzer::LanguageAnalyzer;
 use crate::error::Result;
-use crate::model::{ExtractedFile, SymbolKind};
+use crate::model::{ExtractedFile, SymbolKind, SymbolRefTarget};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use tree_sitter::Node;
@@ -86,10 +87,36 @@ struct LocalDefInfo {
     max_arity: usize,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ImportKindFilter {
+    All,
+    Functions,
+    Macros,
+    Sigils,
+}
+
+impl ImportKindFilter {
+    fn owner_hint(self) -> Option<String> {
+        match self {
+            Self::Functions => Some(ELIXIR_ONLY_FUNCTIONS_HINT.to_owned()),
+            Self::Macros => Some(ELIXIR_ONLY_MACROS_HINT.to_owned()),
+            Self::All | Self::Sigils => None,
+        }
+    }
+
+    fn accepts_name(self, name: &str) -> bool {
+        match self {
+            Self::Sigils => name.starts_with("sigil_"),
+            Self::All | Self::Functions | Self::Macros => true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct UnqualifiedImport {
     module: String,
     excluded: BTreeSet<(String, usize)>,
+    kind_filter: ImportKindFilter,
 }
 
 #[derive(Clone, Debug)]
@@ -175,7 +202,12 @@ impl LexicalScope {
         }
     }
 
-    fn add_unqualified_import(&mut self, module: String, excluded: BTreeSet<(String, usize)>) {
+    fn add_unqualified_import(
+        &mut self,
+        module: String,
+        excluded: BTreeSet<(String, usize)>,
+        kind_filter: ImportKindFilter,
+    ) {
         if module.is_empty() {
             return;
         }
@@ -185,9 +217,13 @@ impl LexicalScope {
             .find(|imp| imp.module == module)
         {
             existing.excluded = excluded;
+            existing.kind_filter = kind_filter;
         } else {
-            self.unqualified_imports
-                .push(UnqualifiedImport { module, excluded });
+            self.unqualified_imports.push(UnqualifiedImport {
+                module,
+                excluded,
+                kind_filter,
+            });
         }
     }
 
@@ -249,54 +285,69 @@ impl LexicalScope {
             })
     }
 
-    fn resolve_local_call(&self, name: &str, arity: usize) -> String {
+    fn resolve_local_call(
+        &self,
+        name: &str,
+        arity: usize,
+        allow_macros_only: bool,
+    ) -> SymbolRefTarget {
         if let (Some(enclosing), Some(defs)) = (&self.enclosing_module, self.local_defs.get(name)) {
             if let Some(exact) = defs.iter().find(|d| d.max_arity == arity) {
-                return format!(
+                return SymbolRefTarget::plain(format!(
                     "{enclosing}::{}",
                     format_elixir_arity_name(name, exact.max_arity)
-                );
+                ));
             }
             if let Some(range_match) = defs
                 .iter()
                 .find(|d| d.min_arity <= arity && arity <= d.max_arity)
             {
-                return format!(
+                return SymbolRefTarget::plain(format!(
                     "{enclosing}::{}",
                     format_elixir_arity_name(name, range_match.max_arity)
-                );
+                ));
             }
         }
 
         if let Some(target_mod) = self.imported_functions.get(&(name.to_owned(), arity)) {
-            return format!("{target_mod}::{}", format_elixir_arity_name(name, arity));
-        }
-
-        let key = (name.to_owned(), arity);
-        let eligible: Vec<&UnqualifiedImport> = self
-            .unqualified_imports
-            .iter()
-            .filter(|imp| !imp.excluded.contains(&key))
-            .collect();
-        if eligible.len() == 1 {
-            return format!(
-                "{}::{}",
-                eligible[0].module,
+            return SymbolRefTarget::plain(format!(
+                "{target_mod}::{}",
                 format_elixir_arity_name(name, arity)
-            );
+            ));
         }
 
-        format_elixir_arity_name(name, arity)
+        if let Some((imp_mod, kind_filter)) =
+            self.single_eligible_unqualified_import(name, arity, allow_macros_only)
+        {
+            return SymbolRefTarget {
+                name: format!("{imp_mod}::{}", format_elixir_arity_name(name, arity)),
+                is_self_call: false,
+                is_method_call: false,
+                receiver_type_hint: None,
+                owner_type: kind_filter.owner_hint(),
+            };
+        }
+
+        SymbolRefTarget::plain(format_elixir_arity_name(name, arity))
     }
 
-    fn single_eligible_unqualified_import(&self, name: &str, arity: usize) -> Option<&str> {
+    fn single_eligible_unqualified_import(
+        &self,
+        name: &str,
+        arity: usize,
+        allow_macros_only: bool,
+    ) -> Option<(&str, ImportKindFilter)> {
         let key = (name.to_owned(), arity);
-        let mut eligible = self
-            .unqualified_imports
-            .iter()
-            .filter(|imp| !imp.excluded.contains(&key));
+        let mut eligible = self.unqualified_imports.iter().filter(|imp| {
+            imp.kind_filter.accepts_name(name)
+                && (allow_macros_only || imp.kind_filter != ImportKindFilter::Macros)
+                && !imp.excluded.contains(&key)
+        });
         let first = eligible.next()?;
-        eligible.next().is_none().then_some(first.module.as_str())
+        eligible
+            .next()
+            .is_none()
+            .then_some((first.module.as_str(), first.kind_filter))
     }
 }
 
@@ -305,6 +356,7 @@ struct MergedClauseGroup<'tree> {
     min_arity: usize,
     max_arity: usize,
     is_delegate: bool,
+    is_macro: bool,
     clauses: Vec<Node<'tree>>,
     first_node: Node<'tree>,
     last_node: Node<'tree>,
@@ -413,17 +465,48 @@ fn is_struct_or_exception_decl(stmts: &[Node<'_>], source: &str) -> bool {
     })
 }
 
-fn has_use_exunit_case(stmts: &[Node<'_>], source: &str) -> bool {
-    stmts.iter().any(|stmt| {
-        if stmt.kind() != "call" || call_target_name(*stmt, source) != Some("use") {
-            return false;
+fn has_use_exunit_case(
+    stmts: &[Node<'_>],
+    source: &str,
+    parent_scope: &LexicalScope,
+    module_qname: &str,
+) -> bool {
+    let mut probe_scope = LexicalScope::child_container(
+        parent_scope,
+        Some(module_qname.to_owned()),
+        parent_scope.is_test,
+    );
+    for stmt in stmts {
+        if stmt.kind() != "call" {
+            continue;
         }
-        let args = call_positional_args(*stmt);
-        let Some(first) = args.first() else {
-            return false;
-        };
-        normalize_elixir_module_name(node_text(*first, source)) == "ExUnit::Case"
-    })
+        match call_target_name(*stmt, source) {
+            Some("alias") => {
+                let _ = apply_alias_to_scope(*stmt, source, &mut probe_scope);
+            }
+            Some("defmodule" | "defprotocol") => {
+                if let Some(name_node) = call_positional_args(*stmt).first() {
+                    if let Some(decl) = resolve_declared_module_name(
+                        node_text(*name_node, source),
+                        probe_scope.enclosing_module.as_deref(),
+                    ) {
+                        if let Some((alias_short, alias_full)) = decl.implicit_alias {
+                            probe_scope.add_alias(alias_short, alias_full);
+                        }
+                    }
+                }
+            }
+            Some("use") => {
+                if let Some(first) = call_positional_args(*stmt).first() {
+                    if probe_scope.resolve_module(node_text(*first, source)) == "ExUnit::Case" {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn unwrap_when_head<'tree>(node: Node<'tree>, source: &str) -> (Node<'tree>, Option<Node<'tree>>) {
@@ -644,6 +727,10 @@ fn extract_statements(
                                         min_arity: head.min_arity,
                                         max_arity: head.max_arity,
                                         is_delegate: k == "defdelegate",
+                                        is_macro: matches!(
+                                            k,
+                                            "defmacro" | "defmacrop" | "defguard" | "defguardp"
+                                        ),
                                         clauses: Vec::new(),
                                         first_node: *stmt,
                                         last_node: *stmt,
@@ -720,6 +807,11 @@ fn extract_statements(
 
         if group.min_arity < group.max_arity {
             let (k, v) = encode_elixir_min_arity_entry(&sym_id, group.min_arity);
+            builder.add_import_alias(k, v);
+        }
+
+        if group.is_macro {
+            let (k, v) = encode_elixir_macro_entry(&sym_id);
             builder.add_import_alias(k, v);
         }
 
@@ -858,7 +950,8 @@ fn handle_defmodule(
     } else {
         SymbolKind::Module
     };
-    let is_test = parent_scope.is_test || has_use_exunit_case(&body_stmts, builder.source);
+    let is_test = parent_scope.is_test
+        || has_use_exunit_case(&body_stmts, builder.source, parent_scope, &qname);
     let mod_id = builder.add_symbol(
         call_node,
         owner_id,
@@ -989,15 +1082,15 @@ fn handle_defimpl(
     );
 }
 
-fn handle_alias(
-    builder: &mut FileBuilder<'_>,
+fn apply_alias_to_scope(
     call_node: Node<'_>,
-    owner_id: &str,
+    source: &str,
     scope: &mut LexicalScope,
-) {
+) -> Vec<String> {
+    let mut imported = Vec::new();
     let args = call_positional_args(call_node);
     let Some(first) = args.first() else {
-        return;
+        return imported;
     };
 
     // Multi-alias: `alias A.B.{C, D}` parses as a `dot` with a `tuple` right child.
@@ -1007,13 +1100,13 @@ fn handle_alias(
             first.child_by_field_name("right"),
         ) {
             if right.kind() == "tuple" {
-                let prefix = scope.resolve_module(node_text(left, builder.source));
+                let prefix = scope.resolve_module(node_text(left, source));
                 let mut cursor = right.walk();
                 for item in right.named_children(&mut cursor) {
                     if item.kind() == "comment" {
                         continue;
                     }
-                    let suffix = normalize_elixir_module_name(node_text(item, builder.source));
+                    let suffix = normalize_elixir_module_name(node_text(item, source));
                     if suffix.is_empty() {
                         continue;
                     }
@@ -1028,19 +1121,19 @@ fn handle_alias(
                         .unwrap_or(suffix.as_str())
                         .to_owned();
                     scope.add_alias(short, full.clone());
-                    builder.add_plain_ref(owner_id, "imports", full);
+                    imported.push(full);
                 }
-                return;
+                return imported;
             }
         }
     }
 
-    let resolved = scope.resolve_module(node_text(*first, builder.source));
+    let resolved = scope.resolve_module(node_text(*first, source));
     if resolved.is_empty() {
-        return;
+        return imported;
     }
-    let short = if let Some(as_node) = find_keyword_value(&args, builder.source, "as") {
-        let as_norm = normalize_elixir_module_name(node_text(as_node, builder.source));
+    let short = if let Some(as_node) = find_keyword_value(&args, source, "as") {
+        let as_norm = normalize_elixir_module_name(node_text(as_node, source));
         as_norm
             .rsplit("::")
             .next()
@@ -1054,7 +1147,19 @@ fn handle_alias(
             .to_owned()
     };
     scope.add_alias(short, resolved.clone());
-    builder.add_plain_ref(owner_id, "imports", resolved);
+    imported.push(resolved);
+    imported
+}
+
+fn handle_alias(
+    builder: &mut FileBuilder<'_>,
+    call_node: Node<'_>,
+    owner_id: &str,
+    scope: &mut LexicalScope,
+) {
+    for full in apply_alias_to_scope(call_node, builder.source, scope) {
+        builder.add_plain_ref(owner_id, "imports", full);
+    }
 }
 
 fn handle_import(
@@ -1085,6 +1190,31 @@ fn handle_import(
                     .imported_functions
                     .insert((fn_name, arity), resolved.clone());
             }
+        } else {
+            match extract_atom_name(only_node, builder.source).as_deref() {
+                Some("functions") => {
+                    scope.add_unqualified_import(
+                        resolved,
+                        BTreeSet::new(),
+                        ImportKindFilter::Functions,
+                    );
+                }
+                Some("macros") => {
+                    scope.add_unqualified_import(
+                        resolved,
+                        BTreeSet::new(),
+                        ImportKindFilter::Macros,
+                    );
+                }
+                Some("sigils") => {
+                    scope.add_unqualified_import(
+                        resolved,
+                        BTreeSet::new(),
+                        ImportKindFilter::Sigils,
+                    );
+                }
+                _ => {}
+            }
         }
         return;
     }
@@ -1106,7 +1236,7 @@ fn handle_import(
             {
                 existing.excluded.extend(excluded);
             } else {
-                scope.add_unqualified_import(resolved, excluded);
+                scope.add_unqualified_import(resolved, excluded, ImportKindFilter::All);
             }
             return;
         }
@@ -1117,7 +1247,7 @@ fn handle_import(
     scope
         .unqualified_imports
         .retain(|imp| imp.module != resolved);
-    scope.add_unqualified_import(resolved, BTreeSet::new());
+    scope.add_unqualified_import(resolved, BTreeSet::new(), ImportKindFilter::All);
 }
 
 fn parse_import_fn_arity_list(list_node: Node<'_>, source: &str) -> Vec<(String, usize)> {
@@ -1677,8 +1807,8 @@ fn scan_expr(
                         if !fn_name.is_empty()
                             && (is_local_or_explicit_import || !is_ignored_local_call(fn_name))
                         {
-                            let resolved = scope.resolve_local_call(fn_name, arity);
-                            builder.add_plain_ref(from_id, "calls", resolved);
+                            let resolved = scope.resolve_local_call(fn_name, arity, true);
+                            builder.add_ref(from_id, "calls", resolved);
                         }
                     }
                     _ => {
@@ -1748,8 +1878,8 @@ fn scan_expr(
         "stab_clause" => {
             let mut block_scope = scope.clone();
             if let Some(left) = node.child_by_field_name("left") {
-                scan_pattern_refs(builder, left, from_id, &mut block_scope);
                 collect_pattern_vars(left, builder.source, &mut block_scope.bound_vars);
+                scan_pattern_refs(builder, left, from_id, &mut block_scope);
             }
             if let Some(right) = node.child_by_field_name("right") {
                 scan_expr(builder, right, from_id, &mut block_scope, 0);
@@ -1794,8 +1924,8 @@ fn scan_expr(
             let fn_name = node_text(node, builder.source).trim();
             if piped_extra_arity > 0 {
                 if !fn_name.is_empty() && !is_ignored_local_call(fn_name) {
-                    let resolved = scope.resolve_local_call(fn_name, piped_extra_arity);
-                    builder.add_plain_ref(from_id, "calls", resolved);
+                    let resolved = scope.resolve_local_call(fn_name, piped_extra_arity, true);
+                    builder.add_ref(from_id, "calls", resolved);
                 }
             } else if !fn_name.is_empty()
                 && !fn_name.starts_with('_')
@@ -1807,14 +1937,25 @@ fn scan_expr(
                         .imported_functions
                         .contains_key(&(fn_name.to_owned(), 0))
                 {
-                    let resolved = scope.resolve_local_call(fn_name, 0);
-                    builder.add_plain_ref(from_id, "calls", resolved);
+                    let resolved = scope.resolve_local_call(fn_name, 0, true);
+                    builder.add_ref(from_id, "calls", resolved);
                 } else if !is_ignored_local_call(fn_name) {
-                    if let Some(imp_mod) = scope.single_eligible_unqualified_import(fn_name, 0) {
-                        builder.add_plain_ref(
+                    if let Some((imp_mod, kind_filter)) =
+                        scope.single_eligible_unqualified_import(fn_name, 0, true)
+                    {
+                        builder.add_ref(
                             from_id,
                             "calls",
-                            format!("{imp_mod}::{}", format_elixir_arity_name(fn_name, 0)),
+                            SymbolRefTarget {
+                                name: format!(
+                                    "{imp_mod}::{}",
+                                    format_elixir_arity_name(fn_name, 0)
+                                ),
+                                is_self_call: false,
+                                is_method_call: false,
+                                receiver_type_hint: None,
+                                owner_type: kind_filter.owner_hint(),
+                            },
                         );
                     }
                 }
@@ -1918,7 +2059,7 @@ fn collect_pattern_vars(node: Node<'_>, source: &str, out: &mut BTreeSet<String>
                 .child_by_field_name("operator")
                 .map(|op| node_text(op, source).trim())
                 .unwrap_or("");
-            if matches!(op_text, r"\\" | "when" | "in") {
+            if matches!(op_text, r"\\" | "when" | "in" | "::") {
                 if let Some(left) = node.child_by_field_name("left") {
                     collect_pattern_vars(left, source, out);
                 }
@@ -1975,14 +2116,22 @@ fn scan_pattern_refs(
                 .child_by_field_name("operator")
                 .map(|op| node_text(op, builder.source).trim())
                 .unwrap_or("");
-            if matches!(op_text, r"\\" | "when") {
+            if op_text == "when" {
+                if let Some(left) = node.child_by_field_name("left") {
+                    scan_pattern_refs(builder, left, from_id, scope);
+                    collect_pattern_vars(left, builder.source, &mut scope.bound_vars);
+                }
+                if let Some(right) = node.child_by_field_name("right") {
+                    scan_expr(builder, right, from_id, scope, 0);
+                }
+            } else if op_text == r"\\" {
                 if let Some(left) = node.child_by_field_name("left") {
                     scan_pattern_refs(builder, left, from_id, scope);
                 }
                 if let Some(right) = node.child_by_field_name("right") {
                     scan_expr(builder, right, from_id, scope, 0);
                 }
-            } else if op_text == "in" {
+            } else if matches!(op_text, "in" | "::") {
                 if let Some(left) = node.child_by_field_name("left") {
                     scan_pattern_refs(builder, left, from_id, scope);
                 }
@@ -2176,8 +2325,8 @@ fn try_handle_function_capture(
         "identifier" => {
             let fn_name = node_text(target, builder.source).trim();
             if !fn_name.is_empty() {
-                let resolved = scope.resolve_local_call(fn_name, arity);
-                builder.add_plain_ref(from_id, "references", resolved);
+                let resolved = scope.resolve_local_call(fn_name, arity, false);
+                builder.add_ref(from_id, "references", resolved);
                 return true;
             }
             false
