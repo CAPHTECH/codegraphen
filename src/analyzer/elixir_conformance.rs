@@ -1590,6 +1590,96 @@ end
         "calls",
         "MyApp::Helpers::run/0",
     );
+
+    // Round 14: grouped `import`/`require`, explicit `unquote: true` with `bind_quoted:`,
+    // and `import Kernel, except: [...]` not blocking unrestricted application imports.
+    let r14_src = r#"defmodule MyApp.Round14Grouped do
+  import MyApp.{Helpers, Validators}
+  require MyApp.{Logger, Metrics}
+
+  def run(x), do: foo(x)
+end
+
+defmodule MyApp.Round14GroupedSingle do
+  import MyApp.{OnlyOne}
+
+  def call_one(x), do: run(x)
+end
+
+defmodule MyApp.Round14BindQuotedOverride do
+  def first_order do
+    quote bind_quoted: [x: MyApp.Helpers.compute()], unquote: true do
+      unquote(MyApp.Helpers.build())
+    end
+  end
+
+  def second_order do
+    quote unquote: true, bind_quoted: [x: MyApp.Helpers.compute()] do
+      unquote(MyApp.Helpers.build())
+    end
+  end
+end
+
+defmodule MyApp.Round14KernelExcept do
+  import Kernel, except: [length: 1]
+  import MyApp.Helpers
+
+  def go(x) do
+    custom_helper(x)
+    length(x)
+  end
+end
+"#;
+    let r14 = must_ok(
+        ext.extract_elixir_file("lib/round14.ex", r14_src),
+        "extract round14",
+    );
+
+    let r14_grouped = find_sym(&r14, SymbolKind::Module, "MyApp::Round14Grouped");
+    assert_has_ref(&r14, &r14_grouped.id, "imports", "MyApp::Helpers");
+    assert_has_ref(&r14, &r14_grouped.id, "imports", "MyApp::Validators");
+    assert_has_ref(&r14, &r14_grouped.id, "imports", "MyApp::Logger");
+    assert_has_ref(&r14, &r14_grouped.id, "imports", "MyApp::Metrics");
+    assert_no_ref(
+        &r14,
+        &r14_grouped.id,
+        "imports",
+        "MyApp::{Helpers, Validators}",
+    );
+    let r14_grouped_run = find_sym(&r14, SymbolKind::Function, "MyApp::Round14Grouped::run/1");
+    assert_has_ref(&r14, &r14_grouped_run.id, "calls", "foo/1");
+    assert_no_ref(&r14, &r14_grouped_run.id, "calls", "MyApp::Helpers::foo/1");
+
+    let r14_single = find_sym(&r14, SymbolKind::Module, "MyApp::Round14GroupedSingle");
+    assert_has_ref(&r14, &r14_single.id, "imports", "MyApp::OnlyOne");
+    let r14_call_one = find_sym(
+        &r14,
+        SymbolKind::Function,
+        "MyApp::Round14GroupedSingle::call_one/1",
+    );
+    assert_has_ref(&r14, &r14_call_one.id, "calls", "MyApp::OnlyOne::run/1");
+
+    for fn_qname in [
+        "MyApp::Round14BindQuotedOverride::first_order/0",
+        "MyApp::Round14BindQuotedOverride::second_order/0",
+    ] {
+        let sym = find_sym(&r14, SymbolKind::Function, fn_qname);
+        assert_has_ref(&r14, &sym.id, "calls", "MyApp::Helpers::compute/0");
+        assert_has_ref(&r14, &sym.id, "calls", "MyApp::Helpers::build/0");
+    }
+
+    let r14_k_go = find_sym(
+        &r14,
+        SymbolKind::Function,
+        "MyApp::Round14KernelExcept::go/1",
+    );
+    assert_has_ref(
+        &r14,
+        &r14_k_go.id,
+        "calls",
+        "MyApp::Helpers::custom_helper/1",
+    );
+    assert_has_ref(&r14, &r14_k_go.id, "calls", "MyApp::Helpers::length/1");
 }
 
 /// Verifies `defprotocol`, `defimpl` (single and list `for:`), `@behaviour`, `@callback`,

@@ -125,6 +125,7 @@ struct DirectiveSnapshot {
     aliases: BTreeMap<String, String>,
     imported_functions: BTreeMap<(String, usize), String>,
     unqualified_imports: Vec<UnqualifiedImport>,
+    excluded_kernel: BTreeSet<(String, usize)>,
 }
 
 #[derive(Clone, Debug)]
@@ -134,6 +135,7 @@ struct LexicalScope {
     aliases: BTreeMap<String, String>,
     imported_functions: BTreeMap<(String, usize), String>,
     unqualified_imports: Vec<UnqualifiedImport>,
+    excluded_kernel: BTreeSet<(String, usize)>,
     local_defs: Rc<BTreeMap<String, Vec<LocalDefInfo>>>,
     emitted_consts: BTreeSet<String>,
     bound_vars: BTreeSet<String>,
@@ -147,6 +149,7 @@ impl LexicalScope {
             aliases: BTreeMap::new(),
             imported_functions: BTreeMap::new(),
             unqualified_imports: Vec::new(),
+            excluded_kernel: BTreeSet::new(),
             local_defs: Rc::new(BTreeMap::new()),
             emitted_consts: BTreeSet::new(),
             bound_vars: BTreeSet::new(),
@@ -164,6 +167,7 @@ impl LexicalScope {
             aliases: parent.aliases.clone(),
             imported_functions: parent.imported_functions.clone(),
             unqualified_imports: parent.unqualified_imports.clone(),
+            excluded_kernel: parent.excluded_kernel.clone(),
             local_defs: Rc::new(BTreeMap::new()),
             emitted_consts: BTreeSet::new(),
             bound_vars: BTreeSet::new(),
@@ -176,6 +180,7 @@ impl LexicalScope {
             aliases: self.aliases.clone(),
             imported_functions: self.imported_functions.clone(),
             unqualified_imports: self.unqualified_imports.clone(),
+            excluded_kernel: self.excluded_kernel.clone(),
         }
     }
 
@@ -190,6 +195,7 @@ impl LexicalScope {
             aliases: snap.aliases,
             imported_functions: snap.imported_functions,
             unqualified_imports: snap.unqualified_imports,
+            excluded_kernel: snap.excluded_kernel,
             local_defs,
             emitted_consts: BTreeSet::new(),
             bound_vars: BTreeSet::new(),
@@ -290,6 +296,10 @@ impl LexicalScope {
             || self
                 .imported_functions
                 .contains_key(&(name.to_owned(), arity))
+    }
+
+    fn is_ignored_builtin(&self, name: &str, arity: usize) -> bool {
+        is_ignored_local_call(name) && !self.excluded_kernel.contains(&(name.to_owned(), arity))
     }
 
     fn resolve_local_call(
@@ -1150,18 +1160,12 @@ fn handle_defimpl(
     );
 }
 
-fn apply_alias_to_scope(
-    call_node: Node<'_>,
+fn expand_module_targets(
+    first: Node<'_>,
     source: &str,
-    scope: &mut LexicalScope,
-) -> Vec<String> {
-    let mut imported = Vec::new();
-    let args = call_positional_args(call_node);
-    let Some(first) = args.first() else {
-        return imported;
-    };
-
-    // Multi-alias: `alias A.B.{C, D}` parses as a `dot` with a `tuple` right child.
+    scope: &LexicalScope,
+) -> (bool, Vec<(String, String)>) {
+    // Grouped directive syntax: `alias|import|require A.B.{C, D}` parses as `dot` with `tuple`.
     if first.kind() == "dot" {
         if let (Some(left), Some(right)) = (
             first.child_by_field_name("left"),
@@ -1169,6 +1173,7 @@ fn apply_alias_to_scope(
         ) {
             if right.kind() == "tuple" {
                 let prefix = scope.resolve_module(node_text(left, source));
+                let mut out = Vec::new();
                 let mut cursor = right.walk();
                 for item in right.named_children(&mut cursor) {
                     if item.kind() == "comment" {
@@ -1188,34 +1193,53 @@ fn apply_alias_to_scope(
                         .next()
                         .unwrap_or(suffix.as_str())
                         .to_owned();
-                    scope.add_alias(short, full.clone());
-                    imported.push(full);
+                    out.push((short, full));
                 }
-                return imported;
+                return (true, out);
             }
         }
     }
 
-    let resolved = scope.resolve_module(node_text(*first, source));
+    let resolved = scope.resolve_module(node_text(first, source));
     if resolved.is_empty() {
-        return imported;
+        return (false, Vec::new());
     }
-    let short = if let Some(as_node) = find_keyword_value(&args, source, "as") {
-        let as_norm = normalize_elixir_module_name(node_text(as_node, source));
-        as_norm
-            .rsplit("::")
-            .next()
-            .unwrap_or(as_norm.as_str())
-            .to_owned()
-    } else {
-        resolved
-            .rsplit("::")
-            .next()
-            .unwrap_or(resolved.as_str())
-            .to_owned()
+    let short = resolved
+        .rsplit("::")
+        .next()
+        .unwrap_or(resolved.as_str())
+        .to_owned();
+    (false, vec![(short, resolved)])
+}
+
+fn apply_alias_to_scope(
+    call_node: Node<'_>,
+    source: &str,
+    scope: &mut LexicalScope,
+) -> Vec<String> {
+    let mut imported = Vec::new();
+    let args = call_positional_args(call_node);
+    let Some(first) = args.first() else {
+        return imported;
     };
-    scope.add_alias(short, resolved.clone());
-    imported.push(resolved);
+
+    let (is_grouped, targets) = expand_module_targets(*first, source, scope);
+    let as_override = (!is_grouped)
+        .then(|| find_keyword_value(&args, source, "as"))
+        .flatten()
+        .map(|as_node| {
+            let as_norm = normalize_elixir_module_name(node_text(as_node, source));
+            as_norm
+                .rsplit("::")
+                .next()
+                .unwrap_or(as_norm.as_str())
+                .to_owned()
+        });
+    for (short, full) in targets {
+        let alias_short = as_override.clone().unwrap_or(short);
+        scope.add_alias(alias_short, full.clone());
+        imported.push(full);
+    }
     imported
 }
 
@@ -1240,57 +1264,76 @@ fn handle_import(
     let Some(first) = args.first() else {
         return;
     };
-    let resolved = scope.resolve_module(node_text(*first, builder.source));
-    if resolved.is_empty() {
-        return;
-    }
-    builder.add_plain_ref(owner_id, "imports", resolved.clone());
+    let (_, targets) = expand_module_targets(*first, builder.source, scope);
+    let only_node = find_keyword_value(&args, builder.source, "only");
+    let except_node = find_keyword_value(&args, builder.source, "except");
 
-    if let Some(only_node) = find_keyword_value(&args, builder.source, "only") {
-        // Replacing a previous `import` of the same module clears stale `only:` / `except:` bindings.
-        scope.imported_functions.retain(|_, m| m != &resolved);
-        scope
-            .unqualified_imports
-            .retain(|imp| imp.module != resolved);
-        if only_node.kind() == "list" {
-            for (fn_name, arity) in parse_import_fn_arity_list(only_node, builder.source) {
+    for (_, resolved) in targets {
+        builder.add_plain_ref(owner_id, "imports", resolved.clone());
+
+        if resolved == "Kernel" {
+            if let Some(ex) = except_node.filter(|n| n.kind() == "list") {
                 scope
-                    .imported_functions
-                    .insert((fn_name, arity), resolved.clone());
+                    .excluded_kernel
+                    .extend(parse_import_fn_arity_list(ex, builder.source));
+            } else if let Some(on) = only_node.filter(|n| n.kind() == "list") {
+                scope.imported_functions.retain(|_, m| m != "Kernel");
+                for (fn_name, arity) in parse_import_fn_arity_list(on, builder.source) {
+                    scope.excluded_kernel.remove(&(fn_name.clone(), arity));
+                    scope
+                        .imported_functions
+                        .insert((fn_name, arity), resolved.clone());
+                }
+            } else {
+                scope.excluded_kernel.clear();
             }
-        } else {
-            match extract_atom_name(only_node, builder.source).as_deref() {
-                Some("functions") => {
-                    scope.add_unqualified_import(
-                        resolved,
-                        BTreeSet::new(),
-                        ImportKindFilter::Functions,
-                    );
-                }
-                Some("macros") => {
-                    scope.add_unqualified_import(
-                        resolved,
-                        BTreeSet::new(),
-                        ImportKindFilter::Macros,
-                    );
-                }
-                Some("sigils") => {
-                    scope.add_unqualified_import(
-                        resolved,
-                        BTreeSet::new(),
-                        ImportKindFilter::Sigils,
-                    );
-                }
-                _ => {}
-            }
+            continue;
         }
-        return;
-    }
 
-    if let Some(except_node) = find_keyword_value(&args, builder.source, "except") {
-        if except_node.kind() == "list" {
+        if let Some(on) = only_node {
+            // Replacing a previous `import` of the same module clears stale `only:` / `except:` bindings.
+            scope.imported_functions.retain(|_, m| m != &resolved);
+            scope
+                .unqualified_imports
+                .retain(|imp| imp.module != resolved);
+            if on.kind() == "list" {
+                for (fn_name, arity) in parse_import_fn_arity_list(on, builder.source) {
+                    scope
+                        .imported_functions
+                        .insert((fn_name, arity), resolved.clone());
+                }
+            } else {
+                match extract_atom_name(on, builder.source).as_deref() {
+                    Some("functions") => {
+                        scope.add_unqualified_import(
+                            resolved,
+                            BTreeSet::new(),
+                            ImportKindFilter::Functions,
+                        );
+                    }
+                    Some("macros") => {
+                        scope.add_unqualified_import(
+                            resolved,
+                            BTreeSet::new(),
+                            ImportKindFilter::Macros,
+                        );
+                    }
+                    Some("sigils") => {
+                        scope.add_unqualified_import(
+                            resolved,
+                            BTreeSet::new(),
+                            ImportKindFilter::Sigils,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+
+        if let Some(ex) = except_node.filter(|n| n.kind() == "list") {
             let excluded: BTreeSet<(String, usize)> =
-                parse_import_fn_arity_list(except_node, builder.source)
+                parse_import_fn_arity_list(ex, builder.source)
                     .into_iter()
                     .collect();
             if scope.imported_functions.values().any(|m| m == &resolved) {
@@ -1306,16 +1349,16 @@ fn handle_import(
             } else {
                 scope.add_unqualified_import(resolved, excluded, ImportKindFilter::All);
             }
-            return;
+            continue;
         }
-    }
 
-    // Unrestricted `import Mod` replaces any previous `only:` / `except:` bindings for `Mod`.
-    scope.imported_functions.retain(|_, m| m != &resolved);
-    scope
-        .unqualified_imports
-        .retain(|imp| imp.module != resolved);
-    scope.add_unqualified_import(resolved, BTreeSet::new(), ImportKindFilter::All);
+        // Unrestricted `import Mod` replaces any previous `only:` / `except:` bindings for `Mod`.
+        scope.imported_functions.retain(|_, m| m != &resolved);
+        scope
+            .unqualified_imports
+            .retain(|imp| imp.module != resolved);
+        scope.add_unqualified_import(resolved, BTreeSet::new(), ImportKindFilter::All);
+    }
 }
 
 fn parse_import_fn_arity_list(list_node: Node<'_>, source: &str) -> Vec<(String, usize)> {
@@ -1361,22 +1404,25 @@ fn handle_require(
     let Some(first) = args.first() else {
         return;
     };
-    let resolved = scope.resolve_module(node_text(*first, builder.source));
-    if resolved.is_empty() {
-        return;
-    }
-    if let Some(as_node) = find_keyword_value(&args, builder.source, "as") {
-        let as_norm = normalize_elixir_module_name(node_text(as_node, builder.source));
-        if !as_norm.is_empty() {
-            let short = as_norm
+    let (is_grouped, targets) = expand_module_targets(*first, builder.source, scope);
+    let as_override = (!is_grouped)
+        .then(|| find_keyword_value(&args, builder.source, "as"))
+        .flatten()
+        .map(|as_node| {
+            let as_norm = normalize_elixir_module_name(node_text(as_node, builder.source));
+            as_norm
                 .rsplit("::")
                 .next()
                 .unwrap_or(as_norm.as_str())
-                .to_owned();
-            scope.add_alias(short, resolved.clone());
+                .to_owned()
+        })
+        .filter(|s| !s.is_empty());
+    for (_, resolved) in targets {
+        if let Some(ref short) = as_override {
+            scope.add_alias(short.clone(), resolved.clone());
         }
+        builder.add_plain_ref(owner_id, "imports", resolved);
     }
-    builder.add_plain_ref(owner_id, "imports", resolved);
 }
 
 fn handle_use(
@@ -1687,7 +1733,8 @@ fn emit_local_call(
     arity: usize,
 ) {
     if !fn_name.is_empty()
-        && (scope.is_local_or_explicit_import(fn_name, arity) || !is_ignored_local_call(fn_name))
+        && (scope.is_local_or_explicit_import(fn_name, arity)
+            || !scope.is_ignored_builtin(fn_name, arity))
     {
         let resolved = scope.resolve_local_call(fn_name, arity, true);
         builder.add_ref(from_id, "calls", resolved);
@@ -1721,13 +1768,20 @@ fn is_bitwise_elixir_binary_op(op: &str) -> bool {
 }
 
 fn quote_allows_unquote(args: &[Node<'_>], source: &str) -> bool {
+    let mut explicit_unquote = None;
+    let mut has_bind_quoted = false;
     for arg in args {
         match arg.kind() {
             "keywords" => {
                 let mut kc = arg.walk();
                 for pair in arg.named_children(&mut kc) {
-                    if pair.kind() == "pair" && quote_pair_disables_unquote(pair, source) {
-                        return false;
+                    if pair.kind() == "pair" {
+                        update_quote_unquote_opts(
+                            pair,
+                            source,
+                            &mut explicit_unquote,
+                            &mut has_bind_quoted,
+                        );
                     }
                 }
             }
@@ -1737,33 +1791,52 @@ fn quote_allows_unquote(args: &[Node<'_>], source: &str) -> bool {
                     if item.kind() == "keywords" {
                         let mut kc = item.walk();
                         for pair in item.named_children(&mut kc) {
-                            if pair.kind() == "pair" && quote_pair_disables_unquote(pair, source) {
-                                return false;
+                            if pair.kind() == "pair" {
+                                update_quote_unquote_opts(
+                                    pair,
+                                    source,
+                                    &mut explicit_unquote,
+                                    &mut has_bind_quoted,
+                                );
                             }
                         }
-                    } else if item.kind() == "pair" && quote_pair_disables_unquote(item, source) {
-                        return false;
+                    } else if item.kind() == "pair" {
+                        update_quote_unquote_opts(
+                            item,
+                            source,
+                            &mut explicit_unquote,
+                            &mut has_bind_quoted,
+                        );
                     }
                 }
             }
             _ => {}
         }
     }
-    true
+    explicit_unquote.unwrap_or(!has_bind_quoted)
 }
 
-fn quote_pair_disables_unquote(pair: Node<'_>, source: &str) -> bool {
+fn update_quote_unquote_opts(
+    pair: Node<'_>,
+    source: &str,
+    explicit_unquote: &mut Option<bool>,
+    has_bind_quoted: &mut bool,
+) {
     let key = pair
         .child_by_field_name("key")
         .map(|k| node_text(k, source).trim().trim_end_matches(':').trim())
         .unwrap_or("");
     if key == "bind_quoted" {
-        return true;
+        *has_bind_quoted = true;
+    } else if key == "unquote" {
+        if let Some(val) = pair.child_by_field_name("value") {
+            match node_text(val, source).trim() {
+                "true" => *explicit_unquote = Some(true),
+                "false" => *explicit_unquote = Some(false),
+                _ => {}
+            }
+        }
     }
-    key == "unquote"
-        && pair
-            .child_by_field_name("value")
-            .is_some_and(|v| node_text(v, source).trim() == "false")
 }
 
 fn scan_expr(
@@ -2107,7 +2180,7 @@ fn scan_expr(
                 if scope.is_local_or_explicit_import(fn_name, 0) {
                     let resolved = scope.resolve_local_call(fn_name, 0, true);
                     builder.add_ref(from_id, "calls", resolved);
-                } else if !is_ignored_local_call(fn_name) {
+                } else if !scope.is_ignored_builtin(fn_name, 0) {
                     if let Some((imp_mod, kind_filter)) =
                         scope.single_eligible_unqualified_import(fn_name, 0, true)
                     {
