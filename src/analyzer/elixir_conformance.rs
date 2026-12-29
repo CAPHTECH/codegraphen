@@ -389,6 +389,8 @@ pub fn contract_pipes_captures_and_module_self_calls<E: ElixirExtractor>(ext: &E
 
   def make_self(val) do
     __MODULE__.wrap(val)
+    __MODULE__.Worker.run(val)
+    Factory.build().(val)
     %Accounts.User{name: val}
   end
 
@@ -469,6 +471,8 @@ end
 
     let make = find_sym(&file, SymbolKind::Function, "MyApp::Pipeline::make_self/1");
     assert_has_ref(&file, &make.id, "calls", "MyApp::Pipeline::wrap/1");
+    assert_has_ref(&file, &make.id, "calls", "MyApp::Pipeline::Worker::run/1");
+    assert_has_ref(&file, &make.id, "calls", "Factory::build/0");
     assert_has_ref(&file, &make.id, "references", "MyApp::Accounts::User");
 }
 
@@ -825,9 +829,18 @@ pub fn contract_exunit_tests_and_describe_blocks<E: ElixirExtractor>(ext: &E) {
   end
 
   describe "create/1" do
+    alias MyApp.DescribeOnly, as: D
+
     test "inserts record", %{user: user} do
+      D.check()
       res = Service.create(user)
       assert res == :ok
+    end
+  end
+
+  describe "other" do
+    test "does not inherit describe alias" do
+      D.check()
     end
   end
 end
@@ -862,8 +875,27 @@ end
     );
     assert!(described.is_test);
     assert_eq!(described.name, "test:create/1: inserts record");
+    assert_has_ref(
+        &file,
+        &described.id,
+        "calls",
+        "MyApp::DescribeOnly::check/0",
+    );
     assert_has_ref(&file, &described.id, "calls", "MyApp::Service::create/1");
     assert_no_ref(&file, &described.id, "calls", "assert/1");
+
+    let other_desc = find_sym(
+        &file,
+        SymbolKind::Function,
+        "MyApp::ServiceTest::test:other: does not inherit describe alias",
+    );
+    assert_has_ref(&file, &other_desc.id, "calls", "D::check/0");
+    assert_no_ref(
+        &file,
+        &other_desc.id,
+        "calls",
+        "MyApp::DescribeOnly::check/0",
+    );
 }
 
 /// Verifies repeated extractions are deterministic and adversarial inputs never panic.

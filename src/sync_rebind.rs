@@ -49,12 +49,26 @@ pub(crate) fn rebind_incremental_callers(
     new_incidences: &mut BTreeMap<Id, Incidence>,
 ) -> Result<BTreeSet<String>> {
     let mut added_short_names = BTreeSet::new();
+    let mut added_elixir_callable_bases = BTreeSet::new();
     for extracted in ctx.parsed_files {
+        let is_elixir = extracted.language == "elixir";
         for sym in &extracted.symbols {
             if Id::new(sym.id.as_str()).is_ok_and(|cid| !ctx.existing_changed_ids.contains(&cid)) {
                 added_short_names.insert(sym.name.as_str());
                 if let Some((_, tail)) = sym.qualified_name.rsplit_once("::") {
                     added_short_names.insert(tail);
+                }
+                if is_elixir
+                    && matches!(
+                        sym.kind,
+                        crate::model::SymbolKind::Function | crate::model::SymbolKind::Method
+                    )
+                {
+                    if let Some((base, _)) =
+                        crate::analyzer::elixir_spec::split_elixir_arity_name(&sym.name)
+                    {
+                        added_elixir_callable_bases.insert(base);
+                    }
                 }
             }
         }
@@ -130,31 +144,28 @@ pub(crate) fn rebind_incremental_callers(
     }
 
     // Unresolved Elixir function captures (`&Mod.fun/1`) emit no placeholder stub,
-    // so when a default argument widens newly callable arities, re-parse surviving
-    // Elixir files containing `&` and any widened base function name.
-    if !ctx.widened_elixir_arity_names.is_empty() {
-        let widened_bases: BTreeSet<&str> = ctx
-            .widened_elixir_arity_names
-            .iter()
-            .filter_map(|name| {
-                crate::analyzer::elixir_spec::split_elixir_arity_name(name).map(|(base, _)| base)
-            })
-            .collect();
-        if !widened_bases.is_empty() {
-            for (uri, rec) in ctx.existing_files {
-                if rec.language != "elixir" || !real_caller(uri) || affected_callers.contains(uri) {
-                    continue;
-                }
-                let has_capture = src_cache
-                    .entry(uri.clone())
-                    .or_insert_with(|| std::fs::read_to_string(ctx.repo_root.join(uri)).ok())
-                    .as_deref()
-                    .is_some_and(|src| {
-                        src.contains('&') && widened_bases.iter().any(|base| src.contains(base))
-                    });
-                if has_capture {
-                    affected_callers.insert(uri.clone());
-                }
+    // so when a function is added or a default argument widens newly callable arities,
+    // re-parse surviving Elixir files containing `&` and any matching base function name.
+    let mut capture_bases = added_elixir_callable_bases;
+    for name in ctx.widened_elixir_arity_names {
+        if let Some((base, _)) = crate::analyzer::elixir_spec::split_elixir_arity_name(name) {
+            capture_bases.insert(base);
+        }
+    }
+    if !capture_bases.is_empty() {
+        for (uri, rec) in ctx.existing_files {
+            if rec.language != "elixir" || !real_caller(uri) || affected_callers.contains(uri) {
+                continue;
+            }
+            let has_capture = src_cache
+                .entry(uri.clone())
+                .or_insert_with(|| std::fs::read_to_string(ctx.repo_root.join(uri)).ok())
+                .as_deref()
+                .is_some_and(|src| {
+                    src.contains('&') && capture_bases.iter().any(|base| src.contains(base))
+                });
+            if has_capture {
+                affected_callers.insert(uri.clone());
             }
         }
     }

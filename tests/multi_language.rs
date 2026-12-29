@@ -1196,5 +1196,69 @@ end
         widened_cap_ctx.outgoing
     );
 
+    // Adding a brand-new function (no defaults) rebinds an unchanged `&Mod.fun/1` capture
+    // in another file, and `@behaviour` resolves to struct-owning modules (`code.struct`).
+    write(
+        &repo,
+        "lib/my_app/struct_beh.ex",
+        r#"defmodule MyApp.StructBeh do
+  defstruct [:name]
+  @callback run(term()) :: :ok
+end
+
+defmodule MyApp.StructBehImpl do
+  @behaviour MyApp.StructBeh
+  def run(_), do: :ok
+end
+"#,
+    );
+    write(
+        &repo,
+        "lib/my_app/capture_holder.ex",
+        r#"defmodule MyApp.CaptureHolder do
+  alias MyApp.LateTarget
+  def ref, do: &LateTarget.ping/1
+end
+"#,
+    );
+    sync_repository(&repo, &db, &registry).expect("sync before LateTarget exists");
+    let q_beh = CodeGraphQuery::open(&db).expect("open query for struct behaviour");
+    let beh_ctx = q_beh
+        .context("MyApp::StructBehImpl", false, false)
+        .expect("struct behaviour impl context");
+    assert!(
+        beh_ctx
+            .outgoing
+            .iter()
+            .any(|e| e.relation_type == "implements" && e.peer_label == "MyApp::StructBeh"),
+        "expected implements MyApp::StructBeh (code.struct) in {:?}",
+        beh_ctx.outgoing
+    );
+
+    write(
+        &repo,
+        "lib/my_app/late_target.ex",
+        r#"defmodule MyApp.LateTarget do
+  def ping(x), do: x
+end
+"#,
+    );
+    sync_repository(&repo, &db, &registry).expect("sync after LateTarget added");
+    let q_late = CodeGraphQuery::open(&db).expect("open query after LateTarget added");
+    let late_ctx = q_late
+        .context(
+            "sym:lib/my_app/capture_holder.ex:function:MyApp::CaptureHolder::ref/0",
+            false,
+            false,
+        )
+        .expect("capture_holder context");
+    assert!(
+        late_ctx.outgoing.iter().any(|e| {
+            e.relation_type == "references" && e.peer_label == "MyApp::LateTarget::ping/1"
+        }),
+        "expected unchanged capture to rebind after LateTarget.ping/1 added: {:?}",
+        late_ctx.outgoing
+    );
+
     let _ = fs::remove_dir_all(dir);
 }

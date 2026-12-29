@@ -191,7 +191,8 @@ impl SymbolIndex {
                 let cands = self.candidates_for_name(&target.name, |e| {
                     e.language_family == caller_lang_family
                         && (matches!(e.cell_type.as_str(), "code.trait" | "code.interface")
-                            || (caller_lang_family == "elixir" && e.cell_type == "code.module"))
+                            || (caller_lang_family == "elixir"
+                                && matches!(e.cell_type.as_str(), "code.module" | "code.struct")))
                 });
                 pick_best(&cands, caller_rel_path, caller_is_test)
                     .map_or(ResolveOutcome::Unresolved, ResolveOutcome::Unique)

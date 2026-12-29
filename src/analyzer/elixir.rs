@@ -215,6 +215,16 @@ impl LexicalScope {
             Some(f) => f,
             None => return String::new(),
         };
+        if first == "__MODULE__" {
+            let rest: Vec<&str> = parts.collect();
+            return match &self.enclosing_module {
+                Some(enclosing) if !enclosing.is_empty() && !rest.is_empty() => {
+                    format!("{enclosing}::{}", rest.join("::"))
+                }
+                Some(enclosing) if !enclosing.is_empty() => enclosing.clone(),
+                _ => normalized,
+            };
+        }
         if let Some(aliased) = self.aliases.get(first) {
             let rest: Vec<&str> = parts.collect();
             if rest.is_empty() {
@@ -575,8 +585,15 @@ fn extract_statements(
                             .map(|n| strip_quotes(node_text(*n, builder.source)).to_owned());
                         let next_desc = desc.as_deref().or(describe);
                         let body = collect_call_body_nodes(*stmt, builder.source);
+                        let mut describe_scope = scope.clone();
                         extract_statements(
-                            builder, &body, owner_id, kind, scope, impl_ctx, next_desc,
+                            builder,
+                            &body,
+                            owner_id,
+                            kind,
+                            &mut describe_scope,
+                            impl_ctx,
+                            next_desc,
                         );
                     }
                     "test" => {
@@ -1414,27 +1431,29 @@ fn scan_expr(
 
                 match target.kind() {
                     "dot" => {
-                        if let (Some(left), Some(right)) = (
-                            target.child_by_field_name("left"),
-                            target.child_by_field_name("right"),
-                        ) {
-                            if is_module_receiver(left, builder.source)
-                                && right.kind() == "identifier"
-                            {
-                                let mod_name =
-                                    scope.resolve_module(node_text(left, builder.source));
-                                let fn_name = node_text(right, builder.source).trim();
-                                if !mod_name.is_empty() && !fn_name.is_empty() {
-                                    builder.add_plain_ref(
-                                        from_id,
-                                        "calls",
-                                        format!(
-                                            "{mod_name}::{}",
-                                            format_elixir_arity_name(fn_name, arity)
-                                        ),
-                                    );
+                        if let Some(left) = target.child_by_field_name("left") {
+                            if let Some(right) = target.child_by_field_name("right") {
+                                if is_module_receiver(left, builder.source)
+                                    && right.kind() == "identifier"
+                                {
+                                    let mod_name =
+                                        scope.resolve_module(node_text(left, builder.source));
+                                    let fn_name = node_text(right, builder.source).trim();
+                                    if !mod_name.is_empty() && !fn_name.is_empty() {
+                                        builder.add_plain_ref(
+                                            from_id,
+                                            "calls",
+                                            format!(
+                                                "{mod_name}::{}",
+                                                format_elixir_arity_name(fn_name, arity)
+                                            ),
+                                        );
+                                    }
+                                } else {
+                                    scan_expr(builder, left, from_id, scope, 0);
                                 }
                             } else {
+                                // Anonymous function invocation: `Factory.build().(value)`.
                                 scan_expr(builder, left, from_id, scope, 0);
                             }
                         }
