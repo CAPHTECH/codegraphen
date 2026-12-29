@@ -69,6 +69,7 @@ pub(crate) struct SymbolIndex {
     pub(crate) by_short_name: HashMap<String, Vec<usize>>,
     pub(crate) by_qualified: HashMap<String, Vec<usize>>,
     pub(crate) by_type_method: HashMap<String, HashMap<String, Vec<usize>>>,
+    pub(crate) elixir_by_base_name: HashMap<String, Vec<usize>>,
     pub(crate) workspace_crates: BTreeMap<String, Vec<String>>,
     pub(crate) non_empty_crate_roots: Vec<String>,
     pub(crate) manifest_dirs: BTreeSet<String>,
@@ -88,7 +89,16 @@ impl SymbolIndex {
             .unwrap_or(&entry.qualified_name)
             .to_owned();
         let qualified = entry.qualified_name.clone();
+        let is_elixir = entry.language_family == "elixir";
         self.entries.push(entry);
+        if is_elixir {
+            if let Some((base, _)) = crate::analyzer::elixir_spec::split_elixir_arity_name(&short) {
+                self.elixir_by_base_name
+                    .entry(base.to_owned())
+                    .or_default()
+                    .push(idx);
+            }
+        }
         if let Some((owner_part, _)) = qualified.rsplit_once("::") {
             let method_map = self.by_type_method.entry(short.clone()).or_default();
             let simple_owner = owner_part.rsplit("::").next().unwrap_or(owner_part);
@@ -179,7 +189,8 @@ impl SymbolIndex {
             "implements" => {
                 let cands = self.candidates_for_name(&target.name, |e| {
                     e.language_family == caller_lang_family
-                        && matches!(e.cell_type.as_str(), "code.trait" | "code.interface")
+                        && (matches!(e.cell_type.as_str(), "code.trait" | "code.interface")
+                            || (caller_lang_family == "elixir" && e.cell_type == "code.module"))
                 });
                 pick_best(&cands, caller_rel_path, caller_is_test)
                     .map_or(ResolveOutcome::Unresolved, ResolveOutcome::Unique)
@@ -430,6 +441,24 @@ impl SymbolIndex {
         if !free_fns.is_empty() {
             return pick_outcome(&free_fns, caller_rel_path, caller_is_test);
         }
+        if caller_lang_family == "elixir" {
+            let fallback = self.elixir_default_arg_bare_candidates(short);
+            let same_file_fb: Vec<&SymbolEntry> = fallback
+                .iter()
+                .copied()
+                .filter(|e| e.rel_path == caller_rel_path)
+                .collect();
+            if same_file_fb.len() == 1 {
+                return ResolveOutcome::Unique(same_file_fb[0].id.clone());
+            }
+            let free_fb: Vec<&SymbolEntry> = fallback
+                .into_iter()
+                .filter(|e| e.cell_type == "code.function")
+                .collect();
+            if !free_fb.is_empty() {
+                return pick_outcome(&free_fb, caller_rel_path, caller_is_test);
+            }
+        }
         ResolveOutcome::Unresolved
     }
     pub(crate) fn crate_root_for_file<'a>(&'a self, rel_path: &'a str) -> Option<&'a str> {
@@ -527,6 +556,7 @@ pub(crate) fn build_symbol_index(
         by_short_name: HashMap::new(),
         by_qualified: HashMap::new(),
         by_type_method: HashMap::new(),
+        elixir_by_base_name: HashMap::new(),
         workspace_crates: BTreeMap::new(),
         non_empty_crate_roots: Vec::new(),
         manifest_dirs: BTreeSet::new(),
@@ -680,5 +710,117 @@ mod tests {
         assert!(!mk_entry("MyStore::new").matches_type_method("Store", "new"));
         assert!(!mk_entry("Store[A[B]]::run").matches_type_method("Store", "run"));
         assert!(!mk_entry("Store::other").matches_type_method("Store", "new"));
+    }
+
+    #[test]
+    fn elixir_multi_segment_disambiguation_and_default_arg_fallback() {
+        let mut index = SymbolIndex {
+            entries: Vec::new(),
+            by_short_name: HashMap::new(),
+            by_qualified: HashMap::new(),
+            by_type_method: HashMap::new(),
+            elixir_by_base_name: HashMap::new(),
+            workspace_crates: BTreeMap::new(),
+            non_empty_crate_roots: Vec::new(),
+            manifest_dirs: BTreeSet::new(),
+            reachable_prod_crates: BTreeMap::new(),
+            reachable_test_crates: BTreeMap::new(),
+            path_mod_targets: HashMap::new(),
+            crate_path_mod_targets: HashMap::new(),
+        };
+        let insert_ex = |idx: &mut SymbolIndex, rel: &str, kind: &str, qname: &str| {
+            let id = Id::new(format!("sym:{rel}:{kind}:{qname}")).expect("id");
+            idx.insert(SymbolEntry {
+                id: id.clone(),
+                rel_path: rel.to_owned(),
+                crate_root: String::new(),
+                cell_type: format!("code.{kind}"),
+                qualified_name: qname.to_owned(),
+                is_test: false,
+                language_family: "elixir",
+            });
+            id
+        };
+
+        let acc_create = insert_ex(
+            &mut index,
+            "lib/my_app/accounts/user.ex",
+            "function",
+            "MyApp::Accounts::User::create/1",
+        );
+        let _bill_create = insert_ex(
+            &mut index,
+            "lib/my_app/billing/user.ex",
+            "function",
+            "MyApp::Billing::User::create/1",
+        );
+        let client_fetch_2 = insert_ex(
+            &mut index,
+            "lib/my_app/client.ex",
+            "function",
+            "MyApp::Client::fetch/2",
+        );
+        let exact_1 = insert_ex(
+            &mut index,
+            "lib/my_app/exact.ex",
+            "function",
+            "MyApp::Exact::fetch/1",
+        );
+        let _exact_2 = insert_ex(
+            &mut index,
+            "lib/my_app/exact.ex",
+            "function",
+            "MyApp::Exact::fetch/2",
+        );
+
+        let no_aliases = BTreeMap::new();
+        // Multi-segment disambiguation resolves strictly to Accounts::User::create/1.
+        match index.resolve(
+            "calls",
+            "lib/my_app/service.ex",
+            "elixir",
+            false,
+            &SymbolRefTarget::plain("MyApp::Accounts::User::create/1"),
+            &no_aliases,
+        ) {
+            ResolveOutcome::Unique(id) => assert_eq!(id, acc_create),
+            _ => panic!("expected unique MyApp::Accounts::User::create/1"),
+        }
+        // Unindexed multi-segment namespace must NOT fall back to bare leaf `User`.
+        assert!(matches!(
+            index.resolve(
+                "calls",
+                "lib/my_app/service.ex",
+                "elixir",
+                false,
+                &SymbolRefTarget::plain("OtherApp::User::create/1"),
+                &no_aliases,
+            ),
+            ResolveOutcome::Unresolved
+        ));
+        // Default-arg fallback binds fetch/1 -> fetch/2 when fetch/1 does not exist.
+        match index.resolve(
+            "calls",
+            "lib/my_app/service.ex",
+            "elixir",
+            false,
+            &SymbolRefTarget::plain("MyApp::Client::fetch/1"),
+            &no_aliases,
+        ) {
+            ResolveOutcome::Unique(id) => assert_eq!(id, client_fetch_2),
+            _ => panic!("expected default-arg fallback to MyApp::Client::fetch/2"),
+        }
+        // Exact arity match takes priority over higher-arity definition.
+        match index.resolve(
+            "calls",
+            "lib/my_app/service.ex",
+            "elixir",
+            false,
+            &SymbolRefTarget::plain("MyApp::Exact::fetch/1"),
+            &no_aliases,
+        ) {
+            ResolveOutcome::Unique(id) => assert_eq!(id, exact_1),
+            _ => panic!("expected exact match MyApp::Exact::fetch/1"),
+        }
     }
 }

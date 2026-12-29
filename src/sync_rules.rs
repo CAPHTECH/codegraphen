@@ -29,12 +29,14 @@ pub(crate) fn language_family(lang: &str) -> &'static str {
         "java" => "java",
         "c" | "cpp" => "c_cpp",
         "csharp" => "csharp",
+        "elixir" => "elixir",
         "markdown" | "spec" => "spec",
         _ => "other",
     }
 }
 
 pub(crate) fn is_generic_method_name(name: &str) -> bool {
+    let name = crate::analyzer::elixir_spec::split_elixir_arity_name(name).map_or(name, |(b, _)| b);
     matches!(
         name,
         "new"

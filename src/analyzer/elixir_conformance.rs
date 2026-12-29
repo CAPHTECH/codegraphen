@@ -114,10 +114,7 @@ pub fn contract_spec_helpers() {
         normalize_elixir_module_name("Elixir.Foo.Bar.Baz"),
         "Foo::Bar::Baz"
     );
-    assert_eq!(
-        normalize_elixir_module_name("  Foo . Bar  "),
-        "Foo::Bar"
-    );
+    assert_eq!(normalize_elixir_module_name("  Foo . Bar  "), "Foo::Bar");
     assert_eq!(normalize_elixir_module_name(".Foo..Bar."), "Foo::Bar");
 
     assert!(is_elixir_test_path("test/my_app/user_test.exs"));
@@ -128,7 +125,10 @@ pub fn contract_spec_helpers() {
     assert!(!is_elixir_test_path("lib/my_app/testing.ex"));
     assert!(!is_elixir_test_path("mix.exs"));
 
-    assert_eq!(format_exunit_test_name(None, "creates user"), "test:creates user");
+    assert_eq!(
+        format_exunit_test_name(None, "creates user"),
+        "test:creates user"
+    );
     assert_eq!(
         format_exunit_test_name(Some("  "), "  creates   user "),
         "test:creates user"
@@ -179,7 +179,10 @@ defmodule MyApp.NotFoundError do
   defexception [:message]
 end
 "#;
-    let file = must_ok(ext.extract_elixir_file("lib/models.ex", src), "extract models");
+    let file = must_ok(
+        ext.extract_elixir_file("lib/models.ex", src),
+        "extract models",
+    );
 
     let outer = find_sym(&file, SymbolKind::Module, "MyApp::Outer");
     assert_eq!(outer.name, "Outer");
@@ -225,9 +228,18 @@ end
 "#;
     let file = must_ok(ext.extract_elixir_file("lib/math.ex", src), "extract math");
 
-    assert_eq!(count_sym(&file, SymbolKind::Function, "MyApp::Math::sum/1"), 1);
-    assert_eq!(count_sym(&file, SymbolKind::Function, "MyApp::Math::sum/2"), 1);
-    assert_eq!(count_sym(&file, SymbolKind::Function, "MyApp::Math::empty?/1"), 1);
+    assert_eq!(
+        count_sym(&file, SymbolKind::Function, "MyApp::Math::sum/1"),
+        1
+    );
+    assert_eq!(
+        count_sym(&file, SymbolKind::Function, "MyApp::Math::sum/2"),
+        1
+    );
+    assert_eq!(
+        count_sym(&file, SymbolKind::Function, "MyApp::Math::empty?/1"),
+        1
+    );
 
     let sum1 = find_sym(&file, SymbolKind::Function, "MyApp::Math::sum/1");
     let sum2 = find_sym(&file, SymbolKind::Function, "MyApp::Math::sum/2");
@@ -261,10 +273,19 @@ pub fn contract_default_args_guards_and_bodyless_head<E: ElixirExtractor>(ext: &
   defp bang!(), do: :ok
 end
 "#;
-    let file = must_ok(ext.extract_elixir_file("lib/client.ex", src), "extract client");
+    let file = must_ok(
+        ext.extract_elixir_file("lib/client.ex", src),
+        "extract client",
+    );
 
-    assert_eq!(count_sym(&file, SymbolKind::Function, "MyApp::Client::fetch/2"), 1);
-    assert_eq!(count_sym(&file, SymbolKind::Function, "MyApp::Client::fetch/1"), 0);
+    assert_eq!(
+        count_sym(&file, SymbolKind::Function, "MyApp::Client::fetch/2"),
+        1
+    );
+    assert_eq!(
+        count_sym(&file, SymbolKind::Function, "MyApp::Client::fetch/1"),
+        0
+    );
 
     let fetch = find_sym(&file, SymbolKind::Function, "MyApp::Client::fetch/2");
     assert_eq!(fetch.start_line, 2);
@@ -292,7 +313,10 @@ pub fn contract_macros_guards_and_defdelegate<E: ElixirExtractor>(ext: &E) {
   defdelegate find_user(id), to: Users, as: :get_by_id
 end
 "#;
-    let file = must_ok(ext.extract_elixir_file("lib/facade.ex", src), "extract facade");
+    let file = must_ok(
+        ext.extract_elixir_file("lib/facade.ex", src),
+        "extract facade",
+    );
 
     let _trace = find_sym(&file, SymbolKind::Function, "MyApp::Facade::trace/1");
     let _secret = find_sym(&file, SymbolKind::Function, "MyApp::Facade::secret/1");
@@ -300,10 +324,20 @@ end
     let _even = find_sym(&file, SymbolKind::Function, "MyApp::Facade::is_even/1");
 
     let create = find_sym(&file, SymbolKind::Function, "MyApp::Facade::create_user/1");
-    assert_has_ref(&file, &create.id, "calls", "MyApp::Accounts::Users::create_user/1");
+    assert_has_ref(
+        &file,
+        &create.id,
+        "calls",
+        "MyApp::Accounts::Users::create_user/1",
+    );
 
     let find = find_sym(&file, SymbolKind::Function, "MyApp::Facade::find_user/1");
-    assert_has_ref(&file, &find.id, "calls", "MyApp::Accounts::Users::get_by_id/1");
+    assert_has_ref(
+        &file,
+        &find.id,
+        "calls",
+        "MyApp::Accounts::Users::get_by_id/1",
+    );
 }
 
 /// Verifies pipe (`|>`) +1 arity, function captures (`&Mod.f/n`), `__MODULE__`, and struct literals.
@@ -332,16 +366,34 @@ pub fn contract_pipes_captures_and_module_self_calls<E: ElixirExtractor>(ext: &E
   def wrap(x), do: x
 end
 "#;
-    let file = must_ok(ext.extract_elixir_file("lib/pipeline.ex", src), "extract pipeline");
+    let file = must_ok(
+        ext.extract_elixir_file("lib/pipeline.ex", src),
+        "extract pipeline",
+    );
 
     let run = find_sym(&file, SymbolKind::Function, "MyApp::Pipeline::run/1");
     assert_has_ref(&file, &run.id, "calls", "MyApp::Pipeline::normalize/1");
-    assert_has_ref(&file, &run.id, "calls", "MyApp::Accounts::User::transform/2");
+    assert_has_ref(
+        &file,
+        &run.id,
+        "calls",
+        "MyApp::Accounts::User::transform/2",
+    );
     assert_has_ref(&file, &run.id, "calls", "MyApp::Pipeline::finalize/1");
 
     let caps = find_sym(&file, SymbolKind::Function, "MyApp::Pipeline::captures/0");
-    assert_has_ref(&file, &caps.id, "references", "MyApp::Accounts::User::validate/2");
-    assert_has_ref(&file, &caps.id, "references", "MyApp::Pipeline::normalize/1");
+    assert_has_ref(
+        &file,
+        &caps.id,
+        "references",
+        "MyApp::Accounts::User::validate/2",
+    );
+    assert_has_ref(
+        &file,
+        &caps.id,
+        "references",
+        "MyApp::Pipeline::normalize/1",
+    );
     assert_has_ref(&file, &caps.id, "calls", "MyApp::Accounts::User::tag/2");
 
     let make = find_sym(&file, SymbolKind::Function, "MyApp::Pipeline::make_self/1");
@@ -390,9 +442,24 @@ end
     assert_has_ref(&file, &alpha_mod.id, "imports", "MyApp::MacroKit");
 
     let alpha_run = find_sym(&file, SymbolKind::Function, "MyApp::Alpha::run/1");
-    assert_has_ref(&file, &alpha_run.id, "calls", "MyApp::Billing::Invoice::send/1");
-    assert_has_ref(&file, &alpha_run.id, "calls", "MyApp::Billing::Payment::charge/1");
-    assert_has_ref(&file, &alpha_run.id, "calls", "MyApp::Accounts::User::check/1");
+    assert_has_ref(
+        &file,
+        &alpha_run.id,
+        "calls",
+        "MyApp::Billing::Invoice::send/1",
+    );
+    assert_has_ref(
+        &file,
+        &alpha_run.id,
+        "calls",
+        "MyApp::Billing::Payment::charge/1",
+    );
+    assert_has_ref(
+        &file,
+        &alpha_run.id,
+        "calls",
+        "MyApp::Accounts::User::check/1",
+    );
     assert_has_ref(&file, &alpha_run.id, "calls", "MyApp::Helpers::fmt/1");
     assert_has_ref(&file, &alpha_run.id, "calls", "MyApp::MathOps::double/1");
     assert_no_ref(&file, &alpha_run.id, "calls", "if/2");
@@ -400,7 +467,12 @@ end
 
     let beta_run = find_sym(&file, SymbolKind::Function, "MyApp::Beta::run/1");
     assert_has_ref(&file, &beta_run.id, "calls", "Invoice::send/1");
-    assert_no_ref(&file, &beta_run.id, "calls", "MyApp::Billing::Invoice::send/1");
+    assert_no_ref(
+        &file,
+        &beta_run.id,
+        "calls",
+        "MyApp::Billing::Invoice::send/1",
+    );
     assert_has_ref(&file, &beta_run.id, "calls", "fmt/1");
     assert_no_ref(&file, &beta_run.id, "calls", "MyApp::Helpers::fmt/1");
     assert_has_ref(&file, &beta_run.id, "calls", "double/1");
@@ -437,7 +509,10 @@ defmodule MyApp.Worker do
   def load(id), do: id
 end
 "#;
-    let file = must_ok(ext.extract_elixir_file("lib/proto.ex", src), "extract proto");
+    let file = must_ok(
+        ext.extract_elixir_file("lib/proto.ex", src),
+        "extract proto",
+    );
 
     let proto = find_sym(&file, SymbolKind::Interface, "MyApp::Serializable");
     let proto_fn = find_sym(
@@ -474,8 +549,14 @@ end
     let worker = find_sym(&file, SymbolKind::Module, "MyApp::Worker");
     assert_has_ref(&file, &worker.id, "implements", "MyApp::Storage");
 
-    assert_eq!(count_sym(&file, SymbolKind::Const, "MyApp::Worker::timeout"), 1);
-    assert_eq!(count_sym(&file, SymbolKind::Const, "MyApp::Worker::moduledoc"), 0);
+    assert_eq!(
+        count_sym(&file, SymbolKind::Const, "MyApp::Worker::timeout"),
+        1
+    );
+    assert_eq!(
+        count_sym(&file, SymbolKind::Const, "MyApp::Worker::moduledoc"),
+        0
+    );
     assert_eq!(count_sym(&file, SymbolKind::Const, "MyApp::Worker::doc"), 0);
 
     let _t1 = find_sym(&file, SymbolKind::TypeAlias, "MyApp::Worker::id");

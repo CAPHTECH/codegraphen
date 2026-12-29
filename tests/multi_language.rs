@@ -773,3 +773,247 @@ fn cli_and_mcp_support_lenient_flag() {
     let _ = child.wait();
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn elixir_modules_arity_pipes_protocols_behaviours_and_exunit() {
+    let dir = temp_dir("elixir");
+    let repo = dir.join("repo");
+    let db = dir.join("index.db");
+    let registry = AnalyzerRegistry::with_defaults();
+
+    write(
+        &repo,
+        "lib/my_app/storage.ex",
+        r#"defmodule MyApp.Storage do
+  @callback load(term()) :: {:ok, term()} | :error
+end
+
+defprotocol MyApp.Serializable do
+  def serialize(data)
+end
+"#,
+    );
+    write(
+        &repo,
+        "lib/my_app/accounts/user.ex",
+        r#"defmodule MyApp.Accounts.User do
+  @behaviour MyApp.Storage
+  defstruct [:id, :name]
+
+  def create(attrs) do
+    attrs |> sum()
+  end
+
+  def sum(items), do: sum(items, 0)
+  defp sum([], acc), do: acc
+  defp sum([h | t], acc), do: sum(t, h + acc)
+
+  def fetch(id, opts \\ []) do
+    _env = System.get_env("MY_APP_API_KEY")
+    {id, opts}
+  end
+
+  def load(id), do: fetch(id)
+
+  defdelegate lookup(id), to: __MODULE__, as: :fetch
+end
+"#,
+    );
+    write(
+        &repo,
+        "lib/my_app/billing/user.ex",
+        r#"defmodule MyApp.Billing.User do
+  def create(attrs), do: {:billing, attrs}
+end
+"#,
+    );
+    write(
+        &repo,
+        "lib/my_app/service.ex",
+        r#"defmodule MyApp.Service do
+  alias MyApp.Accounts.User
+
+  def register(attrs) do
+    attrs
+    |> User.create()
+  end
+
+  def load_user(id) do
+    User.fetch(id)
+  end
+
+  def capture_ref do
+    &User.create/1
+  end
+end
+
+defimpl MyApp.Serializable, for: MyApp.Accounts.User do
+  def serialize(user), do: user.name
+end
+"#,
+    );
+    write(
+        &repo,
+        "test/my_app/service_test.exs",
+        r#"defmodule MyApp.ServiceTest do
+  use ExUnit.Case, async: true
+  alias MyApp.Service
+
+  describe "register/1" do
+    test "creates an account user" do
+      assert Service.register([1, 2, 3]) == 6
+    end
+  end
+end
+"#,
+    );
+
+    let report = sync_repository(&repo, &db, &registry).expect("sync elixir");
+    assert_eq!(report.files_added, 5);
+
+    let q = CodeGraphQuery::open(&db).expect("open query");
+
+    // Search locates arity-qualified Elixir symbols.
+    let sum_hits = q
+        .search("sum", Some("function"), None, false, 10)
+        .expect("search sum");
+    assert!(
+        sum_hits.iter().any(|h| h.label.ends_with("sum/1"))
+            && sum_hits.iter().any(|h| h.label.ends_with("sum/2")),
+        "expected both sum/1 and sum/2 in {sum_hits:?}"
+    );
+
+    // Multi-segment disambiguation: Service.register -> Accounts.User.create/1, NOT Billing.User.create/1.
+    let reg_callees = q
+        .callees(
+            "sym:lib/my_app/service.ex:function:MyApp::Service::register/1",
+            "calls",
+            1,
+            false,
+        )
+        .expect("register callees");
+    assert!(
+        reg_callees
+            .iter()
+            .any(|n| n.label == "MyApp::Accounts::User::create/1"),
+        "expected Accounts::User::create/1 in {reg_callees:?}"
+    );
+    assert!(
+        !reg_callees
+            .iter()
+            .any(|n| n.label == "MyApp::Billing::User::create/1"),
+        "must not resolve to Billing::User::create/1: {reg_callees:?}"
+    );
+
+    // Arity separation: sum/1 -> sum/2.
+    let sum1_callees = q
+        .callees(
+            "sym:lib/my_app/accounts/user.ex:function:MyApp::Accounts::User::sum/1",
+            "calls",
+            1,
+            false,
+        )
+        .expect("sum/1 callees");
+    assert!(
+        sum1_callees
+            .iter()
+            .any(|n| n.label == "MyApp::Accounts::User::sum/2"),
+        "expected sum/1 -> sum/2 in {sum1_callees:?}"
+    );
+
+    // Default-arg cross-file resolution: User.fetch(id) -> User::fetch/2.
+    let load_callees = q
+        .callees(
+            "sym:lib/my_app/service.ex:function:MyApp::Service::load_user/1",
+            "calls",
+            1,
+            false,
+        )
+        .expect("load_user callees");
+    assert!(
+        load_callees
+            .iter()
+            .any(|n| n.label == "MyApp::Accounts::User::fetch/2"),
+        "expected default-arg fallback to User::fetch/2 in {load_callees:?}"
+    );
+
+    // Call path traverses from ExUnit test down to Accounts::User::sum/2.
+    let path = q
+        .path(
+            "sym:test/my_app/service_test.exs:function:MyApp::ServiceTest::test:register/1: creates an account user",
+            "sym:lib/my_app/accounts/user.ex:function:MyApp::Accounts::User::sum/2",
+            "calls",
+            8,
+        )
+        .expect("elixir path");
+    assert!(
+        path.reachable,
+        "expected reachable path from ExUnit test to sum/2"
+    );
+
+    // @behaviour implements edge resolves to defmodule MyApp.Storage.
+    let user_ctx = q
+        .context("MyApp::Accounts::User", false, false)
+        .expect("user context");
+    assert!(
+        user_ctx
+            .outgoing
+            .iter()
+            .any(|e| e.relation_type == "implements" && e.peer_label == "MyApp::Storage"),
+        "expected implements MyApp::Storage in {:?}",
+        user_ctx.outgoing
+    );
+
+    // defimpl implements_method edge resolves to protocol method.
+    let impl_ctx = q
+        .context(
+            "sym:lib/my_app/service.ex:method:MyApp::Accounts::User[MyApp.Serializable]::serialize/1",
+            false,
+            false,
+        )
+        .expect("defimpl context");
+    assert!(
+        impl_ctx.outgoing.iter().any(|e| {
+            e.relation_type == "implements_method"
+                && e.peer_label == "MyApp::Serializable::serialize/1"
+        }),
+        "expected implements_method edge in {:?}",
+        impl_ctx.outgoing
+    );
+
+    // ExUnit test linkage in callers/impact.
+    let prod_callers = q
+        .callers(
+            "sym:lib/my_app/accounts/user.ex:function:MyApp::Accounts::User::create/1",
+            "calls",
+            2,
+            false,
+        )
+        .expect("prod callers");
+    assert!(!prod_callers.iter().any(|n| n.label.contains("test:")));
+    let all_callers = q
+        .callers(
+            "sym:lib/my_app/accounts/user.ex:function:MyApp::Accounts::User::create/1",
+            "calls",
+            2,
+            true,
+        )
+        .expect("all callers");
+    assert!(
+        all_callers
+            .iter()
+            .any(|n| n.label.contains("creates an account user")),
+        "expected ExUnit test in callers: {all_callers:?}"
+    );
+
+    // Environment boundary extraction picks up System.get_env("MY_APP_API_KEY").
+    let env_hits = q
+        .search("MY_APP_API_KEY", None, None, false, 10)
+        .expect("search env boundary");
+    assert!(
+        env_hits.iter().any(|h| h.label.contains("MY_APP_API_KEY")),
+        "expected MY_APP_API_KEY env boundary cell in {env_hits:?}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}

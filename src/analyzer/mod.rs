@@ -82,6 +82,7 @@ impl AnalyzerRegistry {
         registry.register(Box::new(c::CAnalyzer::new()));
         registry.register(Box::new(cpp::CppAnalyzer::new()));
         registry.register(Box::new(csharp::CSharpAnalyzer::new()));
+        registry.register(Box::new(elixir::ElixirAnalyzer::new()));
         registry.register(Box::new(spec::MarkdownAnalyzer::new()));
         let non_md: Vec<String> = spec_extensions
             .iter()

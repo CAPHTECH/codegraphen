@@ -44,7 +44,14 @@ impl ElixirExtractor for ElixirAnalyzer {
 
         let file_id = builder.file_id.clone();
         let mut scope = LexicalScope::new(None, file_is_test);
-        extract_container_body(&mut builder, root, &file_id, ContainerKind::TopLevel, &mut scope, None);
+        extract_container_body(
+            &mut builder,
+            root,
+            &file_id,
+            ContainerKind::TopLevel,
+            &mut scope,
+            None,
+        );
 
         Ok(builder.finish())
     }
@@ -155,7 +162,10 @@ impl LexicalScope {
     fn resolve_local_call(&self, name: &str, arity: usize) -> String {
         if let (Some(enclosing), Some(defs)) = (&self.enclosing_module, self.local_defs.get(name)) {
             if let Some(exact) = defs.iter().find(|d| d.max_arity == arity) {
-                return format!("{enclosing}::{}", format_elixir_arity_name(name, exact.max_arity));
+                return format!(
+                    "{enclosing}::{}",
+                    format_elixir_arity_name(name, exact.max_arity)
+                );
             }
             if let Some(range_match) = defs
                 .iter()
@@ -229,13 +239,15 @@ fn call_positional_args<'tree>(node: Node<'tree>) -> Vec<Node<'tree>> {
 
 fn find_do_block<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
     let mut cursor = node.walk();
-    let found = node
-        .children(&mut cursor)
-        .find(|c| c.kind() == "do_block");
+    let found = node.children(&mut cursor).find(|c| c.kind() == "do_block");
     found
 }
 
-fn find_keyword_value<'tree>(args: &[Node<'tree>], source: &str, key_name: &str) -> Option<Node<'tree>> {
+fn find_keyword_value<'tree>(
+    args: &[Node<'tree>],
+    source: &str,
+    key_name: &str,
+) -> Option<Node<'tree>> {
     for arg in args {
         if arg.kind() == "keywords" {
             let mut cursor = arg.walk();
@@ -287,7 +299,10 @@ fn collect_module_statements<'tree>(call_node: Node<'tree>, source: &str) -> Vec
 fn is_struct_or_exception_decl(stmts: &[Node<'_>], source: &str) -> bool {
     stmts.iter().any(|stmt| {
         stmt.kind() == "call"
-            && matches!(call_target_name(*stmt, source), Some("defstruct" | "defexception"))
+            && matches!(
+                call_target_name(*stmt, source),
+                Some("defstruct" | "defexception")
+            )
     })
 }
 
@@ -481,13 +496,7 @@ fn extract_statements(
                         let next_desc = desc.as_deref().or(describe);
                         let body = collect_call_body_nodes(*stmt, builder.source);
                         extract_statements(
-                            builder,
-                            &body,
-                            owner_id,
-                            kind,
-                            scope,
-                            impl_ctx,
-                            next_desc,
+                            builder, &body, owner_id, kind, scope, impl_ctx, next_desc,
                         );
                     }
                     "test" => {
@@ -628,8 +637,8 @@ fn extract_delegate_target(
     let target_mod = find_keyword_value(&args, source, "to")
         .map(|n| scope.resolve_module(node_text(n, source)))
         .filter(|s| !s.is_empty());
-    let target_as = find_keyword_value(&args, source, "as")
-        .and_then(|n| extract_atom_name(n, source));
+    let target_as =
+        find_keyword_value(&args, source, "as").and_then(|n| extract_atom_name(n, source));
     (target_mod, target_as)
 }
 
@@ -661,7 +670,14 @@ fn handle_defmodule(
         SymbolKind::Module
     };
     let is_test = parent_scope.is_test || has_use_exunit_case(&body_stmts, builder.source);
-    let mod_id = builder.add_symbol(call_node, owner_id, sym_kind, short_name, qname.clone(), is_test);
+    let mod_id = builder.add_symbol(
+        call_node,
+        owner_id,
+        sym_kind,
+        short_name,
+        qname.clone(),
+        is_test,
+    );
 
     let mut mod_scope = LexicalScope::new(Some(qname), is_test);
     extract_statements(
@@ -1009,7 +1025,8 @@ fn handle_module_attribute(
         }
         "type" | "typep" | "opaque" => {
             if let Some(spec_node) = args.first() {
-                if let Some((type_name, _arity)) = parse_spec_signature(*spec_node, builder.source) {
+                if let Some((type_name, _arity)) = parse_spec_signature(*spec_node, builder.source)
+                {
                     let qname = qualify(scope.enclosing_module.as_deref(), &type_name);
                     builder.add_symbol(
                         node,
@@ -1088,14 +1105,7 @@ fn handle_exunit_test(
     let desc = strip_quotes(node_text(*desc_node, builder.source));
     let name = format_exunit_test_name(describe, desc);
     let qname = qualify(scope.enclosing_module.as_deref(), &name);
-    let test_id = builder.add_symbol(
-        call_node,
-        owner_id,
-        SymbolKind::Function,
-        name,
-        qname,
-        true,
-    );
+    let test_id = builder.add_symbol(call_node, owner_id, SymbolKind::Function, name, qname, true);
 
     let body_nodes = collect_call_body_nodes(call_node, builder.source);
     let mut test_scope = scope.clone();
@@ -1305,7 +1315,8 @@ fn scan_expr(
                             if is_module_receiver(left, builder.source)
                                 && right.kind() == "identifier"
                             {
-                                let mod_name = scope.resolve_module(node_text(left, builder.source));
+                                let mod_name =
+                                    scope.resolve_module(node_text(left, builder.source));
                                 let fn_name = node_text(right, builder.source).trim();
                                 if !mod_name.is_empty() && !fn_name.is_empty() {
                                     builder.add_plain_ref(

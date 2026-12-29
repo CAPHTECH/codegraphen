@@ -82,6 +82,7 @@ pub fn default_lsp_command(lang_family: &str) -> Option<Vec<String>> {
         "kotlin" => &[&["kotlin-language-server"]],
         "swift" => &[&["sourcekit-lsp"]],
         "php" => &[&["intelephense", "--stdio"]],
+        "elixir" => &[&["elixir-ls"], &["expert"], &["nextls", "--stdio"]],
         _ => &[],
     };
     for argv in candidates {
@@ -105,6 +106,8 @@ pub(crate) fn lsp_install_hint(server_name: &str, family: &str) -> &'static str 
         "install with: go install golang.org/x/tools/gopls@latest (or pass --lsp-cmd <cmd>)"
     } else if family == "c_cpp" {
         "install clangd or pass --lsp-cmd <cmd>"
+    } else if family == "elixir" {
+        "install elixir-ls, expert, or nextls (or pass --lsp-cmd <cmd>)"
     } else {
         "install an LSP server for this language or pass --lsp-cmd <cmd>"
     }
@@ -125,6 +128,7 @@ pub fn server_family_for_name(program: &str) -> Option<&'static str> {
         }
         "typescript-language-server" => Some("js_ts"),
         "gopls" => Some("go"),
+        "elixir-ls" | "language_server.sh" | "expert" | "nextls" => Some("elixir"),
         _ => None,
     }
 }
@@ -138,6 +142,9 @@ pub fn detect_installed_lsp_servers() -> Vec<(&'static str, &'static str)> {
         ("python", "pyright-langserver"),
         ("js_ts", "typescript-language-server"),
         ("go", "gopls"),
+        ("elixir", "elixir-ls"),
+        ("elixir", "expert"),
+        ("elixir", "nextls"),
     ];
     KNOWN
         .iter()
@@ -167,7 +174,10 @@ pub(crate) fn resolve_lsp_override(raw: &str) -> (Vec<String>, Option<&'static s
             "basedpyright" => {
                 argv = vec!["basedpyright-langserver".to_owned(), "--stdio".to_owned()]
             }
-            "pyright-langserver" | "basedpyright-langserver" | "typescript-language-server" => {
+            "pyright-langserver"
+            | "basedpyright-langserver"
+            | "typescript-language-server"
+            | "nextls" => {
                 argv.push("--stdio".to_owned());
             }
             _ => {}
@@ -191,7 +201,9 @@ pub(crate) fn lsp_init_options(server_name: &str, family: &str) -> Value {
 
 /// Extracts the short identifier from a Rust (`::`) or Python/TS/Go (`.`) qualified label.
 pub(crate) fn short_callee_name(callee_label: &str) -> String {
-    let after_colon = callee_label.rsplit("::").next().unwrap_or(callee_label);
+    let base = crate::analyzer::elixir_spec::split_elixir_arity_name(callee_label)
+        .map_or(callee_label, |(b, _)| b);
+    let after_colon = base.rsplit("::").next().unwrap_or(base);
     after_colon
         .rsplit('.')
         .next()
@@ -457,6 +469,10 @@ mod tests {
     fn short_callee_and_decl_skip_work_across_languages() {
         assert_eq!(short_callee_name("crate::mod::Worker::run"), "run");
         assert_eq!(short_callee_name("pkg.Service.handle"), "handle");
+        assert_eq!(
+            short_callee_name("MyApp::Accounts::User::create/1"),
+            "create"
+        );
         assert_eq!(short_callee_name("helper"), "helper");
 
         assert_eq!(lsp_language_id("jsx"), "javascriptreact");

@@ -36,6 +36,36 @@ impl SymbolIndex {
                     .is_some_and(|ch| ch.is_ascii_uppercase())
             {
                 let caller_crate_root = self.crate_root_for_file(caller_rel_path).unwrap_or("");
+                if mod_prefix.contains("::") {
+                    let exact_mod_typed = self.callable_type_method_candidates(
+                        mod_prefix,
+                        short,
+                        caller_crate_root,
+                        caller_lang_family,
+                        caller_is_test,
+                        false,
+                    );
+                    if !exact_mod_typed.is_empty() {
+                        return pick_outcome(&exact_mod_typed, caller_rel_path, caller_is_test);
+                    }
+                }
+                if caller_lang_family == "elixir" {
+                    if !mod_prefix.contains("::") {
+                        let exact_typed = self.callable_type_method_candidates(
+                            mod_prefix,
+                            short,
+                            caller_crate_root,
+                            caller_lang_family,
+                            caller_is_test,
+                            false,
+                        );
+                        if !exact_typed.is_empty() {
+                            return pick_outcome(&exact_typed, caller_rel_path, caller_is_test);
+                        }
+                    }
+                    let fallback = self.elixir_default_arg_type_candidates(mod_prefix, short);
+                    return pick_outcome(&fallback, caller_rel_path, caller_is_test);
+                }
                 let typed = self.callable_type_method_candidates(
                     last_seg,
                     short,
@@ -482,6 +512,69 @@ impl SymbolIndex {
             .collect()
     }
 
+    pub(crate) fn elixir_default_arg_type_candidates<'a>(
+        &'a self,
+        mod_prefix: &str,
+        short: &str,
+    ) -> Vec<&'a SymbolEntry> {
+        let Some((base, call_arity)) = crate::analyzer::elixir_spec::split_elixir_arity_name(short)
+        else {
+            return Vec::new();
+        };
+        let Some(idxs) = self.elixir_by_base_name.get(base) else {
+            return Vec::new();
+        };
+        idxs.iter()
+            .map(|&i| &self.entries[i])
+            .filter(|e| {
+                if e.language_family != "elixir" || !is_callable(&e.cell_type) {
+                    return false;
+                }
+                let def_short = e
+                    .qualified_name
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(&e.qualified_name);
+                let Some((def_base, def_arity)) =
+                    crate::analyzer::elixir_spec::split_elixir_arity_name(def_short)
+                else {
+                    return false;
+                };
+                def_base == base
+                    && def_arity > call_arity
+                    && e.matches_type_method(mod_prefix, def_short)
+            })
+            .collect()
+    }
+
+    pub(crate) fn elixir_default_arg_bare_candidates<'a>(
+        &'a self,
+        short: &str,
+    ) -> Vec<&'a SymbolEntry> {
+        let Some((base, call_arity)) = crate::analyzer::elixir_spec::split_elixir_arity_name(short)
+        else {
+            return Vec::new();
+        };
+        let Some(idxs) = self.elixir_by_base_name.get(base) else {
+            return Vec::new();
+        };
+        idxs.iter()
+            .map(|&i| &self.entries[i])
+            .filter(|e| {
+                if e.language_family != "elixir" || !is_callable(&e.cell_type) {
+                    return false;
+                }
+                let def_short = e
+                    .qualified_name
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(&e.qualified_name);
+                crate::analyzer::elixir_spec::split_elixir_arity_name(def_short)
+                    .is_some_and(|(def_base, def_arity)| def_base == base && def_arity > call_arity)
+            })
+            .collect()
+    }
+
     pub(crate) fn crate_dep_allowed(
         &self,
         caller_root: &str,
@@ -507,10 +600,12 @@ impl SymbolIndex {
 
 pub(crate) fn is_external_stdlib_path(path: &str) -> bool {
     let p = path.trim_start_matches("::");
-    matches!(p, "std" | "core" | "alloc")
+    matches!(p, "std" | "core" | "alloc" | "Kernel")
         || p.starts_with("std::")
         || p.starts_with("core::")
         || p.starts_with("alloc::")
+        || p.starts_with("Kernel::")
+        || p.starts_with("Elixir::Kernel::")
 }
 
 pub(crate) fn is_stdlib_concrete_type(ty: &str) -> bool {

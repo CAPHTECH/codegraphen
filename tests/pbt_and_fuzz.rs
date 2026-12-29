@@ -268,11 +268,12 @@ proptest! {
 
     #[test]
     fn new_analyzers_never_panic_on_arbitrary_source(source in ".*") {
-        use codegraphen::analyzer::{c, cpp, csharp, java, LanguageAnalyzer};
+        use codegraphen::analyzer::{c, cpp, csharp, elixir, java, LanguageAnalyzer};
         let _ = java::JavaAnalyzer::new().extract_file("Fuzz.java", &source);
         let _ = c::CAnalyzer::new().extract_file("fuzz.c", &source);
         let _ = cpp::CppAnalyzer::new().extract_file("fuzz.cpp", &source);
         let _ = csharp::CSharpAnalyzer::new().extract_file("Fuzz.cs", &source);
+        let _ = elixir::ElixirAnalyzer::new().extract_file("fuzz.ex", &source);
     }
 }
 
@@ -339,7 +340,7 @@ fn nine_languages_survive_adversarial_inputs_in_lenient_mode() {
     // Empty files across all 13 languages + spec/doc formats
     for ext in [
         "rs", "py", "ts", "js", "go", "kt", "php", "swift", "java", "c", "h", "cpp", "hpp", "cs",
-        "md", "xry",
+        "ex", "exs", "md", "xry",
     ] {
         fs::write(dir.join(format!("empty.{ext}")), "").expect("write empty");
     }
@@ -364,6 +365,7 @@ fn nine_languages_survive_adversarial_inputs_in_lenient_mode() {
         ("bad.c", "int broken( { { ((("),
         ("bad.cpp", "namespace N { class Broken { void f( {{{ "),
         ("bad.cs", "namespace N; public class Broken { void f( {{{ "),
+        ("bad.ex", "defmodule Broken do def f( {{{"),
         ("bad.md", "# Title\n```rust\nunclosed fence"),
     ];
     for (name, body) in broken_files {
