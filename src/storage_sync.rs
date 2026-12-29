@@ -661,6 +661,7 @@ pub(crate) fn is_test_rel_path(rel_path: &str) -> bool {
         "Test.cpp",
         "Tests.cs",
         "Test.cs",
+        "_test.exs",
     ];
     test_suffixes.iter().any(|s| basename.ends_with(s))
 }

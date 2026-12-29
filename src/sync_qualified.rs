@@ -16,14 +16,25 @@ impl SymbolIndex {
         caller_rel_path: &str,
         caller_lang_family: &str,
         caller_is_test: bool,
+        elixir_callable_filter: Option<&str>,
     ) -> ResolveOutcome {
-        if is_external_stdlib_path(raw_path) {
+        if is_external_stdlib_path_for_family(raw_path, caller_lang_family) {
             return ResolveOutcome::Unresolved;
         }
         let short = raw_path.rsplit("::").next().unwrap_or(raw_path);
         // Fast O(1) path for direct type-qualified calls (`Store::new`, `Service::transform`):
         // skip scanning all `by_short_name[short]` entries when `raw_path` goes straight to Case E.
         if let Some((mod_prefix, _)) = raw_path.rsplit_once("::") {
+            if caller_lang_family == "elixir" {
+                return self.resolve_elixir_qualified_path(
+                    raw_path,
+                    mod_prefix,
+                    short,
+                    caller_rel_path,
+                    caller_is_test,
+                    elixir_callable_filter,
+                );
+            }
             let first_seg = raw_path.split_once("::").map(|(f, _)| f).unwrap_or("");
             let last_seg = mod_prefix.rsplit("::").next().unwrap_or(mod_prefix);
             let is_case_e = !raw_path.starts_with("__path__:")
@@ -36,6 +47,19 @@ impl SymbolIndex {
                     .is_some_and(|ch| ch.is_ascii_uppercase())
             {
                 let caller_crate_root = self.crate_root_for_file(caller_rel_path).unwrap_or("");
+                if mod_prefix.contains("::") {
+                    let exact_mod_typed = self.callable_type_method_candidates(
+                        mod_prefix,
+                        short,
+                        caller_crate_root,
+                        caller_lang_family,
+                        caller_is_test,
+                        false,
+                    );
+                    if !exact_mod_typed.is_empty() {
+                        return pick_outcome(&exact_mod_typed, caller_rel_path, caller_is_test);
+                    }
+                }
                 let typed = self.callable_type_method_candidates(
                     last_seg,
                     short,
@@ -511,6 +535,19 @@ pub(crate) fn is_external_stdlib_path(path: &str) -> bool {
         || p.starts_with("std::")
         || p.starts_with("core::")
         || p.starts_with("alloc::")
+}
+
+pub(crate) fn is_external_stdlib_path_for_family(path: &str, lang_family: &str) -> bool {
+    if is_external_stdlib_path(path) {
+        return true;
+    }
+    if lang_family == "elixir" {
+        let p = path.trim_start_matches("::");
+        return matches!(p, "Kernel" | "Elixir::Kernel")
+            || p.starts_with("Kernel::")
+            || p.starts_with("Elixir::Kernel::");
+    }
+    false
 }
 
 pub(crate) fn is_stdlib_concrete_type(ty: &str) -> bool {

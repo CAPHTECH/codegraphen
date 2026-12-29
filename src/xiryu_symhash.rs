@@ -41,6 +41,7 @@ pub(crate) fn ts_language_for_path(rel_path: &str) -> Option<Language> {
         "kt" | "kts" => tree_sitter_kotlin_ng::LANGUAGE.into(),
         "php" => tree_sitter_php::LANGUAGE_PHP.into(),
         "swift" => tree_sitter_swift::LANGUAGE.into(),
+        "ex" | "exs" => tree_sitter_elixir::LANGUAGE.into(),
         _ => return None,
     };
     Some(lang)
@@ -121,6 +122,8 @@ pub(crate) fn extend_decorator_start_line(
             | "kt"
             | "kts"
             | "cs"
+            | "ex"
+            | "exs"
     );
     if !has_decorators {
         return start_line;
@@ -171,7 +174,7 @@ pub(crate) fn extend_decorator_start_line(
 
 fn is_comment_line(trimmed: &str, ext: &str) -> bool {
     match ext {
-        "py" | "pyi" => trimmed.starts_with('#'),
+        "py" | "pyi" | "ex" | "exs" => trimmed.starts_with('#'),
         "php" => {
             trimmed.starts_with("//")
                 || trimmed.starts_with("/*")
@@ -185,7 +188,7 @@ fn is_decorator_start(trimmed: &str, ext: &str) -> bool {
     match ext {
         "rs" | "php" => trimmed.starts_with("#["),
         "py" | "pyi" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "mts" | "cts" | "tsx" | "java"
-        | "kt" | "kts" => trimmed.starts_with('@') && trimmed.len() > 1,
+        | "kt" | "kts" | "ex" | "exs" => trimmed.starts_with('@') && trimmed.len() > 1,
         "cs" => trimmed.starts_with('[') && !trimmed.ends_with(';') && !trimmed.ends_with('{'),
         _ => false,
     }
@@ -245,6 +248,8 @@ fn is_protected_literal_kind(kind: &str) -> bool {
         "interpolat",
         "text_block",
         "rune_literal",
+        "charlist",
+        "sigil",
     ]
     .iter()
     .any(|pat| k.contains(pat))
@@ -419,6 +424,7 @@ mod tests {
         for ext in [
             "rs", "ts", "mts", "cts", "tsx", "js", "jsx", "mjs", "cjs", "py", "pyi", "go", "c",
             "h", "cpp", "cc", "cxx", "hpp", "hh", "hxx", "cs", "java", "kt", "kts", "php", "swift",
+            "ex", "exs",
         ] {
             assert!(
                 has_ts_normalizer(&format!("src/sample.{ext}")),
@@ -529,6 +535,8 @@ mod tests {
             ("a.kt", "fun f(): String { /* c */ return \"\"\"C:\\\"\"\" + \" \" }\n"),
             ("a.php", "<?php\n$x = <<<EOT\nhttps://a.example\nEOT;\n$y = \"a\\\"b\";\n"),
             ("a.swift", "func f() -> String { // c\n return \"a\\\"b\" + \" \" }\n"),
+            ("a.ex", "defmodule M do # c\n  def f, do: \"a\\\"b\" <> \" \"\nend\n"),
+            ("a.exs", "IO.puts(~s(a # b)) # comment\n"),
         ];
         for &(rel, src) in samples {
             let parsed = parse_source_ts(src, rel).unwrap_or_else(|| panic!("parse failed: {rel}"));
@@ -600,6 +608,8 @@ mod tests {
             ("a.kt", "fun f() = \"__WS__\"\n"),
             ("a.php", "<?php\n$s = \"__WS__\";\n"),
             ("a.swift", "func f() -> String { return \"__WS__\" }\n"),
+            ("a.ex", "defmodule M do\n  def f, do: \"__WS__\"\nend\n"),
+            ("a.exs", "s = \"__WS__\"\n"),
         ];
         for &(rel, tmpl) in ws_templates {
             let s1 = tmpl.replace("__WS__", " ");
@@ -623,6 +633,7 @@ mod tests {
             ("a.swift", "let s = \"\"\"\n__ML__\n\"\"\"\n"),
             ("a.java", "class C { String s = \"\"\"\n__ML__\n\"\"\"; }\n"),
             ("a.cs", "class C { string s = @\"__ML__\"; }\n"),
+            ("a.ex", "defmodule M do\n  @s \"\"\"\n__ML__\n\"\"\"\nend\n"),
         ];
         for &(rel, tmpl) in ml_templates {
             must_diff(
@@ -644,6 +655,21 @@ mod tests {
         assert_eq!(
             normalize_symbol_source("int/*c*/x;\n", "a.c").expect("parse"),
             normalize_symbol_source("int x;\n", "a.c").expect("parse"),
+        );
+        assert_eq!(
+            normalize_symbol_source("defmodule M do # c\n\n  def f, do: 1   \nend\n", "a.ex")
+                .expect("parse"),
+            normalize_symbol_source("defmodule M do\n  def f, do: 1\nend\n", "a.ex")
+                .expect("parse"),
+        );
+        // Sigils and charlists must be protected from comment stripping/whitespace collapse.
+        assert_ne!(
+            normalize_symbol_source("r = ~r/a # b/\n", "a.ex").expect("parse"),
+            normalize_symbol_source("r = ~r/a # c/\n", "a.ex").expect("parse"),
+        );
+        assert_ne!(
+            normalize_symbol_source("c = 'a   b'\n", "a.ex").expect("parse"),
+            normalize_symbol_source("c = 'a b'\n", "a.ex").expect("parse"),
         );
     }
 

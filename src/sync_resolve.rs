@@ -1,17 +1,16 @@
 //! In-memory [`SymbolIndex`] construction and call/reference resolution.
 
-use crate::model::{ExtractedFile, SymbolKind, SymbolRefTarget};
-use crate::storage::{is_test_rel_path, IndexedFileRecord};
+use crate::model::SymbolRefTarget;
 use crate::sync_qualified::{
-    expand_leading_module_alias, filter_prod_candidates, is_external_stdlib_path,
+    expand_leading_module_alias, filter_prod_candidates, is_external_stdlib_path_for_family,
     is_stdlib_concrete_type, pick_best, pick_outcome,
 };
-use crate::sync_rules::{is_generic_method_name, language_family};
-use crate::sync_workspace::{
-    compute_reachable_crates, infer_crate_root_from_path, is_mod_root_file, WorkspaceCrateGraph,
-};
+use crate::sync_rules::is_generic_method_name;
+use crate::sync_workspace::infer_crate_root_from_path;
 use higher_graphen_core::Id;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+pub(crate) use crate::sync_index_build::build_symbol_index;
 
 pub(crate) enum ResolveOutcome {
     Unique(Id),
@@ -69,6 +68,10 @@ pub(crate) struct SymbolIndex {
     pub(crate) by_short_name: HashMap<String, Vec<usize>>,
     pub(crate) by_qualified: HashMap<String, Vec<usize>>,
     pub(crate) by_type_method: HashMap<String, HashMap<String, Vec<usize>>>,
+    pub(crate) elixir_by_base_name: HashMap<String, Vec<usize>>,
+    pub(crate) elixir_min_arities: HashMap<String, usize>,
+    pub(crate) elixir_macros: HashSet<String>,
+    pub(crate) elixir_privates: HashSet<String>,
     pub(crate) workspace_crates: BTreeMap<String, Vec<String>>,
     pub(crate) non_empty_crate_roots: Vec<String>,
     pub(crate) manifest_dirs: BTreeSet<String>,
@@ -79,7 +82,7 @@ pub(crate) struct SymbolIndex {
 }
 
 impl SymbolIndex {
-    fn insert(&mut self, entry: SymbolEntry) {
+    pub(crate) fn insert(&mut self, entry: SymbolEntry) {
         let idx = self.entries.len();
         let short = entry
             .qualified_name
@@ -88,7 +91,16 @@ impl SymbolIndex {
             .unwrap_or(&entry.qualified_name)
             .to_owned();
         let qualified = entry.qualified_name.clone();
+        let is_elixir = entry.language_family == "elixir";
         self.entries.push(entry);
+        if is_elixir {
+            if let Some((base, _)) = crate::analyzer::elixir_spec::split_elixir_arity_name(&short) {
+                self.elixir_by_base_name
+                    .entry(base.to_owned())
+                    .or_default()
+                    .push(idx);
+            }
+        }
         if let Some((owner_part, _)) = qualified.rsplit_once("::") {
             let method_map = self.by_type_method.entry(short.clone()).or_default();
             let simple_owner = owner_part.rsplit("::").next().unwrap_or(owner_part);
@@ -147,6 +159,21 @@ impl SymbolIndex {
                 true,
             ),
             "implements_method" => {
+                if caller_lang_family == "elixir" {
+                    let exact: Vec<&SymbolEntry> = self
+                        .by_qualified
+                        .get(&target.name)
+                        .map(|idxs| {
+                            idxs.iter()
+                                .map(|&i| &self.entries[i])
+                                .filter(|e| {
+                                    e.language_family == "elixir" && e.cell_type == "code.method"
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    return pick_outcome(&exact, caller_rel_path, caller_is_test);
+                }
                 let cands = self.candidates_for_name(&target.name, |e| {
                     e.language_family == caller_lang_family && e.cell_type == "code.method"
                 });
@@ -177,6 +204,29 @@ impl SymbolIndex {
                 ResolveOutcome::Unresolved
             }
             "implements" => {
+                if caller_lang_family == "elixir" {
+                    let exact: Vec<&SymbolEntry> = self
+                        .by_qualified
+                        .get(&target.name)
+                        .map(|idxs| {
+                            idxs.iter()
+                                .map(|&i| &self.entries[i])
+                                .filter(|e| {
+                                    e.language_family == "elixir"
+                                        && matches!(
+                                            e.cell_type.as_str(),
+                                            "code.trait"
+                                                | "code.interface"
+                                                | "code.module"
+                                                | "code.struct"
+                                        )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    return pick_best(&exact, caller_rel_path, caller_is_test)
+                        .map_or(ResolveOutcome::Unresolved, ResolveOutcome::Unique);
+                }
                 let cands = self.candidates_for_name(&target.name, |e| {
                     e.language_family == caller_lang_family
                         && matches!(e.cell_type.as_str(), "code.trait" | "code.interface")
@@ -185,6 +235,22 @@ impl SymbolIndex {
                     .map_or(ResolveOutcome::Unresolved, ResolveOutcome::Unique)
             }
             "imports" => {
+                if caller_lang_family == "elixir" {
+                    let exact: Vec<&SymbolEntry> = self
+                        .by_qualified
+                        .get(&target.name)
+                        .map(|idxs| {
+                            idxs.iter()
+                                .map(|&i| &self.entries[i])
+                                .filter(|e| {
+                                    e.language_family == "elixir" && e.cell_type != "code.file"
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    return pick_best(&exact, caller_rel_path, caller_is_test)
+                        .map_or(ResolveOutcome::Unresolved, ResolveOutcome::Unique);
+                }
                 let expanded = expand_leading_module_alias(&target.name, import_aliases);
                 if expanded.contains("::") {
                     let outcome = self.resolve_qualified_path(
@@ -192,6 +258,7 @@ impl SymbolIndex {
                         caller_rel_path,
                         caller_lang_family,
                         caller_is_test,
+                        None,
                     );
                     if !matches!(outcome, ResolveOutcome::Unresolved) {
                         return outcome;
@@ -233,9 +300,46 @@ impl SymbolIndex {
         is_reference: bool,
     ) -> ResolveOutcome {
         // 1. Honor file-local `use` / import aliases first (e.g. `use crate::alpha::compute as run_compute;`).
+        if caller_lang_family == "elixir"
+            && is_reference
+            && crate::analyzer::elixir_spec::split_elixir_arity_name(&target.name).is_none()
+        {
+            let expanded = if target.name.contains("::") {
+                expand_leading_module_alias(&target.name, import_aliases)
+            } else {
+                import_aliases
+                    .get(&target.name)
+                    .cloned()
+                    .unwrap_or_else(|| target.name.clone())
+            };
+            if is_external_stdlib_path_for_family(&expanded, caller_lang_family) {
+                return ResolveOutcome::Unresolved;
+            }
+            let exact: Vec<&SymbolEntry> = self
+                .by_qualified
+                .get(&expanded)
+                .map(|idxs| {
+                    idxs.iter()
+                        .map(|&i| &self.entries[i])
+                        .filter(|e| {
+                            e.language_family == "elixir"
+                                && matches!(
+                                    e.cell_type.as_str(),
+                                    "code.module"
+                                        | "code.struct"
+                                        | "code.interface"
+                                        | "code.type_alias"
+                                )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            return pick_outcome(&exact, caller_rel_path, caller_is_test);
+        }
+
         if !target.is_method_call && !target.name.contains("::") {
             if let Some(aliased) = import_aliases.get(&target.name) {
-                if is_external_stdlib_path(aliased) {
+                if is_external_stdlib_path_for_family(aliased, caller_lang_family) {
                     return ResolveOutcome::Unresolved;
                 }
                 let outcome = self.resolve_qualified_path(
@@ -243,6 +347,7 @@ impl SymbolIndex {
                     caller_rel_path,
                     caller_lang_family,
                     caller_is_test,
+                    target.owner_type.as_deref(),
                 );
                 match outcome {
                     ResolveOutcome::Unresolved => {
@@ -306,6 +411,7 @@ impl SymbolIndex {
                 caller_rel_path,
                 caller_lang_family,
                 caller_is_test,
+                target.owner_type.as_deref(),
             );
         }
 
@@ -412,6 +518,25 @@ impl SymbolIndex {
             caller_lang_family,
             caller_is_test,
         );
+        if caller_lang_family == "elixir" {
+            // Never bind an unimported bare Elixir call to an unrelated module's function.
+            let top_level_same_file: Vec<&SymbolEntry> = all_short
+                .into_iter()
+                .filter(|e| e.rel_path == caller_rel_path && !e.qualified_name.contains("::"))
+                .collect();
+            if top_level_same_file.len() == 1 {
+                return ResolveOutcome::Unique(top_level_same_file[0].id.clone());
+            }
+            let fallback: Vec<&SymbolEntry> = self
+                .elixir_default_arg_bare_candidates(short)
+                .into_iter()
+                .filter(|e| e.rel_path == caller_rel_path && !e.qualified_name.contains("::"))
+                .collect();
+            if fallback.len() == 1 {
+                return ResolveOutcome::Unique(fallback[0].id.clone());
+            }
+            return ResolveOutcome::Unresolved;
+        }
         let same_file: Vec<&SymbolEntry> = all_short
             .iter()
             .copied()
@@ -487,198 +612,5 @@ impl SymbolIndex {
             .map(|&i| &self.entries[i])
             .filter(|e| pred(e))
             .collect()
-    }
-}
-
-pub(crate) fn build_symbol_index(
-    existing_rows: &[crate::storage::SymbolIndexRow],
-    existing_files: &BTreeMap<String, IndexedFileRecord>,
-    deleted_uris: &BTreeSet<&str>,
-    replaced_uris: &BTreeSet<&str>,
-    parsed_files: &[ExtractedFile],
-    mut workspace_graph: WorkspaceCrateGraph,
-    existing_mod_aliases: &[(String, String, String)],
-) -> SymbolIndex {
-    let mut known_dirs: BTreeSet<String> = workspace_graph
-        .crate_roots
-        .values()
-        .flat_map(|roots| roots.iter().cloned())
-        .collect();
-    let mut infer_crate = |rel_path: &str, fam: &str| {
-        if fam != "rust" {
-            return;
-        }
-        if let Some(prefix) = infer_crate_root_from_path(rel_path) {
-            if known_dirs.insert(prefix.to_owned()) {
-                let dir_name = prefix.rsplit('/').next().unwrap_or(prefix);
-                let norm = dir_name.replace('-', "_");
-                if !norm.is_empty() {
-                    let roots = workspace_graph.crate_roots.entry(norm).or_default();
-                    if !roots.iter().any(|r| r == prefix) {
-                        roots.push(prefix.to_owned());
-                    }
-                }
-            }
-        }
-    };
-
-    let mut index = SymbolIndex {
-        entries: Vec::new(),
-        by_short_name: HashMap::new(),
-        by_qualified: HashMap::new(),
-        by_type_method: HashMap::new(),
-        workspace_crates: BTreeMap::new(),
-        non_empty_crate_roots: Vec::new(),
-        manifest_dirs: BTreeSet::new(),
-        reachable_prod_crates: BTreeMap::new(),
-        reachable_test_crates: BTreeMap::new(),
-        path_mod_targets: HashMap::new(),
-        crate_path_mod_targets: HashMap::new(),
-    };
-    for row in existing_rows {
-        if deleted_uris.contains(row.source_uri.as_str())
-            || replaced_uris.contains(row.source_uri.as_str())
-            || row.source_uri == crate::boundary::BOUNDARY_SOURCE_URI
-        {
-            continue;
-        }
-        let fam = existing_files
-            .get(&row.source_uri)
-            .map(|rec| language_family(&rec.language))
-            .unwrap_or("other");
-        infer_crate(&row.source_uri, fam);
-        if let Ok(id) = Id::new(row.cell_id.clone()) {
-            index.insert(SymbolEntry {
-                id,
-                rel_path: row.source_uri.clone(),
-                crate_root: String::new(),
-                cell_type: row.cell_type.clone(),
-                qualified_name: row.label.clone(),
-                is_test: row.is_test || is_test_rel_path(&row.source_uri),
-                language_family: fam,
-            });
-        }
-    }
-    for file in parsed_files {
-        let fam = language_family(&file.language);
-        infer_crate(&file.rel_path, fam);
-        for sym in &file.symbols {
-            if sym.kind == SymbolKind::File {
-                continue;
-            }
-            if let Ok(id) = Id::new(sym.id.clone()) {
-                index.insert(SymbolEntry {
-                    id,
-                    rel_path: file.rel_path.clone(),
-                    crate_root: String::new(),
-                    cell_type: sym.kind.cell_type().to_owned(),
-                    qualified_name: sym.qualified_name.clone(),
-                    is_test: sym.is_test,
-                    language_family: fam,
-                });
-            }
-        }
-    }
-    for roots in workspace_graph.crate_roots.values_mut() {
-        roots.sort();
-        roots.dedup();
-    }
-    let mut non_empty_roots: Vec<String> = workspace_graph
-        .crate_roots
-        .values()
-        .flat_map(|roots| roots.iter().filter(|r| !r.is_empty()).cloned())
-        .collect();
-    non_empty_roots.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    non_empty_roots.dedup();
-    index.reachable_prod_crates = compute_reachable_crates(&workspace_graph, false);
-    index.reachable_test_crates = compute_reachable_crates(&workspace_graph, true);
-    index.manifest_dirs = workspace_graph.manifest_dirs;
-    index.workspace_crates = workspace_graph.crate_roots;
-    index.non_empty_crate_roots = non_empty_roots;
-
-    // Precompute `crate_root` once per symbol entry now that `non_empty_crate_roots` is finalized.
-    let mut root_cache: HashMap<String, String> = HashMap::new();
-    for entry in &mut index.entries {
-        if let Some(cached) = root_cache.get(&entry.rel_path) {
-            entry.crate_root = cached.clone();
-        } else {
-            let root = compute_crate_root(&index.non_empty_crate_roots, &entry.rel_path).to_owned();
-            root_cache.insert(entry.rel_path.clone(), root.clone());
-            entry.crate_root = root;
-        }
-    }
-
-    // Populate `#[path = "..."] mod x;` lookup tables from surviving and newly parsed files.
-    let mut register_alias = |decl_file: &str, mod_name: &str, target_rel: &str| {
-        index
-            .path_mod_targets
-            .entry(decl_file.to_owned())
-            .or_default()
-            .insert(mod_name.to_owned(), target_rel.to_owned());
-        let crate_root = index
-            .crate_root_for_file(decl_file)
-            .unwrap_or("")
-            .to_owned();
-        if is_mod_root_file(decl_file) {
-            index
-                .crate_path_mod_targets
-                .entry(crate_root)
-                .or_default()
-                .insert(mod_name.to_owned(), target_rel.to_owned());
-        }
-    };
-    for (decl, mod_name, target) in existing_mod_aliases {
-        if !deleted_uris.contains(decl.as_str()) && !replaced_uris.contains(decl.as_str()) {
-            register_alias(decl, mod_name, target);
-        }
-    }
-    for file in parsed_files {
-        for (mod_name, val) in &file.import_aliases {
-            if let Some(target_rel) = val.strip_prefix("__path__:") {
-                register_alias(&file.rel_path, mod_name, target_rel);
-            }
-        }
-    }
-    index
-}
-
-fn compute_crate_root<'a>(non_empty_crate_roots: &'a [String], rel_path: &'a str) -> &'a str {
-    for root in non_empty_crate_roots {
-        if rel_path.starts_with(root.as_str()) && rel_path.as_bytes().get(root.len()) == Some(&b'/')
-        {
-            return root.as_str();
-        }
-    }
-    if let Some(prefix) = infer_crate_root_from_path(rel_path) {
-        return prefix;
-    }
-    ""
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mk_entry(qname: &str) -> SymbolEntry {
-        SymbolEntry {
-            id: Id::new(format!("sym:a.rs:method:{qname}")).expect("valid id"),
-            rel_path: "src/a.rs".to_owned(),
-            crate_root: String::new(),
-            cell_type: "code.method".to_owned(),
-            qualified_name: qname.to_owned(),
-            is_test: false,
-            language_family: "rust",
-        }
-    }
-
-    #[test]
-    fn matches_type_method_covers_exact_and_trait_impls() {
-        assert!(mk_entry("Store::new").matches_type_method("Store", "new"));
-        assert!(mk_entry("m::Store::new").matches_type_method("Store", "new"));
-        assert!(mk_entry("Store[Trait]::run").matches_type_method("Store", "run"));
-        assert!(mk_entry("m::Store[std::fmt::Display]::fmt").matches_type_method("Store", "fmt"));
-        assert!(!mk_entry("MyStore::new").matches_type_method("Store", "new"));
-        assert!(!mk_entry("Store[A[B]]::run").matches_type_method("Store", "run"));
-        assert!(!mk_entry("Store::other").matches_type_method("Store", "new"));
     }
 }

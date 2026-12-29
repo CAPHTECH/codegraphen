@@ -72,7 +72,7 @@ pub(crate) const DEPENDS_SOURCE_URI: &str = "codegraphen://depends";
 /// Bump whenever AST extraction, symbol IDs, edge semantics, context mapping, or
 /// storage schema change so existing `.codegraphen/index.db` files rebuild cleanly
 /// on the next sync.
-pub const EXTRACTOR_VERSION: &str = "18";
+pub const EXTRACTOR_VERSION: &str = "19";
 
 pub(crate) struct DiskFile {
     pub(crate) rel_path: String,
@@ -307,45 +307,63 @@ pub fn sync_repository_with_options(
     } else {
         db.load_mod_path_aliases()?
     };
-    let mut new_mod_path_aliases: Vec<(String, String, String)> = Vec::new();
-    for extracted in &parsed_files {
-        for (mod_name, val) in &extracted.import_aliases {
-            if let Some(target_rel) = val.strip_prefix("__path__:") {
-                new_mod_path_aliases.push((
-                    extracted.rel_path.clone(),
-                    mod_name.clone(),
-                    target_rel.to_owned(),
-                ));
-            }
-        }
-    }
+    let parsed_meta = crate::sync_elixir_meta::collect_parsed_alias_meta(&parsed_files);
+    let new_mod_path_aliases = parsed_meta.new_mod_path_aliases.clone();
+    let new_rust_path_aliases = &parsed_meta.new_rust_path_aliases;
+    let new_elixir_min_arities = &parsed_meta.new_elixir_min_arities;
     let existing_mod_alias_set: BTreeSet<&(String, String, String)> =
         existing_mod_aliases.iter().collect();
-    let has_new_mod_path_alias = new_mod_path_aliases
+    let has_new_mod_path_alias = new_rust_path_aliases
         .iter()
         .any(|a| !existing_mod_alias_set.contains(a));
-    let symbol_index = if is_fresh_build {
-        build_symbol_index(
-            &[],
-            &existing_files,
-            &deleted_set,
-            &replaced_uris,
-            &parsed_files,
-            workspace_crates,
-            &existing_mod_aliases,
+    let mut meta_diff = crate::sync_elixir_meta::diff_elixir_alias_meta(
+        &existing_mod_aliases,
+        &replaced_uris,
+        &parsed_files,
+        &parsed_meta,
+    );
+    let (symbol_index, old_is_test_by_id, old_elixir_method_exec) = if is_fresh_build {
+        (
+            build_symbol_index(
+                &[],
+                &existing_files,
+                &deleted_set,
+                &replaced_uris,
+                &parsed_files,
+                workspace_crates,
+                &existing_mod_aliases,
+            ),
+            BTreeMap::new(),
+            BTreeMap::new(),
         )
     } else {
         let rows = db.load_symbol_index_rows(&space_id)?;
-        build_symbol_index(
-            &rows,
-            &existing_files,
-            &deleted_set,
-            &replaced_uris,
-            &parsed_files,
-            workspace_crates,
-            &existing_mod_aliases,
+        let (old_tests, old_exec) =
+            crate::sync_elixir_meta::snapshot_old_flags(&rows, &existing_files, &replaced_uris);
+        (
+            build_symbol_index(
+                &rows,
+                &existing_files,
+                &deleted_set,
+                &replaced_uris,
+                &parsed_files,
+                workspace_crates,
+                &existing_mod_aliases,
+            ),
+            old_tests,
+            old_exec,
         )
     };
+    crate::sync_elixir_meta::record_post_index_meta_flips(
+        &symbol_index,
+        &parsed_files,
+        &old_is_test_by_id,
+        &old_elixir_method_exec,
+        new_elixir_min_arities,
+        &mut meta_diff,
+    );
+    let changed_meta_cell_ids = meta_diff.changed_meta_cell_ids;
+    let widened_elixir_arity_names = meta_diff.widened_elixir_arity_names;
 
     let mut drop_inc_ids = BTreeSet::new();
     let mut existing_changed_cells = Vec::new();
@@ -430,11 +448,14 @@ pub fn sync_repository_with_options(
             registry: effective_registry,
             index: &symbol_index,
             existing_files: &existing_files,
+            existing_mod_aliases: &existing_mod_aliases,
             existing_changed_ids: &existing_changed_ids,
             deleted_set: &deleted_set,
             replaced_uris: &replaced_uris,
             parsed_files: &parsed_files,
             doomed_cell_ids: &doomed_cell_ids,
+            changed_meta_cell_ids: &changed_meta_cell_ids,
+            widened_elixir_arity_names: &widened_elixir_arity_names,
             accepted_pairs: &accepted_pairs,
             has_new_mod_path_alias,
         };
@@ -732,67 +753,6 @@ fn has_missing_spec_ext(registry: &AnalyzerRegistry, spec_exts: &[String]) -> bo
     })
 }
 
-fn is_ignored_non_code_ext(ext: &str) -> bool {
-    matches!(
-        ext,
-        "lock"
-            | "png"
-            | "jpg"
-            | "jpeg"
-            | "gif"
-            | "webp"
-            | "svg"
-            | "ico"
-            | "pdf"
-            | "zip"
-            | "gz"
-            | "tar"
-            | "xz"
-            | "wasm"
-            | "db"
-            | "sqlite"
-            | "sqlite3"
-            | "json"
-            | "toml"
-            | "yaml"
-            | "yml"
-            | "ini"
-            | "cfg"
-            | "txt"
-            | "csv"
-            | "tsv"
-            | "html"
-            | "css"
-            | "scss"
-            | "map"
-            | "o"
-            | "so"
-            | "dylib"
-            | "a"
-            | "exe"
-            | "dll"
-            | "bin"
-            | "ttf"
-            | "otf"
-            | "woff"
-            | "woff2"
-            | "mp3"
-            | "mp4"
-            | "wav"
-            | "mov"
-            | "xml"
-            | "gitignore"
-            | "gitattributes"
-            | "editorconfig"
-            | "env"
-            | "example"
-            | "bak"
-            | "tmp"
-            | "log"
-            | "sum"
-    )
-}
-
 #[allow(clippy::type_complexity)]
 fn scan_files(
     repo_root: &Path,
@@ -819,7 +779,7 @@ fn scan_files(
         let Some(analyzer) = registry.analyzer_for_path(entry.path()) else {
             if let Some(ext) = entry.path().extension().and_then(|e| e.to_str()) {
                 let norm = ext.to_ascii_lowercase();
-                if !norm.is_empty() && !is_ignored_non_code_ext(&norm) {
+                if !norm.is_empty() && !crate::sync_phases::is_ignored_non_code_ext(&norm) {
                     *unindexed.entry(norm).or_insert(0) += 1;
                 }
             }

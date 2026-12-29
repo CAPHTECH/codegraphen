@@ -24,6 +24,7 @@ windowed-read workflow, while keeping queries in the millisecond range.
 | C | `.c`, `.h` |
 | C++ | `.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx` |
 | C# | `.cs` |
+| Elixir | `.ex`, `.exs` |
 
 Cross-file call resolution is isolated by language family (e.g., `.tsx` resolves
 `.ts` and `.js`, `.h` headers resolve cleanly across C and C++, while unrelated

@@ -4,6 +4,18 @@ pub mod c;
 pub mod common;
 pub mod cpp;
 pub mod csharp;
+pub mod elixir;
+pub(crate) mod elixir_ast;
+pub mod elixir_conformance;
+pub(crate) mod elixir_conformance_extra;
+pub(crate) mod elixir_conformance_lexical_a;
+pub(crate) mod elixir_conformance_lexical_b;
+pub(crate) mod elixir_conformance_lexical_c;
+pub(crate) mod elixir_decls;
+pub(crate) mod elixir_directives;
+pub(crate) mod elixir_expr;
+pub(crate) mod elixir_patterns;
+pub mod elixir_spec;
 pub mod go;
 pub mod java;
 pub mod kotlin;
@@ -79,6 +91,7 @@ impl AnalyzerRegistry {
         registry.register(Box::new(c::CAnalyzer::new()));
         registry.register(Box::new(cpp::CppAnalyzer::new()));
         registry.register(Box::new(csharp::CSharpAnalyzer::new()));
+        registry.register(Box::new(elixir::ElixirAnalyzer::new()));
         registry.register(Box::new(spec::MarkdownAnalyzer::new()));
         let non_md: Vec<String> = spec_extensions
             .iter()

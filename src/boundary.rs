@@ -617,6 +617,7 @@ fn extract_env_keys(clean: &str, language: &str) -> Vec<(usize, String)> {
         "python" => "os.environ[ os.environ.get( os.getenv(",
         "javascript" | "typescript" | "tsx" => "process.env[ process.env. import.meta.env.",
         "go" => "os.Getenv( os.LookupEnv(",
+        "elixir" => "System.get_env( System.fetch_env( System.fetch_env!(",
         _ => return Vec::new(),
     };
     let mut out = Vec::new();

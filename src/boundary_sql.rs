@@ -483,18 +483,18 @@ fn rust_char_literal_len(bytes: &[u8], i: usize) -> Option<usize> {
 /// Strips language comments while preserving string literals and line numbers.
 pub(crate) fn strip_comments(src: &str, language: &str) -> String {
     let bytes = src.as_bytes();
-    let (is_py, is_rust) = (language == "python", language == "rust");
+    let (is_hash_comment, is_rust) = (matches!(language, "python" | "elixir"), language == "rust");
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
         let at_word_start = i == 0 || !is_ident_byte(bytes[i - 1]);
-        if !is_py && b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+        if !is_hash_comment && b == b'/' && bytes.get(i + 1) == Some(&b'/') {
             while i < bytes.len() && bytes[i] != b'\n' {
                 out.push(b' ');
                 i += 1;
             }
-        } else if !is_py && b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+        } else if !is_hash_comment && b == b'/' && bytes.get(i + 1) == Some(&b'*') {
             i += 2;
             out.extend_from_slice(b"  ");
             while i < bytes.len() {
@@ -506,7 +506,7 @@ pub(crate) fn strip_comments(src: &str, language: &str) -> String {
                 out.push(if bytes[i] == b'\n' { b'\n' } else { b' ' });
                 i += 1;
             }
-        } else if is_py && b == b'#' {
+        } else if is_hash_comment && b == b'#' {
             while i < bytes.len() && bytes[i] != b'\n' {
                 out.push(b' ');
                 i += 1;
@@ -536,8 +536,8 @@ pub(crate) fn strip_comments(src: &str, language: &str) -> String {
             let step = rust_char_literal_len(bytes, i).unwrap_or(1);
             out.extend_from_slice(&bytes[i..(i + step).min(bytes.len())]);
             i += step;
-        } else if b == b'"' || (!is_rust && b == b'\'') || (!is_py && b == b'`') {
-            copy_string_literal(bytes, &mut i, &mut out, is_py);
+        } else if b == b'"' || (!is_rust && b == b'\'') || (!is_hash_comment && b == b'`') {
+            copy_string_literal(bytes, &mut i, &mut out, is_hash_comment);
         } else {
             out.push(b);
             i += 1;
@@ -549,7 +549,7 @@ pub(crate) fn strip_comments(src: &str, language: &str) -> String {
 /// Extracts `(1-based start line, literal body)` pairs of length >= 10.
 pub(crate) fn extract_string_literals(clean: &str, language: &str) -> Vec<(usize, String)> {
     let bytes = clean.as_bytes();
-    let (is_rust, is_py) = (language == "rust", language == "python");
+    let (is_rust, is_hash_comment) = (language == "rust", matches!(language, "python" | "elixir"));
     let mut out = Vec::new();
     let (mut i, mut line) = (0usize, 1usize);
     while i < bytes.len() {
@@ -581,9 +581,9 @@ pub(crate) fn extract_string_literals(clean: &str, language: &str) -> Vec<(usize
             }
         } else if is_rust && b == b'\'' {
             i += rust_char_literal_len(bytes, i).unwrap_or(1);
-        } else if b == b'"' || (!is_rust && b == b'\'') || (!is_py && b == b'`') {
+        } else if b == b'"' || (!is_rust && b == b'\'') || (!is_hash_comment && b == b'`') {
             let start_line = line;
-            let (end, text) = read_quoted_literal(bytes, i, is_py);
+            let (end, text) = read_quoted_literal(bytes, i, is_hash_comment);
             line += text.bytes().filter(|&c| c == b'\n').count();
             if text.len() >= 10 {
                 out.push((start_line, text));

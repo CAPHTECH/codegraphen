@@ -27,11 +27,14 @@ pub(crate) struct RebindContext<'a> {
     pub registry: &'a AnalyzerRegistry,
     pub index: &'a SymbolIndex,
     pub existing_files: &'a BTreeMap<String, IndexedFileRecord>,
+    pub existing_mod_aliases: &'a [(String, String, String)],
     pub existing_changed_ids: &'a BTreeSet<Id>,
     pub deleted_set: &'a BTreeSet<&'a str>,
     pub replaced_uris: &'a BTreeSet<&'a str>,
     pub parsed_files: &'a [ExtractedFile],
     pub doomed_cell_ids: &'a BTreeSet<Id>,
+    pub changed_meta_cell_ids: &'a BTreeSet<Id>,
+    pub widened_elixir_arity_names: &'a BTreeSet<String>,
     pub accepted_pairs: &'a BTreeSet<(String, String, String)>,
     pub has_new_mod_path_alias: bool,
 }
@@ -47,15 +50,79 @@ pub(crate) fn rebind_incremental_callers(
     new_incidences: &mut BTreeMap<Id, Incidence>,
 ) -> Result<BTreeSet<String>> {
     let mut added_short_names = BTreeSet::new();
+    let mut added_elixir_callable_bases = BTreeSet::new();
+    let mut added_elixir_type_names = BTreeSet::new();
+    let mut competing_target_ids: BTreeSet<Id> = BTreeSet::new();
     for extracted in ctx.parsed_files {
+        let is_elixir = extracted.language == "elixir";
         for sym in &extracted.symbols {
-            if Id::new(sym.id.as_str()).is_ok_and(|cid| !ctx.existing_changed_ids.contains(&cid)) {
+            if Id::new(sym.id.as_str()).is_ok_and(|cid| {
+                !ctx.existing_changed_ids.contains(&cid) || ctx.changed_meta_cell_ids.contains(&cid)
+            }) {
                 added_short_names.insert(sym.name.as_str());
                 if let Some((_, tail)) = sym.qualified_name.rsplit_once("::") {
                     added_short_names.insert(tail);
                 }
+                if is_elixir {
+                    if let Some(idxs) = ctx.index.by_qualified.get(&sym.qualified_name) {
+                        for &i in idxs {
+                            let peer = &ctx.index.entries[i];
+                            if peer.language_family == "elixir"
+                                && peer.id.as_str() != sym.id.as_str()
+                                && !ctx.replaced_uris.contains(peer.rel_path.as_str())
+                                && !ctx.deleted_set.contains(peer.rel_path.as_str())
+                            {
+                                competing_target_ids.insert(peer.id.clone());
+                            }
+                        }
+                    }
+                    match sym.kind {
+                        crate::model::SymbolKind::Function | crate::model::SymbolKind::Method => {
+                            if let Some((base, _)) =
+                                crate::analyzer::elixir_spec::split_elixir_arity_name(&sym.name)
+                            {
+                                added_elixir_callable_bases.insert(base);
+                                if let Some((mod_prefix, _)) = sym.qualified_name.rsplit_once("::")
+                                {
+                                    if let Some(idxs) = ctx.index.elixir_by_base_name.get(base) {
+                                        for &i in idxs {
+                                            let peer = &ctx.index.entries[i];
+                                            if peer.language_family == "elixir"
+                                                && peer.id.as_str() != sym.id.as_str()
+                                                && !ctx
+                                                    .replaced_uris
+                                                    .contains(peer.rel_path.as_str())
+                                                && !ctx.deleted_set.contains(peer.rel_path.as_str())
+                                                && peer
+                                                    .qualified_name
+                                                    .rsplit_once("::")
+                                                    .map(|(m, _)| m)
+                                                    == Some(mod_prefix)
+                                            {
+                                                competing_target_ids.insert(peer.id.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        crate::model::SymbolKind::Struct
+                        | crate::model::SymbolKind::Module
+                        | crate::model::SymbolKind::Interface
+                        | crate::model::SymbolKind::TypeAlias
+                            if !sym.name.is_empty() =>
+                        {
+                            added_elixir_type_names.insert(sym.name.as_str());
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
+    }
+
+    for widened in ctx.widened_elixir_arity_names {
+        added_short_names.insert(widened.as_str());
     }
 
     let real_caller = |uri: &str| {
@@ -67,7 +134,12 @@ pub(crate) fn rebind_incremental_callers(
 
     let mut affected_callers = BTreeSet::new();
     let mut doomed_fallback_incs = Vec::new();
-    for doomed_id in ctx.doomed_cell_ids {
+    for doomed_id in ctx
+        .doomed_cell_ids
+        .iter()
+        .chain(ctx.changed_meta_cell_ids.iter())
+        .chain(competing_target_ids.iter())
+    {
         for inc in ctx.db.space_store().incident_edges(
             ctx.space_id,
             doomed_id,
@@ -80,7 +152,9 @@ pub(crate) fn rebind_incremental_callers(
                 let uri = inc_source_uri(&inc);
                 if real_caller(uri) {
                     affected_callers.insert(uri.to_owned());
-                    doomed_fallback_incs.push(inc);
+                    if ctx.doomed_cell_ids.contains(doomed_id) {
+                        doomed_fallback_incs.push(inc);
+                    }
                 }
             }
         }
@@ -88,8 +162,8 @@ pub(crate) fn rebind_incremental_callers(
 
     // Comment-only and body-only edits add zero new symbol IDs and zero new `#[path]`
     // aliases, so they skip the unresolved-stub scan completely.
+    let mut src_cache: BTreeMap<String, Option<String>> = BTreeMap::new();
     if !added_short_names.is_empty() || ctx.has_new_mod_path_alias {
-        let mut src_cache: BTreeMap<String, Option<String>> = BTreeMap::new();
         for inc in ctx
             .db
             .load_unresolved_incoming_incidences(ctx.space_id, UNRESOLVED_SOURCE_URI)?
@@ -113,6 +187,36 @@ pub(crate) fn rebind_incremental_callers(
                     .is_some_and(|src| file_aliases_short(src, short, &added_short_names));
             if matched {
                 affected_callers.insert(uri.to_owned());
+            }
+        }
+    }
+
+    // Unresolved Elixir captures (`&Mod.fun/1`), struct literals (`%Mod.User{}`),
+    // protocol impl targets (`defimpl P, for: Mod.User`), and `@behaviour` references
+    // emit no placeholder stub; match persisted per-file ref hints in memory without
+    // reading unrelated Elixir source files from disk.
+    let mut capture_bases = added_elixir_callable_bases;
+    for name in ctx.widened_elixir_arity_names {
+        if let Some((base, _)) = crate::analyzer::elixir_spec::split_elixir_arity_name(name) {
+            capture_bases.insert(base);
+        }
+    }
+    if !capture_bases.is_empty() || !added_elixir_type_names.is_empty() {
+        for (uri, key, val) in ctx.existing_mod_aliases {
+            if !real_caller(uri) || affected_callers.contains(uri.as_str()) {
+                continue;
+            }
+            if let Some(hint) = crate::analyzer::elixir_spec::decode_elixir_ref_hint_entry(key, val)
+            {
+                let matched = hint
+                    .strip_prefix("fn:")
+                    .is_some_and(|base| capture_bases.contains(base))
+                    || hint
+                        .strip_prefix("ty:")
+                        .is_some_and(|ty| added_elixir_type_names.contains(ty));
+                if matched {
+                    affected_callers.insert(uri.clone());
+                }
             }
         }
     }

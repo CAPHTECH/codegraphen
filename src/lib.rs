@@ -54,10 +54,15 @@ pub(crate) mod storage_uri;
 pub(crate) mod subgraph_fast;
 pub mod sync;
 pub(crate) mod sync_auto;
+pub(crate) mod sync_elixir_meta;
+pub(crate) mod sync_index_build;
 pub(crate) mod sync_phases;
 pub(crate) mod sync_qualified;
 pub(crate) mod sync_rebind;
 pub(crate) mod sync_resolve;
+pub(crate) mod sync_resolve_elixir;
+#[cfg(test)]
+mod sync_resolve_tests;
 pub(crate) mod sync_rules;
 pub(crate) mod sync_sinks;
 pub(crate) mod sync_workspace;
