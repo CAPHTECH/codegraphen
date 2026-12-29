@@ -1483,7 +1483,17 @@ fn scan_expr(
                 node.child_by_field_name("operator"),
                 node.child_by_field_name("operand"),
             ) {
-                if node_text(op, builder.source).trim() == "&" {
+                let op_text = node_text(op, builder.source).trim();
+                if op_text == "@" {
+                    // Module attribute reads (`@name`) are not zero-arity function calls.
+                    if operand.kind() == "call" {
+                        for arg in call_positional_args(operand) {
+                            scan_expr(builder, arg, from_id, scope, 0);
+                        }
+                    }
+                    return;
+                }
+                if op_text == "&" {
                     if operand.kind() == "integer" {
                         // Positional capture placeholder like `&1`.
                         return;
@@ -1523,6 +1533,8 @@ fn scan_expr(
                 let do_extra_arity = usize::from(do_block.is_some());
                 let arity = args.len() + piped_extra_arity + do_extra_arity;
 
+                let mut is_cond = false;
+                let mut is_scoped_gen = false;
                 match target.kind() {
                     "dot" => {
                         if let Some(left) = target.child_by_field_name("left") {
@@ -1554,6 +1566,8 @@ fn scan_expr(
                     }
                     "identifier" => {
                         let fn_name = node_text(target, builder.source).trim();
+                        is_cond = fn_name == "cond";
+                        is_scoped_gen = matches!(fn_name, "with" | "for");
                         match fn_name {
                             "alias" => {
                                 handle_alias(builder, node, from_id, scope);
@@ -1589,11 +1603,57 @@ fn scan_expr(
                     }
                 }
 
+                let mut gen_scope = is_scoped_gen.then(|| scope.clone());
                 for arg in args {
-                    scan_expr(builder, arg, from_id, scope, 0);
+                    if arg.kind() == "keywords" {
+                        let mut kc = arg.walk();
+                        for pair in arg.named_children(&mut kc) {
+                            if pair.kind() == "pair" {
+                                let key = pair
+                                    .child_by_field_name("key")
+                                    .map(|k| {
+                                        node_text(k, builder.source)
+                                            .trim()
+                                            .trim_end_matches(':')
+                                            .trim()
+                                    })
+                                    .unwrap_or("");
+                                if let Some(val) = pair.child_by_field_name("value") {
+                                    if matches!(key, "do" | "else" | "rescue" | "catch" | "after") {
+                                        let mut branch_scope = match &gen_scope {
+                                            Some(gs) if key == "do" => gs.clone(),
+                                            _ => scope.clone(),
+                                        };
+                                        if is_cond && key == "do" {
+                                            scan_cond_expr(
+                                                builder,
+                                                val,
+                                                from_id,
+                                                &mut branch_scope,
+                                            );
+                                        } else {
+                                            scan_expr(builder, val, from_id, &mut branch_scope, 0);
+                                        }
+                                    } else {
+                                        let arg_scope = gen_scope.as_mut().unwrap_or(scope);
+                                        scan_expr(builder, val, from_id, arg_scope, 0);
+                                    }
+                                }
+                            } else {
+                                let arg_scope = gen_scope.as_mut().unwrap_or(scope);
+                                scan_expr(builder, pair, from_id, arg_scope, 0);
+                            }
+                        }
+                    } else {
+                        let arg_scope = gen_scope.as_mut().unwrap_or(scope);
+                        scan_expr(builder, arg, from_id, arg_scope, 0);
+                    }
                 }
                 if let Some(do_block) = do_block {
-                    scan_do_block(builder, do_block, from_id, scope);
+                    let main_base = gen_scope.as_ref().unwrap_or(scope);
+                    scan_do_block_with_scopes(
+                        builder, do_block, from_id, main_base, scope, is_cond,
+                    );
                 }
             }
         }
@@ -1825,21 +1885,60 @@ fn scan_call_body(
     }
 }
 
+fn scan_cond_expr(
+    builder: &mut FileBuilder<'_>,
+    node: Node<'_>,
+    from_id: &str,
+    scope: &mut LexicalScope,
+) {
+    if node.kind() == "stab_clause" {
+        let mut clause_scope = scope.clone();
+        if let Some(left) = node.child_by_field_name("left") {
+            scan_expr(builder, left, from_id, &mut clause_scope, 0);
+        }
+        if let Some(right) = node.child_by_field_name("right") {
+            scan_expr(builder, right, from_id, &mut clause_scope, 0);
+        }
+        return;
+    }
+    if node.kind() == "block" {
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            scan_cond_expr(builder, child, from_id, scope);
+        }
+        return;
+    }
+    scan_expr(builder, node, from_id, scope, 0);
+}
+
 fn scan_do_block(
     builder: &mut FileBuilder<'_>,
     do_block: Node<'_>,
     from_id: &str,
     outer_scope: &LexicalScope,
 ) {
-    let mut main_scope = outer_scope.clone();
+    scan_do_block_with_scopes(builder, do_block, from_id, outer_scope, outer_scope, false);
+}
+
+fn scan_do_block_with_scopes(
+    builder: &mut FileBuilder<'_>,
+    do_block: Node<'_>,
+    from_id: &str,
+    main_outer: &LexicalScope,
+    alt_outer: &LexicalScope,
+    is_cond: bool,
+) {
+    let mut main_scope = main_outer.clone();
     let mut cursor = do_block.walk();
     for child in do_block.named_children(&mut cursor) {
         if matches!(
             child.kind(),
             "else_block" | "rescue_block" | "catch_block" | "after_block"
         ) {
-            let mut alt_scope = outer_scope.clone();
+            let mut alt_scope = alt_outer.clone();
             scan_expr(builder, child, from_id, &mut alt_scope, 0);
+        } else if is_cond {
+            scan_cond_expr(builder, child, from_id, &mut main_scope);
         } else {
             scan_expr(builder, child, from_id, &mut main_scope, 0);
         }

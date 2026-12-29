@@ -158,6 +158,21 @@ impl SymbolIndex {
                 true,
             ),
             "implements_method" => {
+                if caller_lang_family == "elixir" {
+                    let exact: Vec<&SymbolEntry> = self
+                        .by_qualified
+                        .get(&target.name)
+                        .map(|idxs| {
+                            idxs.iter()
+                                .map(|&i| &self.entries[i])
+                                .filter(|e| {
+                                    e.language_family == "elixir" && e.cell_type == "code.method"
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    return pick_outcome(&exact, caller_rel_path, caller_is_test);
+                }
                 let cands = self.candidates_for_name(&target.name, |e| {
                     e.language_family == caller_lang_family && e.cell_type == "code.method"
                 });
@@ -1129,5 +1144,29 @@ mod tests {
             ),
             ResolveOutcome::Unresolved
         ));
+
+        // Elixir `implements_method` requires exact qualified protocol match (no suffix fallback).
+        assert!(matches!(
+            index.resolve(
+                "implements_method",
+                "lib/my_app/impl.ex",
+                "elixir",
+                false,
+                &SymbolRefTarget::plain("Proto::serialize/1"),
+                &no_aliases,
+            ),
+            ResolveOutcome::Unresolved
+        ));
+        match index.resolve(
+            "implements_method",
+            "lib/my_app/impl.ex",
+            "elixir",
+            false,
+            &SymbolRefTarget::plain("MyApp::Proto::serialize/1"),
+            &no_aliases,
+        ) {
+            ResolveOutcome::Unique(id) => assert_eq!(id, proto_method),
+            _ => panic!("expected exact MyApp::Proto::serialize/1 implements_method match"),
+        }
     }
 }

@@ -810,6 +810,56 @@ end
         "calls",
         "MyApp::ZeroArity::helper/0",
     );
+
+    // Round-8 regressions: cond conditions, with/for scope isolation, keyword branch alias
+    // isolation, and module attribute reads vs zero-arity functions.
+    let r8_src = r#"defmodule MyApp.Round8 do
+  @name "value"
+  def name, do: @name
+  defp status, do: :ok
+  defp fetch, do: {:ok, :ready}
+
+  def check_cond(user) do
+    cond do
+      MyApp.Accounts.active?(user) -> :ok
+      true -> :error
+    end
+  end
+
+  def check_with do
+    with {:ok, status} <- fetch() do
+      status
+    end
+    status
+  end
+
+  def check_kw_branch(enabled) do
+    if enabled, do: alias(MyApp.Accounts)
+    Accounts.fetch()
+  end
+end
+"#;
+    let r8 = must_ok(
+        ext.extract_elixir_file("lib/round8.ex", r8_src),
+        "extract round8",
+    );
+    let attr_fn = find_sym(&r8, SymbolKind::Function, "MyApp::Round8::name/0");
+    assert_no_ref(&r8, &attr_fn.id, "calls", "MyApp::Round8::name/0");
+
+    let cond_fn = find_sym(&r8, SymbolKind::Function, "MyApp::Round8::check_cond/1");
+    assert_has_ref(&r8, &cond_fn.id, "calls", "MyApp::Accounts::active?/1");
+
+    let with_fn = find_sym(&r8, SymbolKind::Function, "MyApp::Round8::check_with/0");
+    assert_has_ref(&r8, &with_fn.id, "calls", "MyApp::Round8::fetch/0");
+    assert_has_ref(&r8, &with_fn.id, "calls", "MyApp::Round8::status/0");
+
+    let kw_fn = find_sym(
+        &r8,
+        SymbolKind::Function,
+        "MyApp::Round8::check_kw_branch/1",
+    );
+    assert_has_ref(&r8, &kw_fn.id, "calls", "Accounts::fetch/0");
+    assert_no_ref(&r8, &kw_fn.id, "calls", "MyApp::Accounts::fetch/0");
 }
 
 /// Verifies `defprotocol`, `defimpl` (single and list `for:`), `@behaviour`, `@callback`,
